@@ -21,7 +21,7 @@ pub use camera::{
     clip_triangle_near_plane_with_attr_f64, CameraFrame, CameraState, ContentViewport,
     ProjectedPoint,
 };
-pub use raster::{render_png, render_png_with_dims};
+pub use raster::{render_png, render_png_with_dims, CPlaneOrientation};
 pub use section::{clip_bodies_for_render, ClippedEdge, ClippedScene, ClippedTriangle, PocheLoop};
 pub use sheet::{
     render_quad_viewport_png, render_quad_viewport_png_with_dims, render_sheet_preview_png,

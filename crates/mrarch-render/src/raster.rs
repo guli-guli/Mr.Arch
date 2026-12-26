@@ -17,7 +17,7 @@ use mrarch_core::{
 
 /// Orientation of the reference CPlane grid and world axes in a rendered pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CPlaneOrientation {
+pub enum CPlaneOrientation {
     WorldXY,
     FrontXZ,
     RightYZ,
@@ -1187,7 +1187,16 @@ pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Opt
     match edge.kind {
         EdgeKind::SectionCut => Some(EdgeTier::SectionCut),
         EdgeKind::Boundary => Some(EdgeTier::Boundary),
-        EdgeKind::Isocurve => Some(EdgeTier::Isocurve),
+        EdgeKind::Isocurve => {
+            if let (Some(na), None) = (edge.normal_a, edge.normal_b) {
+                let mid = (edge.a + edge.b) * 0.5;
+                let view = frame.view_dir_toward_camera(mid);
+                if na.dot(view) < -0.05 {
+                    return None;
+                }
+            }
+            Some(EdgeTier::Isocurve)
+        }
         EdgeKind::GridLine => Some(EdgeTier::Crease),
         EdgeKind::SharpCrease => {
             if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
@@ -1205,6 +1214,21 @@ pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Opt
             }
             Some(EdgeTier::Crease)
         }
+    }
+}
+
+/// Precision-based depth-buffer tie-break tolerance derived from camera clip-plane ratio
+/// rather than a large fixed constant, keeping sub-millimeter hidden edges occluded even on
+/// wide architectural depth ranges.
+#[inline]
+pub(crate) fn projected_depth_precision_tol(frame: &CameraFrame, tier: EdgeTier) -> f64 {
+    let depth_ratio = (frame.far / frame.near.max(1.0)).clamp(1.0, 1.0e6);
+    let base = (depth_ratio * 2.0e-12).clamp(1.0e-9, 5.0e-8);
+    match tier {
+        // Poché caps apply a 1e-7 tie-break offset, so section-cut borders sit just above it
+        EdgeTier::SectionCut => base.max(2.5e-7),
+        EdgeTier::Isocurve => base,
+        EdgeTier::Silhouette | EdgeTier::Boundary | EdgeTier::Crease => base.max(5.0e-8),
     }
 }
 
@@ -1290,7 +1314,28 @@ fn draw_all_edges(
         .collect();
     classified.sort_by_key(|(tier, _)| *tier);
 
+    let has_isocurves = classified
+        .iter()
+        .any(|(tier, _)| *tier == EdgeTier::Isocurve);
+    let mut iso_cov: Vec<f32> = if has_isocurves {
+        vec![0.0_f32; (w as usize) * (h as usize)]
+    } else {
+        Vec::new()
+    };
+    let mut iso_composited = !has_isocurves;
+
     for (tier, edge) in classified {
+        // Composite accumulated Isocurve max-coverage once before drawing higher tiers
+        if !iso_composited && tier != EdgeTier::Isocurve {
+            composite_coverage_buffer(
+                color_buf,
+                &iso_cov,
+                palette.isocurve_rgb,
+                palette.isocurve_alpha,
+            );
+            iso_composited = true;
+        }
+
         let ca = frame.world_to_clip_f64(edge.a);
         let cb = frame.world_to_clip_f64(edge.b);
         let Some((ca, cb)) = clip_segment_near_plane_f64(ca, cb, 1e-4) else {
@@ -1303,28 +1348,29 @@ fn draw_all_edges(
             continue;
         };
 
-        // Quantization-level constant epsilon; sloped faces are handled per-pixel via local_depth_slope
-        let (rgb, width_px, alpha, base_tol) = match tier {
-            EdgeTier::SectionCut => (
-                palette.section_cut_rgb,
-                palette.section_cut_px * ss,
-                1.0,
-                1.5e-5,
-            ),
-            EdgeTier::Silhouette => (
-                palette.silhouette_rgb,
-                palette.silhouette_px * ss,
-                1.0,
-                1.0e-5,
-            ),
-            EdgeTier::Boundary => (palette.boundary_rgb, palette.boundary_px * ss, 1.0, 1.0e-5),
-            EdgeTier::Crease => (palette.crease_rgb, palette.crease_px * ss, 1.0, 1.0e-5),
-            EdgeTier::Isocurve => (
-                palette.isocurve_rgb,
+        let base_tol = projected_depth_precision_tol(frame, tier);
+        if tier == EdgeTier::Isocurve {
+            accumulate_depth_tested_capsule_cov(
+                &mut iso_cov,
+                depth_buf,
+                w,
+                h,
+                pa.screen,
+                pb.screen,
+                pa.depth01,
+                pb.depth01,
                 palette.isocurve_px * ss,
-                palette.isocurve_alpha,
-                1.2e-5,
-            ),
+                base_tol,
+            );
+            continue;
+        }
+
+        let (rgb, width_px, alpha) = match tier {
+            EdgeTier::SectionCut => (palette.section_cut_rgb, palette.section_cut_px * ss, 1.0),
+            EdgeTier::Silhouette => (palette.silhouette_rgb, palette.silhouette_px * ss, 1.0),
+            EdgeTier::Boundary => (palette.boundary_rgb, palette.boundary_px * ss, 1.0),
+            EdgeTier::Crease => (palette.crease_rgb, palette.crease_px * ss, 1.0),
+            EdgeTier::Isocurve => unreachable!(),
         };
 
         draw_depth_tested_capsule(
@@ -1369,6 +1415,93 @@ fn draw_all_edges(
                     (width_px * 0.72).max(1.0),
                     base_tol,
                 );
+            }
+        }
+    }
+
+    if !iso_composited {
+        composite_coverage_buffer(
+            color_buf,
+            &iso_cov,
+            palette.isocurve_rgb,
+            palette.isocurve_alpha,
+        );
+    }
+}
+
+fn composite_coverage_buffer(color_buf: &mut [u8], cov_buf: &[f32], rgb: [u8; 3], base_alpha: f32) {
+    for (pidx, &cov) in cov_buf.iter().enumerate() {
+        if cov <= 0.0 {
+            continue;
+        }
+        let a_final = (cov * base_alpha).clamp(0.0, 1.0);
+        let inv_a = 1.0 - a_final;
+        let cidx = pidx * 3;
+        color_buf[cidx] = (f32::from(color_buf[cidx]) * inv_a + f32::from(rgb[0]) * a_final)
+            .clamp(0.0, 255.0) as u8;
+        color_buf[cidx + 1] = (f32::from(color_buf[cidx + 1]) * inv_a + f32::from(rgb[1]) * a_final)
+            .clamp(0.0, 255.0) as u8;
+        color_buf[cidx + 2] = (f32::from(color_buf[cidx + 2]) * inv_a + f32::from(rgb[2]) * a_final)
+            .clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Accumulates depth-tested anti-aliased capsule coverage into a per-pixel `max_cov` buffer so
+/// multi-segment translucent curves (e.g. NURBS `EdgeKind::Isocurve`) composite in a single pass
+/// without double-blended vertex beading.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_depth_tested_capsule_cov(
+    cov_buf: &mut [f32],
+    depth_buf: &[f64],
+    w: u32,
+    h: u32,
+    a: Vec2d,
+    b: Vec2d,
+    da: f64,
+    db: f64,
+    width_px: f32,
+    base_tol: f64,
+) {
+    let radius = f64::from((width_px * 0.5).max(0.5));
+    let pad = radius + 1.5;
+    let ix0 = (a.x.min(b.x) - pad).floor().max(0.0) as i32;
+    let ix1 = (a.x.max(b.x) + pad).ceil().min(f64::from(w) - 1.0) as i32;
+    let iy0 = (a.y.min(b.y) - pad).floor().max(0.0) as i32;
+    let iy1 = (a.y.max(b.y) + pad).ceil().min(f64::from(h) - 1.0) as i32;
+    if ix0 > ix1 || iy0 > iy1 {
+        return;
+    }
+
+    let ab = b - a;
+    let ab_len2 = ab.length_squared();
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+
+    for py in iy0..=iy1 {
+        let p_y = f64::from(py) + 0.5;
+        let row = (py as usize) * w_usize;
+        for px in ix0..=ix1 {
+            let p = Vec2d::new(f64::from(px) + 0.5, p_y);
+            let t = if ab_len2 > 1e-8 {
+                ((p - a).dot(ab) / ab_len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let closest = a + ab * t;
+            let dist = (p - closest).length();
+            let cov = (radius + 0.65 - dist).clamp(0.0, 1.0) as f32;
+            if cov <= 0.0 {
+                continue;
+            }
+            let edge_depth = da + (db - da) * t;
+            let pidx = row + px as usize;
+            let slope = local_depth_slope(depth_buf, w_usize, h_usize, px as usize, py as usize);
+            let tol = base_tol + slope * (dist + 0.5);
+            if edge_depth > depth_buf[pidx] + tol {
+                continue;
+            }
+            if cov > cov_buf[pidx] {
+                cov_buf[pidx] = cov;
             }
         }
     }
@@ -1430,7 +1563,7 @@ fn draw_depth_tested_capsule(
             let edge_depth = da + (db - da) * t;
             let pidx = row + px as usize;
             let slope = local_depth_slope(depth_buf, w_usize, h_usize, px as usize, py as usize);
-            let tol = base_tol + slope * (dist + 1.0);
+            let tol = base_tol + slope * (dist + 0.5);
             if edge_depth > depth_buf[pidx] + tol {
                 continue;
             }
@@ -1590,7 +1723,7 @@ fn draw_title_block(
 
     let label = format!(
         "{}  |  {}  |  MIST ARCHITECT",
-        opts.title.to_ascii_uppercase(),
+        format_bitmap_label(&opts.title, "(UNTITLED)"),
         opts.style.label().to_ascii_uppercase()
     );
     draw_bitmap_text(
@@ -1658,6 +1791,54 @@ pub(crate) fn pick_nice_scale_bar(
         format!("{:.2}MM", mm)
     };
     Some((mm, px_u, label))
+}
+
+/// Formats a label for the 5×7 ASCII bitmap micro-font while preserving user identity:
+/// - Keeps all renderable ASCII text cleanly uppercased.
+/// - When a non-empty label contains only non-ASCII Unicode (e.g., CJK `"茶室"`), surfaces an
+///   explicit, deterministic Unicode codepoint fallback rather than silently substituting an
+///   unrelated project name.
+pub(crate) fn format_bitmap_label(raw: &str, empty_fallback: &str) -> String {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return empty_fallback.to_string();
+    }
+    let mut ascii_out = String::new();
+    let mut prev_space = false;
+    for ch in trimmed_raw.chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '-' | '_' | '.' | '/' | ':' | '#' | '+' | '=' | '(' | ')' | '%' | '[' | ']' | '&'
+            )
+        {
+            ascii_out.push(ch.to_ascii_uppercase());
+            prev_space = false;
+        } else if (ch.is_whitespace() || ch == '·') && !ascii_out.is_empty() && !prev_space {
+            ascii_out.push(' ');
+            prev_space = true;
+        }
+    }
+    let ascii_trimmed = ascii_out.trim();
+    if !ascii_trimmed.is_empty() {
+        return ascii_trimmed.to_string();
+    }
+
+    // Pure non-ASCII Unicode fallback: deterministic codepoint tag preserving distinct identity
+    let non_ws: Vec<char> = trimmed_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.is_empty() {
+        return empty_fallback.to_string();
+    }
+    let preview: Vec<String> = non_ws
+        .iter()
+        .take(2)
+        .map(|c| format!("U+{:04X}", *c as u32))
+        .collect();
+    if non_ws.len() <= 2 {
+        format!("[UNICODE {}]", preview.join(" "))
+    } else {
+        format!("[UNICODE {}.. ({}CH)]", preview.join(" "), non_ws.len())
+    }
 }
 
 /// Minimalist 5×7 ASCII bitmap micro-font for zero-dependency architectural title blocks.

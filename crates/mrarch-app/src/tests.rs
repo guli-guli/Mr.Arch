@@ -1,18 +1,21 @@
 use crate::graph_drawer::GraphCanvasState;
 use crate::studio::{
-    handle_studio_hotkey, ActiveTool, AxisLock, OSnapState, SectionMode, StudioApp, StudioKey,
-    TeamworkStatus, TeamworkUiBridge, ViewportLayout, ViewportPane, SKETCHUP_SHORTCUTS,
+    handle_studio_hotkey, should_dispatch_pane_primary_click, viewport_pill_rect, ActiveTool,
+    AxisLock, OSnapState, SectionMode, StudioApp, StudioKey, TeamworkStatus, TeamworkUiBridge,
+    ViewportLayout, ViewportPane, SKETCHUP_SHORTCUTS,
 };
 use crate::viewport_gl::{
-    build_gl_line_segments, build_gl_mesh_buffers, expand_clipped_line_segments, GlLineSegment,
-    LINE_FRAG_GLSL, LINE_VERT_GLSL, MESH_FRAG_GLSL, MESH_VERT_GLSL,
+    build_gl_line_segments, build_gl_line_segments_with_cplane, build_gl_mesh_buffers,
+    expand_clipped_line_segments, intersect_gl_pixel_rects, GlLineSegment, LINE_FRAG_GLSL,
+    LINE_VERT_GLSL, MESH_FRAG_GLSL, MESH_VERT_GLSL,
 };
 use crate::watch::{FileWatcher, WatchEvent};
+use eframe::egui;
 use mrarch_core::{
     BimElement, BodyMesh, CameraPreset, Document, EdgeKind, ElementCategory, ElementId,
     FeatureEdge, NprStyle, Op, SectionPlane, Vec2d, Vec3d, WallJustification,
 };
-use mrarch_render::{clip_bodies_for_render, CameraState, StylePalette};
+use mrarch_render::{clip_bodies_for_render, CPlaneOrientation, CameraState, StylePalette};
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -894,8 +897,10 @@ fn shift_z_zoom_extents_and_slash_colon_cmd_k_focus_command_bar() {
     let mut app = StudioApp::new_headless(Document::new("Zoom & Command Focus"));
     app.submit_command("demo").unwrap();
 
-    // Zoom way out, then press Shift+Z -> Zoom Extents refits camera tightly
-    app.camera.ortho_half_height = 90_000.0;
+    // Zoom way out (both perspective camera and ortho Top pane), then press Shift+Z -> Zoom Extents refits cleanly
+    assert!(!app.camera.orthographic);
+    app.camera.eye = app.camera.target + Vec3d::new(120_000.0, -120_000.0, 90_000.0);
+    app.quad_cameras[ViewportPane::Top.index()].ortho_half_height = 90_000.0;
     assert!(handle_studio_hotkey(
         &mut app,
         StudioKey::KeyZ,
@@ -904,10 +909,15 @@ fn shift_z_zoom_extents_and_slash_colon_cmd_k_focus_command_bar() {
         true,
         false
     ));
+    let fitted_dist = (app.camera.eye - app.camera.target).length();
     assert!(
-        app.camera.ortho_half_height < 20_000.0,
-        "Shift+Z must fit camera to scene bounds, got {}",
-        app.camera.ortho_half_height
+        fitted_dist < 40_000.0,
+        "Shift+Z must fit perspective camera to scene bounds, got dist={fitted_dist}"
+    );
+    assert!(
+        app.quad_cameras[ViewportPane::Top.index()].ortho_half_height < 20_000.0,
+        "Shift+Z must also fit quad orthographic cameras, got {}",
+        app.quad_cameras[ViewportPane::Top.index()].ortho_half_height
     );
 
     // `/` and `:` focus Command Bar when viewport focused, ignored when typing in text input
@@ -1344,4 +1354,576 @@ fn gl_line_segments_style_isocurves_thinner_and_translucent_with_world_axes() {
             .iter()
             .any(|s| s.color[1] > 0.55 && s.color[0] < 0.35 && s.color[2] < 0.45));
     }
+}
+
+#[test]
+fn gl_scissor_viewport_intersection_isolates_four_panes_and_fractional_hidpi() {
+    // 1. Even if inherited clip covers the full 1000×800 central panel, intersection clamps to the pane
+    let full_panel = [0, 0, 1000, 800];
+    let top_left = [0, 401, 499, 399];
+    assert_eq!(
+        intersect_gl_pixel_rects(top_left, full_panel),
+        Some(top_left)
+    );
+
+    // 2. Partial clip intersection
+    assert_eq!(
+        intersect_gl_pixel_rects([100, 100, 300, 200], [250, 50, 300, 200]),
+        Some([250, 100, 150, 150])
+    );
+
+    // 3. Disjoint / zero-sized / negative rects return None (skip clear & draw!)
+    assert_eq!(
+        intersect_gl_pixel_rects([0, 0, 100, 100], [100, 0, 100, 100]),
+        None
+    );
+    assert_eq!(
+        intersect_gl_pixel_rects([0, 0, 0, 100], [0, 0, 100, 100]),
+        None
+    );
+    assert_eq!(
+        intersect_gl_pixel_rects([0, 0, 100, 100], [0, 0, -5, 100]),
+        None
+    );
+
+    // 4. Fractional HiDPI scales (1.25x, 1.5x, 1.75x, 2.0x) with 2pt splitter keep all 4 panes disjoint
+    let panel_pts =
+        egui::Rect::from_min_size(egui::Pos2::new(68.0, 88.0), egui::Vec2::new(1001.0, 703.0));
+    let split_gap = 2.0_f32;
+    let half_w = (panel_pts.width() - split_gap) * 0.5;
+    let half_h = (panel_pts.height() - split_gap) * 0.5;
+    let pane_pts = [
+        egui::Rect::from_min_size(panel_pts.min, egui::Vec2::new(half_w, half_h)),
+        egui::Rect::from_min_size(
+            egui::Pos2::new(panel_pts.left() + half_w + split_gap, panel_pts.top()),
+            egui::Vec2::new(panel_pts.width() - half_w - split_gap, half_h),
+        ),
+        egui::Rect::from_min_size(
+            egui::Pos2::new(panel_pts.left(), panel_pts.top() + half_h + split_gap),
+            egui::Vec2::new(half_w, panel_pts.height() - half_h - split_gap),
+        ),
+        egui::Rect::from_min_size(
+            egui::Pos2::new(
+                panel_pts.left() + half_w + split_gap,
+                panel_pts.top() + half_h + split_gap,
+            ),
+            egui::Vec2::new(
+                panel_pts.width() - half_w - split_gap,
+                panel_pts.height() - half_h - split_gap,
+            ),
+        ),
+    ];
+
+    for ppp in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let fb_h = (1000.0 * ppp).round() as i32;
+        let to_gl_px = |r: egui::Rect| -> [i32; 4] {
+            let x0 = (r.min.x * ppp).round() as i32;
+            let x1 = (r.max.x * ppp).round() as i32;
+            let y_top = (r.min.y * ppp).round() as i32;
+            let y_bot = (r.max.y * ppp).round() as i32;
+            [x0, fb_h - y_bot, (x1 - x0).max(0), (y_bot - y_top).max(0)]
+        };
+        let panel_px = to_gl_px(panel_pts);
+        let scissors: Vec<[i32; 4]> = pane_pts
+            .iter()
+            .map(|&r| intersect_gl_pixel_rects(to_gl_px(r), panel_px).unwrap())
+            .collect();
+        for i in 0..scissors.len() {
+            for j in (i + 1)..scissors.len() {
+                assert_eq!(
+                    intersect_gl_pixel_rects(scissors[i], scissors[j]),
+                    None,
+                    "Panes {i} and {j} overlapped at HiDPI scale {ppp}x"
+                );
+            }
+        }
+    }
+
+    // 5. Verify studio.rs scopes each GL callback with `.with_clip_rect(rect)` and viewport_gl.rs intersects before clear
+    let studio_src = include_str!("studio.rs");
+    assert!(studio_src.contains("ui.painter().with_clip_rect(rect)"));
+    let gl_src = include_str!("viewport_gl.rs");
+    assert!(gl_src.contains("intersect_gl_pixel_rects(viewport_px, clip_px)"));
+}
+
+#[test]
+fn chronological_event_stream_ime_cjk_commits_and_duplicate_eraser_ids() {
+    let key_ev = |key: egui::Key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // 1. With "2" buffered, same-frame [Key(M), Text("m"), Key(Enter)] commits 2000 mm (NOT 2 mm!)
+    let mut app = StudioApp::new_headless(Document::new("Chrono VCB"));
+    app.set_active_tool(ActiveTool::Wall);
+    app.vcb_input = "2".into();
+    app.process_egui_events(
+        &[
+            key_ev(egui::Key::M),
+            egui::Event::Text("m".into()),
+            key_ev(egui::Key::Enter),
+        ],
+        false,
+    );
+    assert_eq!(app.active_tool, ActiveTool::Wall);
+    assert_eq!(app.doc.elements.len(), 1);
+    if let BimElement::Wall { end, .. } = app.doc.elements.values().next().unwrap() {
+        assert!(
+            (end.x - 2000.0).abs() < 1e-6,
+            "Expected 2m (2000mm), got {}",
+            end.x
+        );
+    } else {
+        panic!("Expected Wall");
+    }
+
+    // 2. Starting from empty VCB, same-frame [Text("2"), Key(M), Text("m"), Key(Enter)] must NOT activate Move
+    let mut app2 = StudioApp::new_headless(Document::new("Same-Frame 2m"));
+    app2.set_active_tool(ActiveTool::Wall);
+    app2.process_egui_events(
+        &[
+            egui::Event::Text("2".into()),
+            key_ev(egui::Key::M),
+            egui::Event::Text("m".into()),
+            key_ev(egui::Key::Enter),
+        ],
+        false,
+    );
+    assert_eq!(app2.active_tool, ActiveTool::Wall);
+    if let BimElement::Wall { end, .. } = app2.doc.elements.values().next().unwrap() {
+        assert!((end.x - 2000.0).abs() < 1e-6);
+    } else {
+        panic!("Expected Wall");
+    }
+
+    // 3. Same-frame [Key(Num0), Text("0"), Key(Enter)] with "600" buffered commits 6000 mm (NOT 600 mm)
+    let mut app3 = StudioApp::new_headless(Document::new("Same-Frame 6000"));
+    app3.set_active_tool(ActiveTool::Wall);
+    app3.vcb_input = "600".into();
+    app3.process_egui_events(
+        &[
+            key_ev(egui::Key::Num0),
+            egui::Event::Text("0".into()),
+            key_ev(egui::Key::Enter),
+        ],
+        false,
+    );
+    if let BimElement::Wall { end, .. } = app3.doc.elements.values().next().unwrap() {
+        assert!(
+            (end.x - 6000.0).abs() < 1e-6,
+            "Expected 6000mm, got {}",
+            end.x
+        );
+    } else {
+        panic!("Expected Wall");
+    }
+
+    // 4. Same-frame "/" followed by Key(E) with an active selection MUST focus Cmd bar and NOT erase!
+    let mut app4 = StudioApp::new_headless(Document::new("Slash Focus Guard"));
+    app4.submit_command("WA 0,0 5m,0").unwrap();
+    app4.doc.active_selection = vec![1];
+    app4.process_egui_events(
+        &[
+            egui::Event::Text("/".into()),
+            key_ev(egui::Key::E),
+            egui::Event::Text("e".into()),
+        ],
+        false,
+    );
+    assert!(app4.command_focus_requested);
+    assert_eq!(
+        app4.doc.elements.len(),
+        1,
+        "Eraser must NOT fire after '/' in the same frame"
+    );
+    assert_ne!(app4.active_tool, ActiveTool::Eraser);
+
+    // 5. Native IME CJK commits (米, 毫米, 厘米, 公尺) end to end, suppressing bare shortcuts during preedit
+    for (num, cjk, expected_mm) in [
+        ("3", "米", 3000.0),
+        ("500", "毫米", 500.0),
+        ("25", "厘米", 250.0),
+        ("2", "公尺", 2000.0),
+    ] {
+        let mut ime_app = StudioApp::new_headless(Document::new("IME CJK"));
+        ime_app.set_active_tool(ActiveTool::Wall);
+        ime_app.process_egui_events(
+            &[
+                egui::Event::Text(num.into()),
+                egui::Event::Ime(egui::ImeEvent::Preedit("mi".into())),
+                // Pressing E/M during IME composition must be suppressed
+                key_ev(egui::Key::E),
+                egui::Event::Ime(egui::ImeEvent::Commit(cjk.into())),
+                key_ev(egui::Key::Enter),
+            ],
+            false,
+        );
+        assert_eq!(ime_app.active_tool, ActiveTool::Wall);
+        assert!(!ime_app.vcb_ime_composing);
+        if let BimElement::Wall { end, .. } = ime_app.doc.elements.values().next().unwrap() {
+            assert!(
+                (end.x - expected_mm).abs() < 1e-6,
+                "IME {num}{cjk}: expected {expected_mm} mm, got {}",
+                end.x
+            );
+        } else {
+            panic!("Expected Wall for IME {num}{cjk}");
+        }
+    }
+
+    // 6. Duplicate IDs in active_selection never roll back delete_selected_elements
+    let mut dup_app = StudioApp::new_headless(Document::new("Dup Selection Eraser"));
+    dup_app.submit_command("WA 0,0 6m,0 3.3m").unwrap();
+    dup_app.submit_command("WIN 1 1.5m 1.2m 0.9m").unwrap();
+    dup_app.doc.active_selection = vec![1, 1, 2, 2];
+    let removed = dup_app.delete_selected_elements().unwrap();
+    assert_eq!(removed, 2);
+    assert!(dup_app.doc.elements.is_empty());
+}
+
+#[test]
+fn raycast_3d_picking_elevation_cplanes_pill_guard_cameras_and_tool_hints() {
+    // 1. Diagonal wall (0,0)->(6000,6000) with hosted window: clicking empty bbox corner (500,5500)
+    //    with Eraser or Select must be a NO-OP (not deleting the wall 3m away!)
+    let mut app = StudioApp::new_headless(Document::new("Diagonal Wall Pick"));
+    app.submit_command("WA 0,0 6000,6000 3300").unwrap();
+    app.submit_command("WIN 1 1.5m 1.2m 0.9m").unwrap();
+    assert_eq!(app.doc.elements.len(), 2);
+
+    // Confirm fresh StudioApp starts in true Perspective (NOT orthographic IsometricNE)
+    assert_eq!(app.active_viewport, ViewportPane::Perspective);
+    assert!(!app.camera.orthographic);
+
+    app.zoom_extents();
+    app.set_active_tool(ActiveTool::Eraser);
+    // Click empty corner (500, 5500) directly -> no-op
+    app.handle_viewport_primary_click(Vec3d::new(500.0, 5500.0, 0.0));
+    assert_eq!(
+        app.doc.elements.len(),
+        2,
+        "Clicking empty bbox corner must NEVER delete diagonal wall or its window"
+    );
+
+    // Click right on the diagonal wall midpoint (3000, 3000) with Select -> selects wall #1
+    app.set_active_tool(ActiveTool::Select);
+    app.handle_viewport_primary_click(Vec3d::new(3000.0, 3000.0, 0.0));
+    assert_eq!(app.doc.active_selection, vec![1]);
+
+    // 2. Front & Right elevation panes return valid CPlane coordinates and pick visible 3D geometry
+    app.toggle_viewport_layout();
+    assert_eq!(app.viewport_layout, ViewportLayout::QuadFourView);
+    assert!(
+        !app.viewport_camera(ViewportPane::Perspective).orthographic,
+        "Perspective pane must remain true perspective after toggling 4-View"
+    );
+    let pane_rect =
+        egui::Rect::from_min_size(egui::Pos2::new(0.0, 0.0), egui::Vec2::new(400.0, 300.0));
+    let center_pos = pane_rect.center();
+    for elev_pane in [ViewportPane::Front, ViewportPane::Right] {
+        let cplane_hit = app.screen_to_cplane_for_pane(center_pos, pane_rect, elev_pane);
+        assert!(
+            cplane_hit.is_some(),
+            "{elev_pane:?} CPlane cursor readout must not return None"
+        );
+        let picked = app.pick_element_at_screen_pos(center_pos, pane_rect, elev_pane);
+        assert!(
+            picked.is_some(),
+            "{elev_pane:?} 3D raycast must pick visible wall at pane center"
+        );
+    }
+
+    // 3. GL line segments for FrontXZ and RightYZ build vertical grids & Blue +Z axis, and cull back-facing isocurves
+    let scene = app.cached_scene.clone();
+    let pal = StylePalette::for_style(NprStyle::TechnicalPen);
+    let front_frame = app
+        .viewport_camera(ViewportPane::Front)
+        .build_frame(4.0 / 3.0, None);
+    let front_segs = build_gl_line_segments_with_cplane(
+        &scene,
+        &front_frame,
+        &pal,
+        true,
+        true,
+        CPlaneOrientation::FrontXZ,
+    );
+    assert!(
+        front_segs.iter().any(|s| (s.a.z - s.b.z).abs() > 500.0),
+        "FrontXZ GL grid must include vertical Z lines"
+    );
+    assert!(
+        front_segs
+            .iter()
+            .any(|s| s.color[2] > 0.7 && s.color[0] < 0.35),
+        "FrontXZ GL axes must include Blue +Z axis"
+    );
+    let right_frame = app
+        .viewport_camera(ViewportPane::Right)
+        .build_frame(4.0 / 3.0, None);
+    let right_segs = build_gl_line_segments_with_cplane(
+        &scene,
+        &right_frame,
+        &pal,
+        true,
+        true,
+        CPlaneOrientation::RightYZ,
+    );
+    assert!(
+        right_segs.iter().any(|s| (s.a.z - s.b.z).abs() > 500.0),
+        "RightYZ GL grid must include vertical Z lines"
+    );
+    assert!(
+        right_segs
+            .iter()
+            .any(|s| s.color[1] > 0.55 && s.color[0] < 0.35),
+        "RightYZ GL axes must include Green +Y axis"
+    );
+
+    // 4. Pill guard blocks primary tool clicks inside [Top]/[Perspective]/[Front]/[Right] pill
+    for pane in ViewportPane::all() {
+        let pill = viewport_pill_rect(pane, pane_rect);
+        assert!(
+            !should_dispatch_pane_primary_click(pane, pane_rect, pill.center()),
+            "Clicks inside {pane:?} pill must never leak to modeling tools"
+        );
+        assert!(should_dispatch_pane_primary_click(
+            pane,
+            pane_rect,
+            pane_rect.center()
+        ));
+    }
+
+    // 5. Loading a file far from origin fits ALL 4 quad_cameras + self.camera, and maximize/restore preserves edits
+    let remote_path = temp_file("remote-origin-fit");
+    let mut remote_doc = Document::new("Remote Site");
+    remote_doc
+        .apply_op(Op::AddElement {
+            element: BimElement::Wall {
+                id: 1,
+                name: "Far Wall".into(),
+                story_id: 1,
+                layer: "Walls".into(),
+                start: Vec2d::new(50_000.0, 40_000.0),
+                end: Vec2d::new(56_000.0, 40_000.0),
+                thickness_mm: 240.0,
+                height_mm: 3300.0,
+                base_offset_mm: 0.0,
+                justification: WallJustification::Center,
+                exterior_side_left: false,
+                material: "Concrete".into(),
+            },
+        })
+        .unwrap();
+    remote_doc.save_atomic(&remote_path).unwrap();
+
+    let mut load_app = StudioApp::new_headless(Document::new("Empty"));
+    load_app.open_initial_path(&remote_path);
+    for pane in ViewportPane::all() {
+        let tgt = load_app.quad_cameras[pane.index()].target;
+        assert!(
+            (tgt.x - 53_000.0).abs() < 1000.0 && (tgt.y - 40_000.0).abs() < 1000.0,
+            "{pane:?} camera was not fitted to loaded model (target={tgt:?})"
+        );
+    }
+    // Maximize Top, adjust zoom, restore 4-View -> user adjustment preserved
+    load_app.toggle_viewport_layout(); // Quad
+    load_app.toggle_maximize_viewport(ViewportPane::Top); // Single(Top)
+    load_app.camera.zoom(0.5);
+    let custom_top_h = load_app.camera.ortho_half_height;
+    load_app.toggle_maximize_viewport(ViewportPane::Top); // Back to Quad
+    assert!(
+        (load_app.quad_cameras[ViewportPane::Top.index()].ortho_half_height - custom_top_h).abs()
+            < 1e-6
+    );
+    let _ = fs::remove_dir_all(remote_path.parent().unwrap());
+
+    // 6. Gizmo-pending tools provide a helpful status hint on canvas click
+    for tool in [
+        ActiveTool::Arc,
+        ActiveTool::Move,
+        ActiveTool::Rotate,
+        ActiveTool::Scale,
+        ActiveTool::Offset,
+        ActiveTool::TapeMeasure,
+        ActiveTool::PaintBucket,
+        ActiveTool::Window,
+        ActiveTool::Door,
+        ActiveTool::Roof,
+        ActiveTool::Section,
+    ] {
+        app.set_active_tool(tool);
+        app.status_message.clear();
+        app.handle_viewport_primary_click(Vec3d::new(1000.0, 1000.0, 0.0));
+        assert!(
+            !app.status_message.is_empty(),
+            "Expected helpful status message on canvas click for {tool:?}"
+        );
+    }
+}
+
+struct FailingTeamworkBridge;
+
+impl TeamworkUiBridge for FailingTeamworkBridge {
+    fn join(
+        &mut self,
+        _server_url: &str,
+        _username: &str,
+        _doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        Err("connection refused".into())
+    }
+
+    fn reserve(
+        &mut self,
+        _element_ids: &[ElementId],
+        _username: &str,
+        _doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        Err("409 conflict: held by Lin".into())
+    }
+
+    fn send_and_receive(
+        &mut self,
+        _username: &str,
+        _doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        Err("rebase conflict on wall #1".into())
+    }
+
+    fn release_all(
+        &mut self,
+        _username: &str,
+        _doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        Err("server unreachable".into())
+    }
+
+    fn status(&self, doc: &Document) -> TeamworkStatus {
+        TeamworkStatus::offline_from_doc(doc, "http://127.0.0.1:7878", "Bo")
+    }
+}
+
+struct MutatingSyncBridge;
+
+impl TeamworkUiBridge for MutatingSyncBridge {
+    fn join(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        doc.elements.remove(&2);
+        doc.section_plane = SectionPlane {
+            enabled: true,
+            origin: Vec3d::new(0.0, 0.0, 1400.0),
+            normal: Vec3d::Z,
+            poche_rgb: [34, 36, 40],
+        };
+        Ok(TeamworkStatus {
+            connected: true,
+            server_url: server_url.into(),
+            username: username.into(),
+            project_id: Some("sync-proj".into()),
+            active_users: vec![username.into()],
+            reserved_count: doc.reservations.len(),
+            last_sync_revision: doc.revision,
+            message: "Joined".into(),
+        })
+    }
+
+    fn reserve(
+        &mut self,
+        _element_ids: &[ElementId],
+        _username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        Ok(self.status(doc))
+    }
+
+    fn send_and_receive(
+        &mut self,
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        doc.elements.remove(&1);
+        Ok(TeamworkStatus {
+            connected: true,
+            server_url: "http://127.0.0.1:7878".into(),
+            username: username.into(),
+            project_id: Some("sync-proj".into()),
+            active_users: vec![username.into()],
+            reserved_count: doc.reservations.len(),
+            last_sync_revision: doc.revision,
+            message: "Synced".into(),
+        })
+    }
+
+    fn release_all(
+        &mut self,
+        _username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        Ok(self.status(doc))
+    }
+
+    fn status(&self, doc: &Document) -> TeamworkStatus {
+        TeamworkStatus::offline_from_doc(doc, "http://127.0.0.1:7878", "Bo")
+    }
+}
+
+#[test]
+fn teamwork_errors_surface_atomic_offline_reserve_and_post_sync_reconcile() {
+    // 1. Empty selection Reserve rejects with clear error and NEVER locks element #1
+    let mut app = StudioApp::new_headless(Document::new("Atomic Teamwork"));
+    app.submit_command("WA 0,0 5m,0").unwrap();
+    app.submit_command("WA 0,3m 5m,3m").unwrap();
+    app.teamwork_username = "Bo".into();
+    app.doc.active_selection.clear();
+    assert!(app.teamwork_reserve_selected().is_err());
+    assert!(app.doc.reservations.is_empty());
+    assert!(app.status_message.contains("select one or more elements"));
+
+    // 2. Multi-select offline Reserve is atomic: conflict on #2 must NOT partially reserve #1
+    app.doc.reservations.insert(2, "Lin".into());
+    app.doc.active_selection = vec![1, 2];
+    let err = app.teamwork_reserve_selected().unwrap_err();
+    assert!(err.contains("Lin"));
+    assert!(app.status_message.contains("Lin"));
+    assert!(
+        !app.doc.reservations.contains_key(&1),
+        "Offline Reserve must be atomic and not partially lock #1 on #2 conflict"
+    );
+
+    // 3. Failing live bridge surfaces every error into status_message
+    app.set_teamwork_bridge(Box::new(FailingTeamworkBridge));
+    assert!(app.teamwork_join().is_err());
+    assert!(app.status_message.contains("connection refused"));
+    app.doc.active_selection = vec![1];
+    assert!(app.teamwork_reserve_selected().is_err());
+    assert!(app.status_message.contains("409 conflict"));
+    assert!(app.teamwork_send_and_receive().is_err());
+    assert!(app.status_message.contains("rebase conflict"));
+    assert!(app.teamwork_release_all().is_err());
+    assert!(app.status_message.contains("server unreachable"));
+
+    // 4. Join & Send/Receive reconcile selection, section_mode, dirty digest, and last_vcb_amend
+    let mut sync_app = StudioApp::new_headless(Document::new("Sync Reconcile"));
+    sync_app.submit_command("WA 0,0 5m,0").unwrap();
+    sync_app.submit_command("WA 0,3m 5m,3m").unwrap();
+    assert!(sync_app.dirty);
+    sync_app.doc.active_selection = vec![1, 2];
+    sync_app.set_teamwork_bridge(Box::new(MutatingSyncBridge));
+
+    sync_app.teamwork_join().unwrap();
+    assert_eq!(sync_app.doc.active_selection, vec![1]);
+    assert_eq!(sync_app.section_mode, SectionMode::ZCutPlan);
+    assert!((sync_app.section_offset_mm - 1400.0).abs() < 1e-6);
+    assert!(!sync_app.dirty);
+
+    sync_app.dirty = true;
+    sync_app.teamwork_send_and_receive().unwrap();
+    assert!(sync_app.doc.active_selection.is_empty());
+    assert!(!sync_app.dirty);
 }

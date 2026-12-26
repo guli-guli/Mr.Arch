@@ -3,8 +3,8 @@
 
 use crate::camera::{CameraFrame, CameraState, ContentViewport};
 use crate::raster::{
-    bitmap_text_width, draw_bitmap_text, draw_bitmap_text_scaled, pick_nice_scale_bar,
-    render_pane_rgba, CPlaneOrientation, PaneRenderConfig,
+    bitmap_text_width, draw_bitmap_text, draw_bitmap_text_scaled, format_bitmap_label,
+    pick_nice_scale_bar, render_pane_rgba, CPlaneOrientation, PaneRenderConfig,
 };
 use crate::style::StylePalette;
 use crate::{RenderError, DEFAULT_LANDSCAPE_HEIGHT, DEFAULT_LANDSCAPE_WIDTH};
@@ -109,10 +109,18 @@ pub fn render_quad_viewport_png_with_dims(
         ]),
     );
 
+    let header_h = if !opts.title.trim().is_empty() && dims.content_h >= 96 {
+        20u32.min(dims.content_h / 6)
+    } else {
+        0
+    };
+    let panes_y = dims.content_y + header_h;
+    let panes_h = dims.content_h.saturating_sub(header_h).max(2);
+
     let left_w = (dims.content_w / 2).max(1);
     let right_w = dims.content_w.saturating_sub(left_w).max(1);
-    let top_h = (dims.content_h / 2).max(1);
-    let bot_h = dims.content_h.saturating_sub(top_h).max(1);
+    let top_h = (panes_h / 2).max(1);
+    let bot_h = panes_h.saturating_sub(top_h).max(1);
 
     struct QuadPaneSpec {
         badge: &'static str,
@@ -129,7 +137,7 @@ pub fn render_quad_viewport_png_with_dims(
         QuadPaneSpec {
             badge: "TOP",
             x: dims.content_x,
-            y: dims.content_y,
+            y: panes_y,
             w: left_w,
             h: top_h,
             preset: CameraPreset::TopPlan,
@@ -139,7 +147,7 @@ pub fn render_quad_viewport_png_with_dims(
         QuadPaneSpec {
             badge: "PERSPECTIVE",
             x: dims.content_x + left_w,
-            y: dims.content_y,
+            y: panes_y,
             w: right_w,
             h: top_h,
             preset: CameraPreset::SectionPerspective,
@@ -149,7 +157,7 @@ pub fn render_quad_viewport_png_with_dims(
         QuadPaneSpec {
             badge: "FRONT",
             x: dims.content_x,
-            y: dims.content_y + top_h,
+            y: panes_y + top_h,
             w: left_w,
             h: bot_h,
             preset: CameraPreset::SouthElevation,
@@ -159,7 +167,7 @@ pub fn render_quad_viewport_png_with_dims(
         QuadPaneSpec {
             badge: "RIGHT",
             x: dims.content_x + left_w,
-            y: dims.content_y + top_h,
+            y: panes_y + top_h,
             w: right_w,
             h: bot_h,
             preset: CameraPreset::EastElevation,
@@ -185,7 +193,52 @@ pub fn render_quad_viewport_png_with_dims(
         };
         let (pane_img, _, _) = render_pane_rgba(bodies, &cfg);
         blit_image(&mut canvas, &pane_img, pane.x, pane.y);
-        draw_viewport_badge(&mut canvas, pane.x + 10, pane.y + 10, pane.badge, &palette);
+        draw_viewport_badge(
+            &mut canvas,
+            pane.x,
+            pane.y,
+            pane.w,
+            pane.h,
+            pane.badge,
+            &palette,
+        );
+    }
+
+    // Subtle non-overlapping top header bar when `QuadViewportOptions::title` is non-empty
+    if header_h > 0 {
+        let hdr_bg = Rgba([
+            palette.title_bg_rgb[0],
+            palette.title_bg_rgb[1],
+            palette.title_bg_rgb[2],
+            255,
+        ]);
+        let hdr_fg = Rgba([
+            palette.title_fg_rgb[0],
+            palette.title_fg_rgb[1],
+            palette.title_fg_rgb[2],
+            255,
+        ]);
+        fill_rect(
+            &mut canvas,
+            dims.content_x,
+            dims.content_y,
+            dims.content_w,
+            header_h,
+            hdr_bg,
+        );
+        let title_txt = format!(
+            "{}  |  {}",
+            format_bitmap_label(&opts.title, "4-VIEWPORT"),
+            opts.style.label().to_ascii_uppercase()
+        );
+        draw_bitmap_text(
+            &mut canvas,
+            dims.content_x + 8,
+            dims.content_y + (header_h.saturating_sub(7)) / 2,
+            &title_txt,
+            hdr_fg,
+            dims.content_x + dims.content_w.saturating_sub(6),
+        );
     }
 
     // Crisp splitter dividers & outer frame
@@ -196,13 +249,23 @@ pub fn render_quad_viewport_png_with_dims(
         255,
     ]);
     let split_x = dims.content_x + left_w;
-    let split_y = dims.content_y + top_h;
+    let split_y = panes_y + top_h;
+    if header_h > 0 {
+        fill_rect(
+            &mut canvas,
+            dims.content_x,
+            panes_y.saturating_sub(1),
+            dims.content_w,
+            1,
+            splitter,
+        );
+    }
     fill_rect(
         &mut canvas,
         split_x.saturating_sub(1),
-        dims.content_y,
+        panes_y,
         2,
-        dims.content_h,
+        panes_h,
         splitter,
     );
     fill_rect(
@@ -224,6 +287,208 @@ pub fn render_quad_viewport_png_with_dims(
     );
 
     encode_rgba_png(&canvas).map(|bytes| (dims, bytes))
+}
+
+/// Non-overlapping rectangle (`x, y, w, h`) inside a rendered sheet canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SheetRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl SheetRect {
+    pub(crate) fn right(self) -> u32 {
+        self.x + self.w
+    }
+
+    pub(crate) fn bottom(self) -> u32 {
+        self.y + self.h
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_rect(self, inner: SheetRect) -> bool {
+        inner.x >= self.x
+            && inner.y >= self.y
+            && inner.right() <= self.right()
+            && inner.bottom() <= self.bottom()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn intersects(self, other: SheetRect) -> bool {
+        self.w > 0
+            && self.h > 0
+            && other.w > 0
+            && other.h > 0
+            && self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+/// Complete bounded layout of an architectural drawing sheet (standard right-side title block
+/// or compact bottom title strip for small custom sheet sizes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SheetLayout {
+    pub content: SheetRect,
+    pub outer: SheetRect,
+    pub inner: SheetRect,
+    pub draw_area: SheetRect,
+    pub title_block: SheetRect,
+    pub compact_title_block: bool,
+    pub cells: [SheetRect; 4],
+    pub hdr_h: u32,
+}
+
+pub(crate) fn compute_sheet_layout(dims: AlignedDims) -> SheetLayout {
+    let content = SheetRect {
+        x: dims.content_x,
+        y: dims.content_y,
+        w: dims.content_w,
+        h: dims.content_h,
+    };
+
+    let min_dim = dims.content_w.min(dims.content_h);
+    let margin = (min_dim / 56)
+        .clamp(2, 20)
+        .min(dims.content_w / 12)
+        .min(dims.content_h / 12);
+    let outer = SheetRect {
+        x: dims.content_x + margin,
+        y: dims.content_y + margin,
+        w: dims.content_w.saturating_sub(margin * 2).max(1),
+        h: dims.content_h.saturating_sub(margin * 2).max(1),
+    };
+
+    let inner_inset = if outer.w >= 48 && outer.h >= 48 {
+        5u32
+    } else if outer.w >= 12 && outer.h >= 12 {
+        2u32
+    } else {
+        0u32
+    };
+    let inner = SheetRect {
+        x: outer.x + inner_inset,
+        y: outer.y + inner_inset,
+        w: outer.w.saturating_sub(inner_inset * 2).max(1),
+        h: outer.h.saturating_sub(inner_inset * 2).max(1),
+    };
+
+    let (draw_area, title_block, compact_title_block) = if inner.w >= 320 && inner.h >= 160 {
+        let tb_gap = 8u32;
+        let max_tb = (inner.w / 3).max(1);
+        let tb_w = ((inner.w as f64 * 0.172).round() as u32)
+            .clamp(112, 252)
+            .min(max_tb);
+        let draw_w = inner.w.saturating_sub(tb_w + tb_gap).max(1);
+        let tb_x = inner.x + draw_w + tb_gap;
+        let tb_w_clamped = inner.right().saturating_sub(tb_x);
+        (
+            SheetRect {
+                x: inner.x,
+                y: inner.y,
+                w: draw_w,
+                h: inner.h,
+            },
+            SheetRect {
+                x: tb_x,
+                y: inner.y + 1,
+                w: tb_w_clamped.saturating_sub(1).max(1),
+                h: inner.h.saturating_sub(2).max(1),
+            },
+            false,
+        )
+    } else {
+        // Compact bottom title strip strictly inside inner border for small sizes (e.g. 64×64, 220×180)
+        let tb_h = if inner.h >= 24 {
+            (inner.h / 4).clamp(11, 26).min(inner.h.saturating_sub(12))
+        } else {
+            (inner.h / 3).max(1)
+        };
+        let sep = if inner.h >= 20 { 2u32 } else { 1u32 };
+        let draw_h = inner.h.saturating_sub(tb_h + sep).max(1);
+        let tb_y = (inner.y + draw_h + sep).min(inner.bottom());
+        let tb_h_clamped = inner.bottom().saturating_sub(tb_y);
+        (
+            SheetRect {
+                x: inner.x,
+                y: inner.y,
+                w: inner.w,
+                h: draw_h,
+            },
+            SheetRect {
+                x: inner.x + 1,
+                y: tb_y,
+                w: inner.w.saturating_sub(2).max(1),
+                h: tb_h_clamped.saturating_sub(1).max(1),
+            },
+            true,
+        )
+    };
+
+    let pad = (draw_area.w.min(draw_area.h) / 30).clamp(1, 10);
+    let gap = (draw_area.w.min(draw_area.h) / 30).clamp(1, 10);
+    let grid_x = draw_area.x + pad.min(draw_area.w / 4);
+    let grid_y = draw_area.y + pad.min(draw_area.h / 4);
+    let grid_w = draw_area
+        .right()
+        .saturating_sub(grid_x)
+        .saturating_sub(pad.min(draw_area.w / 4))
+        .max(2);
+    let grid_h = draw_area
+        .bottom()
+        .saturating_sub(grid_y)
+        .saturating_sub(pad.min(draw_area.h / 4))
+        .max(2);
+    let eff_gap_x = gap.min(grid_w.saturating_sub(2));
+    let eff_gap_y = gap.min(grid_h.saturating_sub(2));
+    let cell_w = (grid_w.saturating_sub(eff_gap_x) / 2).max(1);
+    let cell_h = (grid_h.saturating_sub(eff_gap_y) / 2).max(1);
+    let hdr_h = if cell_h >= 40 {
+        24u32.min(cell_h / 5).max(12)
+    } else {
+        0
+    };
+
+    let cells = [
+        SheetRect {
+            x: grid_x,
+            y: grid_y,
+            w: cell_w,
+            h: cell_h,
+        },
+        SheetRect {
+            x: grid_x + cell_w + eff_gap_x,
+            y: grid_y,
+            w: cell_w,
+            h: cell_h,
+        },
+        SheetRect {
+            x: grid_x,
+            y: grid_y + cell_h + eff_gap_y,
+            w: cell_w,
+            h: cell_h,
+        },
+        SheetRect {
+            x: grid_x + cell_w + eff_gap_x,
+            y: grid_y + cell_h + eff_gap_y,
+            w: cell_w,
+            h: cell_h,
+        },
+    ];
+
+    SheetLayout {
+        content,
+        outer,
+        inner,
+        draw_area,
+        title_block,
+        compact_title_block,
+        cells,
+        hdr_h,
+    }
 }
 
 /// Renders a one-stop archival A3 construction drawing sheet PNG (`default 1536×1088`, always
@@ -266,62 +531,82 @@ pub fn render_sheet_preview_png_with_dims(
     let plan_cut_z = resolve_plan_cut_z(opts.plan_cut_z_mm, scene_bbox);
     let section_cut_y = resolve_section_cut_y(opts.section_cut_y_mm, scene_bbox);
 
-    // Double archival sheet border inside AlignedDims content area
-    let margin = (dims.content_w.min(dims.content_h) / 56).clamp(8, 20);
-    let outer_x = dims.content_x + margin;
-    let outer_y = dims.content_y + margin;
-    let outer_w = dims.content_w.saturating_sub(margin * 2).max(128);
-    let outer_h = dims.content_h.saturating_sub(margin * 2).max(96);
-
-    stroke_rect(&mut canvas, outer_x, outer_y, outer_w, outer_h, 2, ink_dark);
-    let inner_inset = 5u32;
-    let inner_x = outer_x + inner_inset;
-    let inner_y = outer_y + inner_inset;
-    let inner_w = outer_w.saturating_sub(inner_inset * 2).max(64);
-    let inner_h = outer_h.saturating_sub(inner_inset * 2).max(64);
-    stroke_rect(&mut canvas, inner_x, inner_y, inner_w, inner_h, 1, ink_mid);
-
-    // Right-hand Architectural Title Block (~17% of inner width, clamped 150..252 px)
-    let tb_w = ((inner_w as f64 * 0.172).round() as u32).clamp(140, 252);
-    let draw_w = inner_w.saturating_sub(tb_w + 10).max(64);
-    let tb_x = inner_x + draw_w + 10;
-    let tb_y = inner_y + 1;
-    let tb_h = inner_h.saturating_sub(2);
-
-    // Separator rule between 4-viewport drawing area and vertical title block
-    fill_rect(
+    // Bounded double archival sheet border + title block strictly inside AlignedDims content area
+    let layout = compute_sheet_layout(dims);
+    let border_t = if layout.outer.w >= 120 && layout.outer.h >= 120 {
+        2
+    } else {
+        1
+    };
+    stroke_rect(
         &mut canvas,
-        tb_x.saturating_sub(2),
-        inner_y,
-        2,
-        inner_h,
+        layout.outer.x,
+        layout.outer.y,
+        layout.outer.w,
+        layout.outer.h,
+        border_t,
         ink_dark,
     );
-    fill_rect(
-        &mut canvas,
-        tb_x,
-        tb_y,
-        tb_w.saturating_sub(1),
-        tb_h,
-        title_panel_bg,
-    );
+    if layout.inner.w < layout.outer.w && layout.inner.h < layout.outer.h {
+        stroke_rect(
+            &mut canvas,
+            layout.inner.x,
+            layout.inner.y,
+            layout.inner.w,
+            layout.inner.h,
+            1,
+            ink_mid,
+        );
+    }
 
-    // 2×2 coordinated architectural viewport boxes
-    let pad = 10u32;
-    let gap = 10u32;
-    let grid_x = inner_x + pad;
-    let grid_y = inner_y + pad;
-    let grid_w = draw_w.saturating_sub(pad * 2).max(64);
-    let grid_h = inner_h.saturating_sub(pad * 2).max(64);
-    let cell_w = grid_w.saturating_sub(gap) / 2;
-    let cell_h = grid_h.saturating_sub(gap) / 2;
-    let hdr_h = 24u32.min(cell_h / 6).max(16);
+    let tb = layout.title_block;
+    if layout.compact_title_block {
+        fill_rect(
+            &mut canvas,
+            layout.inner.x,
+            tb.y.saturating_sub(1),
+            layout.inner.w,
+            1,
+            ink_dark,
+        );
+    } else {
+        fill_rect(
+            &mut canvas,
+            tb.x.saturating_sub(2),
+            layout.inner.y,
+            2,
+            layout.inner.h,
+            ink_dark,
+        );
+    }
+    fill_rect(&mut canvas, tb.x, tb.y, tb.w, tb.h, title_panel_bg);
 
+    let hdr_h = layout.hdr_h;
     let cells = [
-        (grid_x, grid_y, cell_w, cell_h),
-        (grid_x + cell_w + gap, grid_y, cell_w, cell_h),
-        (grid_x, grid_y + cell_h + gap, cell_w, cell_h),
-        (grid_x + cell_w + gap, grid_y + cell_h + gap, cell_w, cell_h),
+        (
+            layout.cells[0].x,
+            layout.cells[0].y,
+            layout.cells[0].w,
+            layout.cells[0].h,
+        ),
+        (
+            layout.cells[1].x,
+            layout.cells[1].y,
+            layout.cells[1].w,
+            layout.cells[1].h,
+        ),
+        (
+            layout.cells[2].x,
+            layout.cells[2].y,
+            layout.cells[2].w,
+            layout.cells[2].h,
+        ),
+        (
+            layout.cells[3].x,
+            layout.cells[3].y,
+            layout.cells[3].w,
+            layout.cells[3].h,
+        ),
     ];
 
     // --- 01 · FLOOR PLAN +1.500M ---
@@ -539,23 +824,41 @@ pub fn render_sheet_preview_png_with_dims(
         ink_mid,
     );
 
-    // --- Right-Hand Architectural Title Block ---
+    // --- Architectural Title Block (side column or compact bottom strip) ---
     let plan_world_per_px = (2.0 * plan_frame.ortho_half_height) / f64::from(p0_h.max(1));
-    draw_sheet_title_block(
-        &mut canvas,
-        tb_x,
-        tb_y,
-        tb_w.saturating_sub(1),
-        tb_h,
-        doc,
-        opts,
-        plan_world_per_px,
-        ink_dark,
-        ink_mid,
-        ink_muted,
-        accent_col,
-        paper_rgba,
-    );
+    let resolved_scale =
+        compute_sheet_scale_label(&opts.scale_label, plan_world_per_px, dims.canvas_h);
+    if layout.compact_title_block {
+        draw_compact_sheet_title_strip(
+            &mut canvas,
+            tb.x,
+            tb.y,
+            tb.w,
+            tb.h,
+            doc,
+            opts,
+            &resolved_scale,
+            ink_dark,
+            accent_col,
+        );
+    } else {
+        draw_sheet_title_block(
+            &mut canvas,
+            tb.x,
+            tb.y,
+            tb.w,
+            tb.h,
+            doc,
+            opts,
+            &resolved_scale,
+            plan_world_per_px,
+            ink_dark,
+            ink_mid,
+            ink_muted,
+            accent_col,
+            paper_rgba,
+        );
+    }
 
     encode_rgba_png(&canvas).map(|bytes| (dims, bytes))
 }
@@ -597,64 +900,119 @@ fn resolve_section_cut_y(requested_y: f64, bbox: Option<BBox3d>) -> f64 {
     }
 }
 
-/// Extracts sorted, deduplicated structural grid coordinates `(xs, ys)` from BIM elements or bbox.
-fn extract_structural_grid_axes(doc: &Document, bbox: Option<BBox3d>) -> (Vec<f64>, Vec<f64>) {
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
+/// Extracts sorted, deduplicated structural grid coordinates `(xs, ys)` prioritizing real
+/// `Column` centers first, falling back to `Wall` centerlines only when `< 2` column axes
+/// exist (never mixing terrace `Slab` vertices and never fabricating synthetic equal bays).
+pub(crate) fn extract_structural_grid_axes(
+    doc: &Document,
+    bbox: Option<BBox3d>,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut col_xs = Vec::new();
+    let mut col_ys = Vec::new();
+    let mut wall_xs = Vec::new();
+    let mut wall_ys = Vec::new();
 
     for el in doc.elements.values() {
         match el {
             BimElement::Column { center, .. } => {
-                xs.push(center.x);
-                ys.push(center.y);
+                col_xs.push(center.x);
+                col_ys.push(center.y);
             }
             BimElement::Wall { start, end, .. } => {
                 if (start.x - end.x).abs() < 20.0 {
-                    xs.push((start.x + end.x) * 0.5);
+                    wall_xs.push((start.x + end.x) * 0.5);
                 }
                 if (start.y - end.y).abs() < 20.0 {
-                    ys.push((start.y + end.y) * 0.5);
-                }
-            }
-            BimElement::Slab { outer_loop, .. } => {
-                for p in outer_loop {
-                    xs.push(p.x);
-                    ys.push(p.y);
+                    wall_ys.push((start.y + end.y) * 0.5);
                 }
             }
             _ => {}
         }
     }
 
-    let mut xs = dedupe_sorted_coords(xs, 150.0);
-    let mut ys = dedupe_sorted_coords(ys, 150.0);
+    let col_xs = dedupe_sorted_coords(col_xs, 150.0);
+    let col_ys = dedupe_sorted_coords(col_ys, 150.0);
+    let wall_xs = dedupe_sorted_coords(wall_xs, 150.0);
+    let wall_ys = dedupe_sorted_coords(wall_ys, 150.0);
+
+    let mut xs = if col_xs.len() >= 2 {
+        col_xs
+    } else if wall_xs.len() >= 2 {
+        wall_xs
+    } else {
+        let mut merged = col_xs;
+        merged.extend(wall_xs);
+        dedupe_sorted_coords(merged, 150.0)
+    };
+
+    let mut ys = if col_ys.len() >= 2 {
+        col_ys
+    } else if wall_ys.len() >= 2 {
+        wall_ys
+    } else {
+        let mut merged = col_ys;
+        merged.extend(wall_ys);
+        dedupe_sorted_coords(merged, 150.0)
+    };
 
     if let Some(bb) = bbox {
         if xs.len() < 2 {
-            let mid_x = (bb.min.x + bb.max.x) * 0.5;
-            xs = dedupe_sorted_coords(vec![bb.min.x, mid_x, bb.max.x], 150.0);
+            xs = dedupe_sorted_coords(vec![bb.min.x, bb.max.x], 150.0);
         }
         if ys.len() < 2 {
-            let mid_y = (bb.min.y + bb.max.y) * 0.5;
-            ys = dedupe_sorted_coords(vec![bb.min.y, mid_y, bb.max.y], 150.0);
+            ys = dedupe_sorted_coords(vec![bb.min.y, bb.max.y], 150.0);
         }
     }
 
-    // Keep at most 6 clean structural grid lines per axis
-    if xs.len() > 6 {
-        let first = xs[0];
-        let last = *xs.last().unwrap();
-        let step = (last - first) / 4.0;
-        xs = (0..=4).map(|i| first + f64::from(i) * step).collect();
-    }
-    if ys.len() > 6 {
-        let first = ys[0];
-        let last = *ys.last().unwrap();
-        let step = (last - first) / 4.0;
-        ys = (0..=4).map(|i| first + f64::from(i) * step).collect();
-    }
+    // Subsample only real coordinates if overcrowded (never invent synthetic divisions)
+    xs = subsample_real_axes(xs, 6);
+    ys = subsample_real_axes(ys, 6);
 
     (xs, ys)
+}
+
+fn subsample_real_axes(coords: Vec<f64>, max_count: usize) -> Vec<f64> {
+    if coords.len() <= max_count || max_count < 2 {
+        return coords;
+    }
+    let last_idx = coords.len() - 1;
+    let mut out: Vec<f64> = Vec::with_capacity(max_count);
+    for i in 0..max_count {
+        let idx = ((i * last_idx) as f64 / (max_count - 1) as f64).round() as usize;
+        let val = coords[idx.min(last_idx)];
+        if out.last().is_none_or(|&prev| (val - prev).abs() > 1e-6) {
+            out.push(val);
+        }
+    }
+    out
+}
+
+/// Derives an accurate A3 printed scale label from the Floor Plan orthographic scale, or labels
+/// auto-fit views clearly as `NTS / FIT ~1:N` alongside the exact metric graphic scale bar.
+pub(crate) fn compute_sheet_scale_label(
+    requested_label: &str,
+    plan_world_per_px: f64,
+    canvas_h_px: u32,
+) -> String {
+    if !plan_world_per_px.is_finite() || plan_world_per_px <= 1e-6 || canvas_h_px == 0 {
+        return "NTS / FIT".to_string();
+    }
+    // A3 landscape paper height = 297 mm
+    let paper_mm_per_px = 297.0 / f64::from(canvas_h_px);
+    let actual_denom = (plan_world_per_px / paper_mm_per_px).round().max(1.0) as u64;
+
+    let req = requested_label.trim();
+    if let Some(rest) = req.strip_prefix("1:") {
+        if let Ok(req_denom) = rest.trim().parse::<u64>() {
+            if req_denom > 0 {
+                let rel_err = (actual_denom as f64 - req_denom as f64).abs() / (req_denom as f64);
+                if rel_err <= 0.10 {
+                    return format!("1:{actual_denom}");
+                }
+            }
+        }
+    }
+    format!("NTS / FIT ~1:{actual_denom}")
 }
 
 fn dedupe_sorted_coords(mut vals: Vec<f64>, tol: f64) -> Vec<f64> {
@@ -700,45 +1058,38 @@ fn draw_plan_structural_grids_and_dims(
     let mid_y = bbox.map(|b| b.center().y).unwrap_or(0.0);
 
     let bubble_r = 9i32;
+    let min_bubble_sep = bubble_r * 2 + 2;
     let top_bubble_y = 14i32;
     let left_bubble_x = 16i32;
-    let dim_top_y = (top_bubble_y + bubble_r + 12).min((h as i32) / 4);
-    let dim_left_x = (left_bubble_x + bubble_r + 14).min((w as i32) / 4);
 
-    // Project X axes -> vertical grid lines + top numbered bubbles (1..N)
-    let mut x_screen: Vec<(f64, i32)> = Vec::new();
-    for (idx, &x_mm) in xs.iter().enumerate() {
+    // Collect visible X axes first so we can stagger close bubbles and number sequentially
+    let mut visible_x: Vec<(f64, i32)> = Vec::new();
+    for &x_mm in &xs {
         let Some(proj) = frame.project_point(Vec3d::new(x_mm, mid_y, gz), vp) else {
             continue;
         };
         let sx = proj.screen.x.round() as i32;
-        if sx < dim_left_x + 8 || sx > (w as i32) - 14 {
+        if sx < left_bubble_x + bubble_r + 22 || sx > (w as i32) - 14 {
             continue;
         }
-        x_screen.push((x_mm, sx));
-        draw_line_2d(
-            img,
-            sx,
-            top_bubble_y + bubble_r,
-            sx,
-            (h as i32) - 10,
-            grid_col,
-            true,
-        );
-        draw_grid_bubble(
-            img,
-            sx,
-            top_bubble_y,
-            bubble_r,
-            &format!("{}", idx + 1),
-            paper_rgba,
-            ink_dark,
-        );
+        visible_x.push((x_mm, sx));
     }
+    visible_x.sort_by_key(|&(_, sx)| sx);
+    let x_needs_stagger = visible_x
+        .windows(2)
+        .any(|pair| (pair[1].1 - pair[0].1) < min_bubble_sep);
+    let dim_top_y = (top_bubble_y
+        + bubble_r
+        + if x_needs_stagger {
+            bubble_r * 2 + 14
+        } else {
+            12
+        })
+    .min((h as i32) / 3);
 
-    // Project Y axes -> horizontal grid lines + left lettered bubbles (A..Z)
-    let mut y_screen: Vec<(f64, i32)> = Vec::new();
-    for (idx, &y_mm) in ys.iter().enumerate() {
+    // Collect visible Y axes and detect whether left bubbles need staggering
+    let mut visible_y: Vec<(f64, i32)> = Vec::new();
+    for &y_mm in &ys {
         let Some(proj) = frame.project_point(Vec3d::new(mid_x, y_mm, gz), vp) else {
             continue;
         };
@@ -746,20 +1097,71 @@ fn draw_plan_structural_grids_and_dims(
         if sy < dim_top_y + 10 || sy > (h as i32) - 14 {
             continue;
         }
-        y_screen.push((y_mm, sy));
-        let letter = (b'A' + (idx as u8 % 26)) as char;
-        draw_line_2d(
-            img,
-            left_bubble_x + bubble_r,
-            sy,
-            (w as i32) - 10,
-            sy,
-            grid_col,
-            true,
-        );
+        visible_y.push((y_mm, sy));
+    }
+    visible_y.sort_by_key(|&(_, sy)| sy);
+    let y_needs_stagger = visible_y
+        .windows(2)
+        .any(|pair| (pair[1].1 - pair[0].1) < min_bubble_sep);
+    let dim_left_x = (left_bubble_x
+        + bubble_r
+        + if y_needs_stagger {
+            bubble_r * 2 + 16
+        } else {
+            14
+        })
+    .min((w as i32) / 3);
+
+    // Project X axes -> vertical grid lines + sequentially numbered staggered top bubbles (1..N)
+    let mut x_screen: Vec<(f64, i32)> = Vec::new();
+    let mut x_row_last = [i32::MIN / 4; 2];
+    for &(x_mm, sx) in &visible_x {
+        if sx < dim_left_x + 8 || sx > (w as i32) - 14 {
+            continue;
+        }
+        let seq_idx = x_screen.len() + 1;
+        x_screen.push((x_mm, sx));
+        let row = if sx - x_row_last[0] >= min_bubble_sep {
+            0
+        } else if sx - x_row_last[1] >= min_bubble_sep {
+            1
+        } else {
+            usize::from(x_row_last[1] < x_row_last[0])
+        };
+        x_row_last[row] = sx;
+        let by = top_bubble_y + (row as i32) * (bubble_r * 2 + 2);
+        draw_line_2d(img, sx, by + bubble_r, sx, (h as i32) - 10, grid_col, true);
         draw_grid_bubble(
             img,
-            left_bubble_x,
+            sx,
+            by,
+            bubble_r,
+            &format!("{seq_idx}"),
+            paper_rgba,
+            ink_dark,
+        );
+    }
+
+    // Project Y axes -> horizontal grid lines + sequentially lettered staggered left bubbles (A..Z)
+    let mut y_screen: Vec<(f64, i32)> = Vec::new();
+    let mut y_col_last = [i32::MIN / 4; 2];
+    for &(y_mm, sy) in &visible_y {
+        let seq_idx = y_screen.len();
+        y_screen.push((y_mm, sy));
+        let col = if sy - y_col_last[0] >= min_bubble_sep {
+            0
+        } else if sy - y_col_last[1] >= min_bubble_sep {
+            1
+        } else {
+            usize::from(y_col_last[1] < y_col_last[0])
+        };
+        y_col_last[col] = sy;
+        let bx = left_bubble_x + (col as i32) * (bubble_r * 2 + 2);
+        let letter = (b'A' + (seq_idx as u8 % 26)) as char;
+        draw_line_2d(img, bx + bubble_r, sy, (w as i32) - 10, sy, grid_col, true);
+        draw_grid_bubble(
+            img,
+            bx,
             sy,
             bubble_r,
             &letter.to_string(),
@@ -913,16 +1315,54 @@ fn draw_sheet_viewport_frame(
     header_fg: Rgba<u8>,
     border_col: Rgba<u8>,
 ) {
-    fill_rect(canvas, x, y, w, hdr_h, header_bg);
+    if hdr_h > 0 {
+        fill_rect(canvas, x, y, w, hdr_h, header_bg);
+        draw_bitmap_text(
+            canvas,
+            x + 8,
+            y + (hdr_h.saturating_sub(7)) / 2,
+            title,
+            header_fg,
+            x + w.saturating_sub(6),
+        );
+    }
     stroke_rect(canvas, x, y, w, h, 1, border_col);
-    draw_bitmap_text(
-        canvas,
-        x + 8,
-        y + (hdr_h.saturating_sub(7)) / 2,
-        title,
-        header_fg,
-        x + w.saturating_sub(6),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_compact_sheet_title_strip(
+    canvas: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    doc: &Document,
+    opts: &SheetPreviewOptions,
+    resolved_scale: &str,
+    ink_dark: Rgba<u8>,
+    accent_col: Rgba<u8>,
+) {
+    if w < 12 || h < 8 {
+        return;
+    }
+    let max_x = x + w.saturating_sub(3);
+    let lx = x + 4;
+    let proj_lbl = format_bitmap_label(&doc.metadata.project_name, "(UNTITLED)");
+    let summary = format!(
+        "{} | {} | {}",
+        opts.sheet_number.to_ascii_uppercase(),
+        resolved_scale,
+        proj_lbl
     );
+    let ty = y + (h.saturating_sub(7)) / 2;
+    draw_bitmap_text(canvas, lx, ty, &summary, accent_col, max_x);
+    if h >= 20 {
+        let foot = format!("MR.ARCH V0.2.0 · {}X{}", canvas.width(), canvas.height());
+        let ty2 = (y + h.saturating_sub(9)).min(y + h.saturating_sub(1));
+        if ty2 >= ty + 9 {
+            draw_bitmap_text(canvas, lx, ty2, &foot, ink_dark, max_x);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -934,6 +1374,7 @@ fn draw_sheet_title_block(
     h: u32,
     doc: &Document,
     opts: &SheetPreviewOptions,
+    resolved_scale: &str,
     plan_world_per_px: f64,
     ink_dark: Rgba<u8>,
     ink_mid: Rgba<u8>,
@@ -942,148 +1383,212 @@ fn draw_sheet_title_block(
     paper_rgba: Rgba<u8>,
 ) {
     let max_x = x + w.saturating_sub(6);
-    let lx = x + 12;
-    let mut cy = y + 14;
+    let lx = x + 10;
+
+    // Reserve footer FIRST so upper sections never collide with it on short custom sheets
+    let footer_h = if h >= 88 { 32u32 } else { 0u32 };
+    let foot_y = y + h.saturating_sub(footer_h);
+    let body_max_y = foot_y.saturating_sub(8);
+
+    if footer_h > 0 {
+        fill_rect(
+            canvas,
+            x + 8,
+            foot_y.saturating_sub(6),
+            w.saturating_sub(16),
+            1,
+            ink_mid,
+        );
+        draw_bitmap_text(canvas, lx, foot_y, "MR.ARCH V0.2.0", ink_dark, max_x);
+        draw_bitmap_text(
+            canvas,
+            lx,
+            foot_y + 12,
+            &format!("A3 {}X{}", canvas.width(), canvas.height()),
+            ink_muted,
+            max_x,
+        );
+    }
+
+    let mut cy = y + 12;
 
     // 1. Studio brand band — Mist Architect (compliant brand naming)
-    fill_rect(canvas, x + 1, y, w.saturating_sub(2), 54, ink_dark);
-    let mut tx = lx;
-    draw_bitmap_text_scaled(canvas, &mut tx, cy, "MIST", paper_rgba, max_x, 2);
-    cy += 18;
-    draw_bitmap_text(
-        canvas,
-        lx,
-        cy,
-        "ARCHITECT STUDIO",
-        Rgba([0xC8, 0xD2, 0xDC, 255]),
-        max_x,
-    );
-    cy = y + 66;
+    let brand_h = 54u32.min(body_max_y.saturating_sub(y));
+    if brand_h >= 24 {
+        fill_rect(canvas, x + 1, y, w.saturating_sub(2), brand_h, ink_dark);
+        let mut tx = lx;
+        let brand_scale = if brand_h >= 44 && w >= 128 { 2 } else { 1 };
+        draw_bitmap_text_scaled(canvas, &mut tx, cy, "MIST", paper_rgba, max_x, brand_scale);
+        let sub_y = cy + if brand_scale == 2 { 18 } else { 11 };
+        if sub_y + 8 <= y + brand_h {
+            draw_bitmap_text(
+                canvas,
+                lx,
+                sub_y,
+                "ARCHITECT STUDIO",
+                Rgba([0xC8, 0xD2, 0xDC, 255]),
+                max_x,
+            );
+        }
+        cy = y + brand_h + 10;
+    }
 
     // 2. Project info
-    draw_bitmap_text(canvas, lx, cy, "PROJECT", ink_muted, max_x);
-    cy += 12;
-    let proj_ascii = sanitize_ascii_label(&doc.metadata.project_name);
-    draw_bitmap_text(canvas, lx, cy, &proj_ascii, ink_dark, max_x);
-    cy += 18;
-    fill_rect(canvas, x + 8, cy, w.saturating_sub(16), 1, ink_mid);
-    cy += 12;
-
-    // 3. Sheet number & scale
-    draw_bitmap_text(canvas, lx, cy, "SHEET", ink_muted, max_x);
-    cy += 12;
-    let mut sx = lx;
-    let sheet_lbl = format!("SHEET {}", opts.sheet_number.to_ascii_uppercase());
-    let scale_factor = if w >= 200 { 2 } else { 1 };
-    draw_bitmap_text_scaled(
-        canvas,
-        &mut sx,
-        cy,
-        &sheet_lbl,
-        accent_col,
-        max_x,
-        scale_factor,
-    );
-    cy += if scale_factor == 2 { 22 } else { 14 };
-    let scale_str = format!("SCALE {}", opts.scale_label.to_ascii_uppercase());
-    draw_bitmap_text(canvas, lx, cy, &scale_str, ink_dark, max_x);
-    cy += 14;
-    draw_bitmap_text(
-        canvas,
-        lx,
-        cy,
-        &sanitize_ascii_label(&opts.sheet_title),
-        ink_muted,
-        max_x,
-    );
-    cy += 18;
-    fill_rect(canvas, x + 8, cy, w.saturating_sub(16), 1, ink_mid);
-    cy += 14;
-
-    // 4. North Arrow + Graphic Scale Bar
-    let north_cx = (x + w / 2) as i32;
-    let north_cy = (cy + 24) as i32;
-    let nr = 18i32;
-    draw_circle_outline(canvas, north_cx, north_cy, nr, ink_dark);
-    draw_line_2d(
-        canvas,
-        north_cx,
-        north_cy + nr - 3,
-        north_cx,
-        north_cy - nr + 2,
-        ink_dark,
-        false,
-    );
-    draw_line_2d(
-        canvas,
-        north_cx - 6,
-        north_cy + 4,
-        north_cx,
-        north_cy - nr + 2,
-        ink_dark,
-        false,
-    );
-    draw_line_2d(
-        canvas,
-        north_cx + 6,
-        north_cy + 4,
-        north_cx,
-        north_cy - nr + 2,
-        ink_dark,
-        false,
-    );
-    // Fill right half of arrow head for classic architectural North symbol
-    for dy in 0..=16 {
-        let half_span = ((dy as f32 / 16.0) * 6.0).round() as i32;
-        for dx in 0..=half_span {
-            set_pixel_checked(canvas, north_cx + dx, north_cy - nr + 3 + dy, ink_dark);
-        }
+    if cy + 32 <= body_max_y {
+        draw_bitmap_text(canvas, lx, cy, "PROJECT", ink_muted, max_x);
+        cy += 11;
+        let proj_lbl = format_bitmap_label(&doc.metadata.project_name, "(UNTITLED)");
+        draw_bitmap_text(canvas, lx, cy, &proj_lbl, ink_dark, max_x);
+        cy += 15;
+        fill_rect(canvas, x + 8, cy, w.saturating_sub(16), 1, ink_mid);
+        cy += 10;
+    } else {
+        return;
     }
-    draw_bitmap_text(
-        canvas,
-        (north_cx - 2).max(0) as u32,
-        (north_cy - nr - 11).max(0) as u32,
-        "N",
-        ink_dark,
-        max_x,
-    );
-    cy += 54;
 
-    // Metric Graphic Scale Bar derived from Floor Plan orthographic scale
-    draw_bitmap_text(canvas, lx, cy, "GRAPHIC SCALE", ink_muted, max_x);
-    cy += 12;
-    let max_bar = f64::from(w.saturating_sub(28)).clamp(48.0, 180.0);
-    let (bar_px, scale_txt) = pick_nice_scale_bar(plan_world_per_px, 40.0, max_bar)
-        .map(|(_, px, lbl)| (px, lbl))
-        .unwrap_or((80, "5M".to_string()));
-    let bx = lx;
-    let by = cy;
-    stroke_rect(canvas, bx, by, bar_px.max(24), 8, 1, ink_dark);
-    let segs = 4u32;
-    let seg_w = (bar_px.max(24)) / segs;
-    for s in 0..segs {
-        if s % 2 == 0 {
-            fill_rect(canvas, bx + s * seg_w, by, seg_w, 8, ink_dark);
-        }
+    // 3. Sheet number & derived scale
+    let scale_factor = if w >= 200 && body_max_y.saturating_sub(cy) >= 220 {
+        2
+    } else {
+        1
+    };
+    let sheet_sec_h = 11 + (if scale_factor == 2 { 22 } else { 13 }) + 13 + 14 + 10;
+    if cy + sheet_sec_h <= body_max_y {
+        draw_bitmap_text(canvas, lx, cy, "SHEET", ink_muted, max_x);
+        cy += 11;
+        let mut sx = lx;
+        let sheet_lbl = format!("SHEET {}", opts.sheet_number.to_ascii_uppercase());
+        draw_bitmap_text_scaled(
+            canvas,
+            &mut sx,
+            cy,
+            &sheet_lbl,
+            accent_col,
+            max_x,
+            scale_factor,
+        );
+        cy += if scale_factor == 2 { 22 } else { 13 };
+        let scale_str = format!("SCALE {resolved_scale}");
+        draw_bitmap_text(canvas, lx, cy, &scale_str, ink_dark, max_x);
+        cy += 13;
+        draw_bitmap_text(
+            canvas,
+            lx,
+            cy,
+            &format_bitmap_label(&opts.sheet_title, "(UNTITLED SHEET)"),
+            ink_muted,
+            max_x,
+        );
+        cy += 14;
+        fill_rect(canvas, x + 8, cy, w.saturating_sub(16), 1, ink_mid);
+        cy += 10;
+    } else {
+        return;
     }
-    draw_bitmap_text(canvas, bx, by + 11, "0", ink_dark, max_x);
-    let lbl_w = bitmap_text_width(&scale_txt, 1);
-    draw_bitmap_text(
-        canvas,
-        (bx + bar_px).saturating_sub(lbl_w),
-        by + 11,
-        &scale_txt,
-        ink_dark,
-        max_x,
-    );
-    cy += 28;
-    fill_rect(canvas, x + 8, cy, w.saturating_sub(16), 1, ink_mid);
-    cy += 14;
 
-    // 5. BIM Quantity Summary
+    // 4. North Arrow (only if vertical budget fits cleanly above footer)
+    if cy + 56 <= body_max_y {
+        let north_cx = (x + w / 2) as i32;
+        let north_cy = (cy + 24) as i32;
+        let nr = 18i32;
+        draw_circle_outline(canvas, north_cx, north_cy, nr, ink_dark);
+        draw_line_2d(
+            canvas,
+            north_cx,
+            north_cy + nr - 3,
+            north_cx,
+            north_cy - nr + 2,
+            ink_dark,
+            false,
+        );
+        draw_line_2d(
+            canvas,
+            north_cx - 6,
+            north_cy + 4,
+            north_cx,
+            north_cy - nr + 2,
+            ink_dark,
+            false,
+        );
+        draw_line_2d(
+            canvas,
+            north_cx + 6,
+            north_cy + 4,
+            north_cx,
+            north_cy - nr + 2,
+            ink_dark,
+            false,
+        );
+        for dy in 0..=16 {
+            let half_span = ((dy as f32 / 16.0) * 6.0).round() as i32;
+            for dx in 0..=half_span {
+                set_pixel_checked(canvas, north_cx + dx, north_cy - nr + 3 + dy, ink_dark);
+            }
+        }
+        draw_bitmap_text(
+            canvas,
+            (north_cx - 2).max(0) as u32,
+            (north_cy - nr - 11).max(0) as u32,
+            "N",
+            ink_dark,
+            max_x,
+        );
+        cy += 54;
+    }
+
+    // 5. Metric Graphic Scale Bar derived from Floor Plan orthographic scale
+    if cy + 44 <= body_max_y {
+        draw_bitmap_text(canvas, lx, cy, "GRAPHIC SCALE", ink_muted, max_x);
+        cy += 12;
+        let max_bar = f64::from(w.saturating_sub(24)).clamp(32.0, 180.0);
+        let min_bar = 28.0_f64.min(max_bar);
+        let (bar_px, scale_txt) = pick_nice_scale_bar(plan_world_per_px, min_bar, max_bar)
+            .map(|(_, px, lbl)| (px, lbl))
+            .unwrap_or((max_bar.round() as u32, "NTS".to_string()));
+        let bx = lx;
+        let by = cy;
+        let bar_w = bar_px.max(24).min(w.saturating_sub(20).max(8));
+        stroke_rect(canvas, bx, by, bar_w, 8, 1, ink_dark);
+        let segs = 4u32;
+        let seg_w = (bar_w / segs).max(1);
+        for s in 0..segs {
+            if s % 2 == 0 {
+                fill_rect(canvas, bx + s * seg_w, by, seg_w, 8, ink_dark);
+            }
+        }
+        draw_bitmap_text(canvas, bx, by + 11, "0", ink_dark, max_x);
+        let lbl_w = bitmap_text_width(&scale_txt, 1);
+        draw_bitmap_text(
+            canvas,
+            (bx + bar_w).saturating_sub(lbl_w).max(bx + 12),
+            by + 11,
+            &scale_txt,
+            ink_dark,
+            max_x,
+        );
+        cy += 26;
+        fill_rect(canvas, x + 8, cy, w.saturating_sub(16), 1, ink_mid);
+        cy += 12;
+    }
+
+    // 6. BIM Quantity Summary (strictly clipped above body_max_y)
+    if cy + 16 > body_max_y {
+        return;
+    }
     draw_bitmap_text(canvas, lx, cy, "BIM QUANTITIES", accent_col, max_x);
     cy += 16;
 
+    let metrics = collect_bim_quantity_lines(doc);
+    for line in metrics {
+        if cy + 10 > body_max_y {
+            break;
+        }
+        draw_bitmap_text(canvas, lx, cy, &line, ink_dark, max_x);
+        cy += 15;
+    }
+}
+
+pub(crate) fn collect_bim_quantity_lines(doc: &Document) -> Vec<String> {
     let gfa = doc.gross_floor_area_m2();
     let glazing = doc.glazing_area_m2();
     let wall_area = compute_wall_facade_area_m2(doc);
@@ -1097,59 +1602,31 @@ fn draw_sheet_title_block(
     let mut slabs = 0usize;
     let mut cols = 0usize;
     let mut openings = 0usize;
-    let mut roofs = 0usize;
+    let mut roofs_shells = 0usize;
     for el in doc.elements.values() {
         match el {
             BimElement::Wall { .. } => walls += 1,
             BimElement::Slab { .. } => slabs += 1,
             BimElement::Column { .. } => cols += 1,
             BimElement::Opening { .. } => openings += 1,
-            BimElement::Roof { .. } => roofs += 1,
+            BimElement::Roof { .. } | BimElement::NurbsSurface { .. } => roofs_shells += 1,
             _ => {}
         }
     }
 
-    let metrics = [
-        format!("GFA:      {gfa:.1} M2"),
-        format!("GLAZING:  {glazing:.1} M2"),
-        format!("WWR:      {wwr_pct:.1}%"),
-        format!("ELEMENTS: {}", doc.elements.len()),
-        format!("WALLS:    {walls}"),
-        format!("SLABS:    {slabs}"),
-        format!("COLUMNS:  {cols}"),
-        format!("OPENINGS: {openings}"),
-        format!("ROOFS:    {roofs}"),
-        format!("STORIES:  {}", doc.stories.len()),
-        format!("REVISION: R{}", doc.revision),
-    ];
-
-    for line in metrics {
-        if cy + 12 >= y + h.saturating_sub(36) {
-            break;
-        }
-        draw_bitmap_text(canvas, lx, cy, &line, ink_dark, max_x);
-        cy += 15;
-    }
-
-    // 6. Bottom archival footer stamp
-    let foot_y = y + h.saturating_sub(32);
-    fill_rect(
-        canvas,
-        x + 8,
-        foot_y.saturating_sub(6),
-        w.saturating_sub(16),
-        1,
-        ink_mid,
-    );
-    draw_bitmap_text(canvas, lx, foot_y, "MR.ARCH V0.2.0", ink_dark, max_x);
-    draw_bitmap_text(
-        canvas,
-        lx,
-        foot_y + 12,
-        &format!("A3 {}X{}", canvas.width(), canvas.height()),
-        ink_muted,
-        max_x,
-    );
+    vec![
+        format!("GFA:          {gfa:.1} M2"),
+        format!("GLAZING:      {glazing:.1} M2"),
+        format!("WWR:          {wwr_pct:.1}%"),
+        format!("ELEMENTS:     {}", doc.elements.len()),
+        format!("WALLS:        {walls}"),
+        format!("SLABS:        {slabs}"),
+        format!("COLUMNS:      {cols}"),
+        format!("OPENINGS:     {openings}"),
+        format!("ROOFS/SHELLS: {roofs_shells}"),
+        format!("STORIES:      {}", doc.stories.len()),
+        format!("REVISION:     R{}", doc.revision),
+    ]
 }
 
 fn compute_wall_facade_area_m2(doc: &Document) -> f64 {
@@ -1168,25 +1645,28 @@ fn compute_wall_facade_area_m2(doc: &Document) -> f64 {
     mm2 * 1e-6
 }
 
-fn sanitize_ascii_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/' | ':' | '#')
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "MIST PROJECT".to_string()
-    } else {
-        trimmed.to_ascii_uppercase()
+fn draw_viewport_badge(
+    img: &mut RgbaImage,
+    pane_x: u32,
+    pane_y: u32,
+    pane_w: u32,
+    pane_h: u32,
+    label: &str,
+    palette: &StylePalette,
+) {
+    let inset_x = 10u32.min(pane_w / 6);
+    let inset_y = 10u32.min(pane_h / 6);
+    let x = pane_x + inset_x;
+    let y = pane_y + inset_y;
+    let max_bw = (pane_x + pane_w).saturating_sub(x + 2);
+    let max_bh = (pane_y + pane_h).saturating_sub(y + 2);
+    if max_bw < 12 || max_bh < 12 {
+        return;
     }
-}
 
-fn draw_viewport_badge(img: &mut RgbaImage, x: u32, y: u32, label: &str, palette: &StylePalette) {
     let tw = bitmap_text_width(label, 1);
-    let bw = tw + 14;
-    let bh = 18;
+    let bw = (tw + 14).min(max_bw);
+    let bh = 18u32.min(max_bh);
     let bg = Rgba([
         palette.title_bg_rgb[0],
         palette.title_bg_rgb[1],
@@ -1207,7 +1687,16 @@ fn draw_viewport_badge(img: &mut RgbaImage, x: u32, y: u32, label: &str, palette
     ]);
     fill_rect(img, x, y, bw, bh, bg);
     stroke_rect(img, x, y, bw, bh, 1, rule);
-    draw_bitmap_text(img, x + 7, y + 5, label, fg, x + bw.saturating_sub(2));
+    if bw > 8 {
+        draw_bitmap_text(
+            img,
+            x + 5,
+            y + (bh.saturating_sub(7)) / 2,
+            label,
+            fg,
+            x + bw.saturating_sub(3),
+        );
+    }
 }
 
 fn draw_grid_bubble(

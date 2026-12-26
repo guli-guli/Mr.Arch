@@ -1140,8 +1140,12 @@ fn isocurve_edges_render_thinner_and_lighter_than_creases_in_png_and_svg() {
             "SVG isocurves layer should use palette isocurve_rgb for {style:?}"
         );
         assert!(
-            iso_group.contains("stroke-opacity="),
-            "SVG isocurves layer must be subtly translucent"
+            iso_group.contains("opacity="),
+            "SVG isocurves layer must use group-level opacity"
+        );
+        assert!(
+            !iso_group.contains("stroke-opacity="),
+            "SVG isocurves layer must use group opacity rather than per-line stroke-opacity"
         );
     }
 }
@@ -1417,4 +1421,498 @@ fn sheet_preview_png_handles_empty_document_gracefully() {
     let png = render_sheet_preview_png(&empty_doc, &[], &SheetPreviewOptions::default()).unwrap();
     let img = image::load_from_memory(&png).unwrap();
     assert_eq!((img.width(), img.height()), (1536, 1088));
+}
+
+#[test]
+fn isocurve_submillimeter_hidden_edge_is_occluded_in_png_and_svg() {
+    let front_wall = BodyMesh::from_box(
+        1,
+        "Front Wall",
+        ElementCategory::Wall,
+        [240, 238, 234, 255],
+        Vec3d::new(-2500.0, 0.0, 0.0),
+        Vec3d::new(2500.0, 200.0, 3000.0),
+    );
+    // Parallel isocurve placed only 0.25 mm behind the opaque front face (y = 0.0 -> y = 0.25)
+    let mut hidden_iso = BodyMesh::from_box(
+        2,
+        "Back NURBS",
+        ElementCategory::NurbsSurface,
+        [210, 210, 210, 255],
+        Vec3d::new(-800.0, 2000.0, 400.0),
+        Vec3d::new(800.0, 2200.0, 2600.0),
+    );
+    hidden_iso.edges.push(FeatureEdge {
+        a: Vec3d::new(0.0, 0.25, 400.0),
+        b: Vec3d::new(0.0, 0.25, 2600.0),
+        kind: EdgeKind::Isocurve,
+        normal_a: Some(Vec3d::NEG_Y),
+        normal_b: None,
+    });
+
+    for far in [40_000.0_f64, 500_000.0_f64] {
+        let fixed_cam = CameraState {
+            eye: Vec3d::new(0.0, -8000.0, 1500.0),
+            target: Vec3d::new(0.0, 0.0, 1500.0),
+            up_hint: Vec3d::Z,
+            fov_deg: 35.0,
+            orthographic: true,
+            ortho_half_height: 1800.0,
+            near: 100.0,
+            far,
+        };
+        let opts = RenderOptions {
+            width: 256,
+            height: 256,
+            style: NprStyle::TechnicalPen,
+            camera_state: Some(fixed_cam),
+            show_grid: false,
+            show_shadows: false,
+            show_title_block: false,
+            ..Default::default()
+        };
+        let png_front = render_png(std::slice::from_ref(&front_wall), &opts).unwrap();
+        let png_both = render_png(&[front_wall.clone(), hidden_iso.clone()], &opts).unwrap();
+        let a = image::load_from_memory(&png_front).unwrap().to_rgba8();
+        let b = image::load_from_memory(&png_both).unwrap().to_rgba8();
+        for y in 96..160 {
+            for x in 96..160 {
+                assert_eq!(
+                    a.get_pixel(x, y),
+                    b.get_pixel(x, y),
+                    "0.25mm hidden Isocurve bled through front wall at ({x}, {y}) with far={far}"
+                );
+            }
+        }
+
+        let svg = render_svg(&[front_wall.clone(), hidden_iso.clone()], &opts).unwrap();
+        let iso_start = svg.find(r#"<g id="isocurves""#).unwrap();
+        let iso_end = svg[iso_start..].find("</g>").unwrap() + iso_start;
+        assert!(
+            !svg[iso_start..iso_end].contains("<line "),
+            "0.25mm hidden Isocurve leaked into SVG with far={far}"
+        );
+    }
+
+    // Coplanar isocurve sitting directly ON the front face (y = 0.0) must remain clearly visible
+    let mut visible_wall = front_wall.clone();
+    visible_wall.edges.push(FeatureEdge {
+        a: Vec3d::new(0.0, 0.0, 400.0),
+        b: Vec3d::new(0.0, 0.0, 2600.0),
+        kind: EdgeKind::Isocurve,
+        normal_a: Some(Vec3d::NEG_Y),
+        normal_b: None,
+    });
+    let cam = CameraState {
+        eye: Vec3d::new(0.0, -8000.0, 1500.0),
+        target: Vec3d::new(0.0, 0.0, 1500.0),
+        up_hint: Vec3d::Z,
+        fov_deg: 35.0,
+        orthographic: true,
+        ortho_half_height: 1800.0,
+        near: 100.0,
+        far: 40_000.0,
+    };
+    let opts = RenderOptions {
+        width: 256,
+        height: 256,
+        style: NprStyle::TechnicalPen,
+        camera_state: Some(cam),
+        show_grid: false,
+        show_shadows: false,
+        show_title_block: false,
+        ..Default::default()
+    };
+    let png_base = render_png(std::slice::from_ref(&front_wall), &opts).unwrap();
+    let png_coplanar = render_png(&[visible_wall.clone()], &opts).unwrap();
+    let img_base = image::load_from_memory(&png_base).unwrap().to_rgba8();
+    let img_cop = image::load_from_memory(&png_coplanar).unwrap().to_rgba8();
+    let diff = img_base
+        .pixels()
+        .zip(img_cop.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(diff > 40, "Coplanar visible isocurve must draw cleanly");
+    let svg_cop = render_svg(&[visible_wall], &opts).unwrap();
+    let iso_start = svg_cop.find(r#"<g id="isocurves""#).unwrap();
+    let iso_end = svg_cop[iso_start..].find("</g>").unwrap() + iso_start;
+    assert!(svg_cop[iso_start..iso_end].contains("<line "));
+}
+
+#[test]
+fn isocurve_backface_culling_and_single_pass_alpha_prevent_beading() {
+    let base_wall = BodyMesh::from_box(
+        1,
+        "Canopy",
+        ElementCategory::NurbsSurface,
+        [235, 232, 224, 255],
+        Vec3d::new(-2000.0, 0.0, 0.0),
+        Vec3d::new(2000.0, 200.0, 3000.0),
+    );
+    let cam = CameraState {
+        eye: Vec3d::new(0.0, -8000.0, 1500.0),
+        target: Vec3d::new(0.0, 0.0, 1500.0),
+        up_hint: Vec3d::Z,
+        fov_deg: 35.0,
+        orthographic: true,
+        ortho_half_height: 1800.0,
+        near: 100.0,
+        far: 40_000.0,
+    };
+    let opts = RenderOptions {
+        width: 256,
+        height: 256,
+        style: NprStyle::TechnicalPen,
+        camera_state: Some(cam),
+        show_grid: false,
+        show_shadows: false,
+        show_title_block: false,
+        ..Default::default()
+    };
+
+    // 1. Back-facing single-sided isocurve (normal +Y pointing away from -Y camera) is culled
+    let mut back_iso = base_wall.clone();
+    back_iso.edges.push(FeatureEdge {
+        a: Vec3d::new(0.0, 0.0, 400.0),
+        b: Vec3d::new(0.0, 0.0, 2600.0),
+        kind: EdgeKind::Isocurve,
+        normal_a: Some(Vec3d::Y),
+        normal_b: None,
+    });
+    let png_base = render_png(std::slice::from_ref(&base_wall), &opts).unwrap();
+    let png_back = render_png(&[back_iso.clone()], &opts).unwrap();
+    assert_eq!(
+        png_base, png_back,
+        "Back-facing single-sided isocurve must be culled in PNG"
+    );
+    let svg_back = render_svg(&[back_iso], &opts).unwrap();
+    let iso_start = svg_back.find(r#"<g id="isocurves""#).unwrap();
+    let iso_end = svg_back[iso_start..].find("</g>").unwrap() + iso_start;
+    assert!(
+        !svg_back[iso_start..iso_end].contains("<line "),
+        "Back-facing single-sided isocurve must be culled in SVG"
+    );
+
+    // 2. Single-pass coverage compositing: 1 segment vs 4 stacked/overlapping segments at a shared
+    // vertex must produce IDENTICAL pixel values (no 0.52 -> 0.77 compound-alpha beading!)
+    let mut single_seg = base_wall.clone();
+    single_seg.edges.push(FeatureEdge {
+        a: Vec3d::new(0.0, 0.0, 400.0),
+        b: Vec3d::new(0.0, 0.0, 2600.0),
+        kind: EdgeKind::Isocurve,
+        normal_a: Some(Vec3d::NEG_Y),
+        normal_b: None,
+    });
+    let mut stacked_segs = base_wall.clone();
+    for _ in 0..4 {
+        stacked_segs.edges.push(FeatureEdge {
+            a: Vec3d::new(0.0, 0.0, 400.0),
+            b: Vec3d::new(0.0, 0.0, 1500.0),
+            kind: EdgeKind::Isocurve,
+            normal_a: Some(Vec3d::NEG_Y),
+            normal_b: None,
+        });
+        stacked_segs.edges.push(FeatureEdge {
+            a: Vec3d::new(0.0, 0.0, 1500.0),
+            b: Vec3d::new(0.0, 0.0, 2600.0),
+            kind: EdgeKind::Isocurve,
+            normal_a: Some(Vec3d::NEG_Y),
+            normal_b: None,
+        });
+    }
+    let png_one = render_png(&[single_seg], &opts).unwrap();
+    let png_four = render_png(&[stacked_segs], &opts).unwrap();
+    let img_one = image::load_from_memory(&png_one).unwrap().to_rgba8();
+    let img_four = image::load_from_memory(&png_four).unwrap().to_rgba8();
+    for y in 90..170 {
+        for x in 120..136 {
+            assert_eq!(
+                img_one.get_pixel(x, y),
+                img_four.get_pixel(x, y),
+                "Overlapping isocurves compounded alpha at ({x}, {y})"
+            );
+        }
+    }
+}
+
+#[test]
+fn sheet_grid_axes_prioritize_real_columns_never_mix_slabs_or_fabricate_bays() {
+    // Document mimicking Courtyard Pavilion: wide terrace slab (-1500..13500), walls (-500, 12500),
+    // and 4 real column bays at 0, 4000, 8000, 12000 (total 8 distinct X coords if slab were mixed!)
+    let mut doc = Document::new("Courtyard Grid Accuracy");
+    let mut ops = vec![
+        Op::AddElement {
+            element: BimElement::Slab {
+                id: 1,
+                name: "Terrace".into(),
+                story_id: 1,
+                layer: "Slabs".into(),
+                outer_loop: Document::rect_loop(-1500.0, -1500.0, 15_000.0, 10_000.0),
+                holes: vec![],
+                thickness_mm: 200.0,
+                offset_mm: 0.0,
+                material: "Stone".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Wall {
+                id: 2,
+                name: "West Wall".into(),
+                story_id: 1,
+                layer: "Walls".into(),
+                start: Vec2d::new(-500.0, 0.0),
+                end: Vec2d::new(-500.0, 7000.0),
+                thickness_mm: 240.0,
+                height_mm: 3300.0,
+                base_offset_mm: 0.0,
+                justification: WallJustification::Center,
+                exterior_side_left: false,
+                material: "Concrete".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Wall {
+                id: 3,
+                name: "East Wall".into(),
+                story_id: 1,
+                layer: "Walls".into(),
+                start: Vec2d::new(12_500.0, 0.0),
+                end: Vec2d::new(12_500.0, 7000.0),
+                thickness_mm: 240.0,
+                height_mm: 3300.0,
+                base_offset_mm: 0.0,
+                justification: WallJustification::Center,
+                exterior_side_left: false,
+                material: "Concrete".into(),
+            },
+        },
+    ];
+    let mut next_id = 10;
+    for &x in &[0.0, 4000.0, 8000.0, 12_000.0] {
+        for &y in &[0.0, 3500.0, 7000.0] {
+            ops.push(Op::AddElement {
+                element: BimElement::Column {
+                    id: next_id,
+                    name: format!("Col {next_id}"),
+                    story_id: 1,
+                    layer: "Columns".into(),
+                    center: Vec2d::new(x, y),
+                    width_mm: 350.0,
+                    depth_mm: 350.0,
+                    height_mm: 3300.0,
+                    circular: false,
+                    material: "Timber".into(),
+                },
+            });
+            next_id += 1;
+        }
+    }
+    doc.apply_op(Op::Batch { ops }).unwrap();
+
+    let (xs, ys) = crate::sheet::extract_structural_grid_axes(&doc, doc.estimate_scene_bbox());
+    assert_eq!(xs, vec![0.0, 4000.0, 8000.0, 12_000.0]);
+    assert_eq!(ys, vec![0.0, 3500.0, 7000.0]);
+
+    // Overcrowded 8 real columns: subsampling must keep ONLY real column coordinates (never fake bays!)
+    let mut dense_doc = Document::new("Dense Columns");
+    let real_xs = [
+        0.0, 1800.0, 3700.0, 6200.0, 8100.0, 10_900.0, 13_400.0, 16_000.0,
+    ];
+    let dense_ops: Vec<Op> = real_xs
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| Op::AddElement {
+            element: BimElement::Column {
+                id: (i + 1) as u64,
+                name: format!("C{i}"),
+                story_id: 1,
+                layer: "Columns".into(),
+                center: Vec2d::new(x, 0.0),
+                width_mm: 300.0,
+                depth_mm: 300.0,
+                height_mm: 3300.0,
+                circular: false,
+                material: "Concrete".into(),
+            },
+        })
+        .collect();
+    dense_doc.apply_op(Op::Batch { ops: dense_ops }).unwrap();
+    let (sub_xs, _) =
+        crate::sheet::extract_structural_grid_axes(&dense_doc, dense_doc.estimate_scene_bbox());
+    assert!(sub_xs.len() <= 6 && sub_xs.len() >= 2);
+    assert_eq!(*sub_xs.first().unwrap(), 0.0);
+    assert_eq!(*sub_xs.last().unwrap(), 16_000.0);
+    for x in &sub_xs {
+        assert!(
+            real_xs.contains(x),
+            "Subsampled grid axis {x} is fabricated instead of a real column coordinate"
+        );
+    }
+}
+
+#[test]
+fn sheet_scale_label_unicode_fallback_and_nurbs_quantities() {
+    // 10m vs 100m auto-fit plans must NOT both falsely claim 1:100
+    let s10 = crate::sheet::compute_sheet_scale_label("1:100", 33.2, 1088);
+    let s100 = crate::sheet::compute_sheet_scale_label("1:100", 332.0, 1088);
+    assert_ne!(s10, s100);
+    assert!(s10.contains("NTS / FIT"));
+    assert!(s100.contains("NTS / FIT"));
+    assert!(s10.contains("1:122"));
+    assert!(s100.contains("1:1216"));
+
+    // Distinct Unicode project names must never silently collapse to "MIST PROJECT"
+    let tea_house = crate::raster::format_bitmap_label("茶室", "(UNTITLED)");
+    let pavilion = crate::raster::format_bitmap_label("云栖亭", "(UNTITLED)");
+    assert_ne!(tea_house, pavilion);
+    assert!(!tea_house.contains("MIST PROJECT"));
+    assert!(!pavilion.contains("MIST PROJECT"));
+    assert!(tea_house.contains("U+8336"));
+
+    // BIM QUANTITIES must count BimElement::NurbsSurface under ROOFS/SHELLS
+    let mut doc = Document::new("NURBS Roof Pavilion");
+    doc.apply_op(Op::AddElement {
+        element: BimElement::NurbsSurface {
+            id: 1,
+            name: "Timber Vault".into(),
+            story_id: 1,
+            layer: "Roofs".into(),
+            surface: mrarch_core::NurbsSurfaceData {
+                degree_u: 1,
+                degree_v: 1,
+                control_grid: vec![
+                    vec![
+                        Vec3d::new(0.0, 0.0, 3300.0),
+                        Vec3d::new(0.0, 4000.0, 3300.0),
+                    ],
+                    vec![
+                        Vec3d::new(6000.0, 0.0, 3300.0),
+                        Vec3d::new(6000.0, 4000.0, 3300.0),
+                    ],
+                ],
+                weight_grid: vec![vec![1.0, 1.0], vec![1.0, 1.0]],
+                knots_u: vec![0.0, 0.0, 1.0, 1.0],
+                knots_v: vec![0.0, 0.0, 1.0, 1.0],
+                thickness_mm: 150.0,
+            },
+            material: "Timber".into(),
+        },
+    })
+    .unwrap();
+    let lines = crate::sheet::collect_bim_quantity_lines(&doc);
+    assert!(
+        lines.iter().any(|l| l.contains("ROOFS/SHELLS: 1")),
+        "Expected NURBS surface counted in ROOFS/SHELLS, got {lines:?}"
+    );
+}
+
+#[test]
+fn small_sheets_and_quad_viewport_stay_bounded_non_overlapping_with_title() {
+    let (doc, bodies) = sample_pavilion_document_and_meshes();
+    for (req_w, req_h) in [
+        (64u32, 64u32),
+        (220, 180),
+        (512, 256),
+        (512, 320),
+        (1536, 1088),
+    ] {
+        let dims = mrarch_core::AlignedDims::snap_to_64(req_w, req_h).unwrap();
+        let layout = crate::sheet::compute_sheet_layout(dims);
+        assert!(
+            layout.content.contains_rect(layout.outer),
+            "{req_w}x{req_h}: outer overflows content"
+        );
+        assert!(
+            layout.outer.contains_rect(layout.inner),
+            "{req_w}x{req_h}: inner overflows outer"
+        );
+        assert!(
+            layout.inner.contains_rect(layout.draw_area),
+            "{req_w}x{req_h}: draw_area overflows inner"
+        );
+        assert!(
+            layout.inner.contains_rect(layout.title_block),
+            "{req_w}x{req_h}: title_block overflows inner"
+        );
+        assert!(
+            !layout.draw_area.intersects(layout.title_block),
+            "{req_w}x{req_h}: draw_area overlaps title_block"
+        );
+        for (i, &c) in layout.cells.iter().enumerate() {
+            assert!(
+                layout.draw_area.contains_rect(c),
+                "{req_w}x{req_h}: cell {i} overflows draw_area"
+            );
+            for (j, &other) in layout.cells.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !c.intersects(other),
+                    "{req_w}x{req_h}: cell {i} overlaps cell {j}"
+                );
+            }
+        }
+
+        let opts = SheetPreviewOptions {
+            width: req_w,
+            height: req_h,
+            ..Default::default()
+        };
+        let (out_dims, png) = render_sheet_preview_png_with_dims(&doc, &bodies, &opts).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(
+            (img.width(), img.height()),
+            (out_dims.canvas_w, out_dims.canvas_h)
+        );
+        // Outer AlignedDims padding margin (when padded, e.g. 220x180 -> 256x192) must remain pure paper!
+        if out_dims.content_x > 0 {
+            let margin_px = img.get_pixel(out_dims.canvas_w - 1, out_dims.canvas_h / 2);
+            assert_eq!(
+                [margin_px[0], margin_px[1], margin_px[2]],
+                [0xFA, 0xF9, 0xF5],
+                "{req_w}x{req_h}: sheet graphics spilled into right AlignedDims margin"
+            );
+        }
+    }
+
+    // QuadViewportOptions::title renders cleanly when non-empty and narrow badges stay clamped inside margins
+    let narrow_opts = QuadViewportOptions {
+        width: 140,
+        height: 140,
+        title: "Narrow Quad".into(),
+        ..Default::default()
+    };
+    let (ndims, npng) = crate::render_quad_viewport_png_with_dims(&bodies, &narrow_opts).unwrap();
+    let nimg = image::load_from_memory(&npng).unwrap().to_rgba8();
+    let bg = StylePalette::for_style(narrow_opts.style).background;
+    if ndims.content_x > 0 {
+        // Right padding margin outside content bounds must remain pure background (no badge spill!)
+        for y in 0..nimg.height() {
+            let p = nimg.get_pixel(ndims.canvas_w - 1, y);
+            assert_eq!([p[0], p[1], p[2]], bg);
+        }
+    }
+
+    let titled_png = render_quad_viewport_png(
+        &bodies,
+        &QuadViewportOptions {
+            width: 512,
+            height: 384,
+            title: "Pavilion Study".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let untitled_png = render_quad_viewport_png(
+        &bodies,
+        &QuadViewportOptions {
+            width: 512,
+            height: 384,
+            title: String::new(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(
+        titled_png, untitled_png,
+        "Non-empty QuadViewportOptions::title must render header strip"
+    );
 }
