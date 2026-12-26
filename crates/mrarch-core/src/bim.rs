@@ -1,11 +1,44 @@
 //! BIM-Lite semantic building elements, stories, layers, and architectural enums.
 
 use crate::mesh::BodyMesh;
+use crate::nurbs::NurbsSurfaceData;
 use crate::units::Vec2d;
 use serde::{Deserialize, Serialize};
 
 pub type ElementId = u64;
 pub type StoryId = u32;
+
+/// Official IFC 64-character Base64 alphabet for 22-character `GlobalId` compression.
+const IFC_B64: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+
+/// Generates a deterministic, spec-compliant 22-character IFC `GlobalId` from a
+/// project seed and `ElementId` (first char always in `'0'..='3'` per 128-bit IFC rules).
+pub fn deterministic_ifc_guid(project_seed: &str, element_id: ElementId) -> String {
+    // Two independent FNV-1a 64-bit hashes producing a stable 128-bit ID
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for b in project_seed.bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b.wrapping_add(0x5d));
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in element_id.to_le_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= u64::from(b ^ 0xa5);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    let val: u128 = (u128::from(h1) << 64) | u128::from(h2);
+    let mut out = String::with_capacity(22);
+    // Top 2 bits encoded first (range 0..=3), followed by 21 × 6-bit groups
+    out.push(IFC_B64[((val >> 126) & 0x3) as usize] as char);
+    for i in (0..21).rev() {
+        let idx = ((val >> (i * 6)) & 0x3f) as usize;
+        out.push(IFC_B64[idx] as char);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ElementCategory {
@@ -19,6 +52,7 @@ pub enum ElementCategory {
     Stair,
     Room,
     DirectSolid,
+    NurbsSurface,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -241,6 +275,14 @@ pub enum BimElement {
         layer: String,
         mesh: BodyMesh,
     },
+    NurbsSurface {
+        id: ElementId,
+        name: String,
+        story_id: StoryId,
+        layer: String,
+        surface: NurbsSurfaceData,
+        material: String,
+    },
 }
 
 impl BimElement {
@@ -253,7 +295,8 @@ impl BimElement {
             | BimElement::Roof { id, .. }
             | BimElement::Stair { id, .. }
             | BimElement::Room { id, .. }
-            | BimElement::DirectSolid { id, .. } => *id,
+            | BimElement::DirectSolid { id, .. }
+            | BimElement::NurbsSurface { id, .. } => *id,
         }
     }
 
@@ -266,7 +309,8 @@ impl BimElement {
             | BimElement::Roof { name, .. }
             | BimElement::Stair { name, .. }
             | BimElement::Room { name, .. }
-            | BimElement::DirectSolid { name, .. } => name,
+            | BimElement::DirectSolid { name, .. }
+            | BimElement::NurbsSurface { name, .. } => name,
         }
     }
 
@@ -280,6 +324,7 @@ impl BimElement {
             BimElement::Stair { .. } => ElementCategory::Stair,
             BimElement::Room { .. } => ElementCategory::Room,
             BimElement::DirectSolid { .. } => ElementCategory::DirectSolid,
+            BimElement::NurbsSurface { .. } => ElementCategory::NurbsSurface,
         }
     }
 }

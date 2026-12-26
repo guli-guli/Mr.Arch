@@ -136,5 +136,12 @@ fn finite_element(e: &BimElement) -> bool {
         }
         Room { boundary, .. } => boundary.iter().all(|p| p.is_finite()),
         DirectSolid { mesh, .. } => finite_mesh(mesh),
+        NurbsSurface { surface, .. } => {
+            surface.thickness_mm.is_finite()
+                && surface.control_grid.iter().flatten().all(|p| p.is_finite())
+                && surface.weight_grid.iter().flatten().all(|w| w.is_finite())
+                && surface.knots_u.iter().all(|k| k.is_finite())
+                && surface.knots_v.iter().all(|k| k.is_finite())
+        }
     }
 }

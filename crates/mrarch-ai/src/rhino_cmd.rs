@@ -1093,6 +1093,13 @@ pub(crate) fn translate_element(
                 edge.b += delta;
             }
         }
+        BimElement::NurbsSurface { surface, .. } => {
+            for row in &mut surface.control_grid {
+                for p in row {
+                    *p += delta;
+                }
+            }
+        }
     }
     cloned
 }
@@ -1164,6 +1171,12 @@ pub(crate) fn compute_elements_pivot_2d(doc: &Document, ids: &[ElementId]) -> Ve
             }
             BimElement::DirectSolid { mesh, .. } => {
                 if let Some(bb) = mesh.bbox() {
+                    pts.push(Vec3d::new(bb.min.x, bb.min.y, 0.0));
+                    pts.push(Vec3d::new(bb.max.x, bb.max.y, 0.0));
+                }
+            }
+            BimElement::NurbsSurface { surface, .. } => {
+                if let Some(bb) = surface.control_bbox() {
                     pts.push(Vec3d::new(bb.min.x, bb.min.y, 0.0));
                     pts.push(Vec3d::new(bb.max.x, bb.max.y, 0.0));
                 }
@@ -1324,6 +1337,13 @@ pub(crate) fn rotate_element_2d(el: &BimElement, pivot: Vec2d, deg: f64) -> BimE
                 edge.b = rotate_pt3d_z(edge.b, pivot, c, s);
                 edge.normal_a = edge.normal_a.map(|n| rotate_vec3d_z(n, c, s));
                 edge.normal_b = edge.normal_b.map(|n| rotate_vec3d_z(n, c, s));
+            }
+        }
+        BimElement::NurbsSurface { surface, .. } => {
+            for row in &mut surface.control_grid {
+                for p in row {
+                    *p = rotate_pt3d_z(*p, pivot, c, s);
+                }
             }
         }
         BimElement::Opening { .. } => {}

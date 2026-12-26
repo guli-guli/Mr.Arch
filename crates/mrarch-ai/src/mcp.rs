@@ -1225,7 +1225,8 @@ fn dispatch_core_tool(
                                 | BimElement::Roof { story_id, .. }
                                 | BimElement::Stair { story_id, .. }
                                 | BimElement::Room { story_id, .. }
-                                | BimElement::DirectSolid { story_id, .. } => Some(*story_id),
+                                | BimElement::DirectSolid { story_id, .. }
+                                | BimElement::NurbsSurface { story_id, .. } => Some(*story_id),
                                 BimElement::Opening { host_wall_id, .. } => {
                                     match session.doc.elements.get(host_wall_id) {
                                         Some(BimElement::Wall { story_id, .. }) => Some(*story_id),

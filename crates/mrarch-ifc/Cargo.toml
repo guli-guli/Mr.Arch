@@ -1,0 +1,13 @@
+[package]
+name = "mrarch-ifc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bidirectional ISO 10303-21 STEP IFC4/IFC2X3 engine for Archicad & Revit BIM interoperability."
+
+[dependencies]
+mrarch-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

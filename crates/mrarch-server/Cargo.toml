@@ -1,0 +1,17 @@
+[package]
+name = "mrarch-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform Teamwork collaborative BIM HTTP/JSON server & client for Mr.Arch."
+
+[[bin]]
+name = "mrarch-server"
+path = "src/main.rs"
+
+[dependencies]
+mrarch-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -467,7 +467,7 @@ impl ViewportGlRenderer {
             let (rgb, width_px) = match edge.kind {
                 EdgeKind::SectionCut => (palette.section_cut_rgb, palette.section_cut_px),
                 EdgeKind::Boundary => (palette.boundary_rgb, palette.boundary_px),
-                EdgeKind::GridLine => (palette.grid_rgb, 1.0),
+                EdgeKind::GridLine | EdgeKind::Isocurve => (palette.grid_rgb, 1.0),
                 EdgeKind::SharpCrease => {
                     let (is_sil, is_smooth) =
                         if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {

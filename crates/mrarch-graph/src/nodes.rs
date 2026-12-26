@@ -440,7 +440,8 @@ fn compute(kind: NodeKind, a: Args, stories: &BTreeMap<StoryId, Story>) -> Resul
                     | BimElement::Wall { story_id, .. }
                     | BimElement::Room { story_id, .. } => story_id,
                     BimElement::Roof { story_id, .. }
-                    | BimElement::DirectSolid { story_id, .. } => story_id,
+                    | BimElement::DirectSolid { story_id, .. }
+                    | BimElement::NurbsSurface { story_id, .. } => story_id,
                     _ => return Err(GraphError::Input("expected story-based element".into())),
                 };
                 let first = if a.0.contains_key("story") {

@@ -200,6 +200,12 @@ pub struct Document {
     pub revision: u64,
     #[serde(default)]
     pub writer_nonce: u64,
+    /// Teamwork element reservations mapping `ElementId` -> owning architect username.
+    #[serde(default)]
+    pub reservations: BTreeMap<ElementId, String>,
+    /// Optional project identifier when linked to a `mrarch-server` Teamwork server.
+    #[serde(default)]
+    pub teamwork_project_id: Option<String>,
     #[serde(skip)]
     undo_stack: Vec<HistorySnapshot>,
     #[serde(skip)]
@@ -239,6 +245,8 @@ impl Document {
             next_story_id: 2,
             revision: 0,
             writer_nonce: 0,
+            reservations: BTreeMap::new(),
+            teamwork_project_id: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -550,7 +558,8 @@ impl Document {
                     ));
                 }
             }
-            BimElement::DirectSolid { story_id, .. } => {
+            BimElement::DirectSolid { story_id, .. }
+            | BimElement::NurbsSurface { story_id, .. } => {
                 if !self.stories.contains_key(story_id) {
                     return Err(CoreError::StoryNotFound(*story_id));
                 }
@@ -774,6 +783,12 @@ impl Document {
                         pts.push(bb.max);
                     }
                 }
+                BimElement::NurbsSurface { surface, .. } => {
+                    if let Some(bb) = surface.control_bbox() {
+                        pts.push(bb.min);
+                        pts.push(bb.max);
+                    }
+                }
                 BimElement::Opening { .. } => {}
             }
         }
@@ -834,7 +849,16 @@ impl Document {
             file.write_all(&json)?;
             file.sync_all()?;
         }
-        fs::rename(&tmp_path, path)?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            // On Windows, `rename` fails when the destination file already exists.
+            if cfg!(windows) && path.exists() {
+                let _ = fs::remove_file(path);
+                fs::rename(&tmp_path, path)?;
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+        }
         Ok(())
     }
 

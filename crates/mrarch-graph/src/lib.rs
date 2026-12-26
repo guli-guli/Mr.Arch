@@ -496,6 +496,7 @@ impl NodeGraph {
                         | BimElement::Column { story_id, .. }
                         | BimElement::Roof { story_id, .. }
                         | BimElement::DirectSolid { story_id, .. }
+                        | BimElement::NurbsSurface { story_id, .. }
                         | BimElement::Room { story_id, .. } => *story_id,
                         _ => return Err(GraphError::Input("story-based element required".into())),
                     };
@@ -670,6 +671,7 @@ fn assign_id(e: &mut BimElement, key: u64) {
             *id = key;
             mesh.element_id = key;
         }
+        BimElement::NurbsSurface { id, .. } => *id = key,
     }
 }
 

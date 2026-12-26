@@ -752,7 +752,7 @@ pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Opt
     match edge.kind {
         EdgeKind::SectionCut => Some(EdgeTier::SectionCut),
         EdgeKind::Boundary => Some(EdgeTier::Boundary),
-        EdgeKind::GridLine => Some(EdgeTier::Crease),
+        EdgeKind::GridLine | EdgeKind::Isocurve => Some(EdgeTier::Crease),
         EdgeKind::SharpCrease => {
             if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
                 let mid = (edge.a + edge.b) * 0.5;

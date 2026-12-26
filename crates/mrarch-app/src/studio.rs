@@ -496,7 +496,9 @@ impl Tessellator for DefaultTessellator {
                 BimElement::DirectSolid { mesh, .. } => {
                     meshes.push(mesh.clone());
                 }
-                BimElement::Opening { .. } | BimElement::Room { .. } => {}
+                BimElement::NurbsSurface { .. }
+                | BimElement::Opening { .. }
+                | BimElement::Room { .. } => {}
             }
         }
         meshes

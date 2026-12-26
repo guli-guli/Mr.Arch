@@ -12,6 +12,8 @@ pub enum EdgeKind {
     Boundary,
     GridLine,
     SectionCut,
+    /// Subtle U/V isoparametric curve on rational NURBS surfaces (Rhino display style).
+    Isocurve,
 }
 
 /// Planar architectural face loop in world `f64` millimeters.

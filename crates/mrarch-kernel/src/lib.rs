@@ -435,6 +435,9 @@ pub fn tessellate_element(doc: &Document, e: &BimElement) -> Result<Vec<BodyMesh
     let mut m = empty(e, [213, 207, 192, 255]);
     match e {
         BimElement::DirectSolid { mesh, .. } => return Ok(vec![mesh.clone()]),
+        BimElement::NurbsSurface { .. } => {
+            return Err(Geometry("NurbsSurface tessellation pending Track A"));
+        }
         BimElement::Room { .. } | BimElement::Opening { .. } => return Ok(vec![]),
         BimElement::Wall { .. } => return walls::build(doc, e),
         BimElement::Slab {
