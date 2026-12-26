@@ -1,0 +1,13 @@
+[package]
+name = "mrarch-dwg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "2D section slicing, AutoCAD R2000 (AC1015) DXF/DWG export, BIM schedules & OBJ/STL export."
+
+[dependencies]
+mrarch-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

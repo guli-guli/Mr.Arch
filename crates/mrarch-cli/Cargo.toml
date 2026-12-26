@@ -1,0 +1,20 @@
+[package]
+name = "mrarch-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified headless CLI, MCP stdio server & showcase generator for Mr.Arch."
+
+[[bin]]
+name = "mrarch"
+path = "src/main.rs"
+
+[dependencies]
+mrarch-core.workspace = true
+mrarch-kernel.workspace = true
+mrarch-graph.workspace = true
+mrarch-dwg.workspace = true
+mrarch-ai.workspace = true
+mrarch-render.workspace = true
+serde_json.workspace = true

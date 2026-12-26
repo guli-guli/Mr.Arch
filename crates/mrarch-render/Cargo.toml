@@ -1,0 +1,15 @@
+[package]
+name = "mrarch-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Real-time & publication 3D-to-2D NPR architectural renderer (64px-aligned PNG + layered SVG)."
+
+[dependencies]
+mrarch-core.workspace = true
+glam.workspace = true
+image.workspace = true
+earcutr.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "mrarch-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native macOS GPU desktop studio UI for Mr.Arch (eframe + glow OpenGL 3.2 Core / GLSL 150)."
+
+[dependencies]
+mrarch-core.workspace = true
+mrarch-render.workspace = true
+eframe.workspace = true
+glam.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

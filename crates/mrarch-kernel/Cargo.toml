@@ -1,0 +1,13 @@
+[package]
+name = "mrarch-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Geometric & topological kernel for Mr.Arch (wall joins, openings, push-pull, raycast & snapping)."
+
+[dependencies]
+mrarch-core.workspace = true
+earcutr.workspace = true
+serde.workspace = true
+thiserror.workspace = true
