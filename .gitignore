@@ -1,0 +1,18 @@
+# Rust build outputs
+/target/
+**/target/
+
+# macOS & editor files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Packaged release artifacts
+/release/*.zip
+/release/*.app/
+/release/*.dmg
+
+# Local scratch & temp renders
+*.tmp
+.mrarch-autosave.*
