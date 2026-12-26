@@ -8,8 +8,10 @@
 //! frames on `stdout` with zero diagnostic logging pollution.
 
 use crate::rhino_cmd::{
-    build_rect_walls_batch, compute_elements_pivot_2d, rotate_element_2d, translate_element,
-    RectWallsSpec, RhinoCommandExecutor,
+    build_cascade_safe_delete_op, build_rect_walls_batch, collect_story_bound_dz_warnings,
+    compute_elements_pivot_2d, diff_elements_report, rotate_element_2d, translate_element,
+    validate_column_grid_dims, validate_element_rotation_2d, RectWallsSpec, RhinoCommandExecutor,
+    MAX_COLUMN_GRID_COUNT,
 };
 use crate::voice::parse_and_execute_voice;
 use mrarch_core::{
@@ -18,7 +20,7 @@ use mrarch_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -54,22 +56,65 @@ impl McpToolDef {
     }
 }
 
+/// Structured error returned by [`McpExtensionHost::call_tool`], distinguishing
+/// JSON-RPC `-32602` parameter validation errors from `result.isError = true` domain failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpToolError {
+    /// Missing required parameter or schema/type mismatch (reported as JSON-RPC `-32602`).
+    InvalidParams(String),
+    /// Domain, geometric, or I/O execution failure (reported as `result.isError = true`).
+    DomainFailure(String),
+}
+
+impl McpToolError {
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
+        Self::InvalidParams(msg.into())
+    }
+
+    pub fn domain(msg: impl Into<String>) -> Self {
+        Self::DomainFailure(msg.into())
+    }
+}
+
+impl std::fmt::Display for McpToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidParams(m) | Self::DomainFailure(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for McpToolError {}
+
+impl From<String> for McpToolError {
+    fn from(s: String) -> Self {
+        Self::DomainFailure(s)
+    }
+}
+
+impl From<&str> for McpToolError {
+    fn from(s: &str) -> Self {
+        Self::DomainFailure(s.to_string())
+    }
+}
+
 /// Pluggable extension host enabling downstream crates (`mrarch-cli`) to mount extra
-/// MCP tools (`graph_evaluate`, `render_npr`, `export_dxf`, `bim_schedule`) into [`McpSession`].
+/// MCP tools (`graph_evaluate`, `render_npr`, `export_dxf`, `bim_schedule`) or override core tools
+/// inside [`McpSession`].
 pub trait McpExtensionHost {
     fn extra_tools(&self) -> Vec<McpToolDef>;
 
-    /// Attempts to handle `name`.
-    /// - Returns `None` if `name` is not owned by this extension host.
+    /// Attempts to handle `name` (given precedence matching [`McpSession::list_all_tools`]).
+    /// - Returns `None` if `name` is not handled by this extension host (falls through to core).
     /// - Returns `Some(Ok(val))` on tool success.
-    /// - Returns `Some(Err(msg))` on domain/execution failure (reported as `result.isError = true`
-    ///   with automatic document rollback).
+    /// - Returns `Some(Err(McpToolError::InvalidParams(msg)))` for JSON-RPC `-32602` with rollback.
+    /// - Returns `Some(Err(McpToolError::DomainFailure(msg)))` for `result.isError = true` with rollback.
     fn call_tool(
         &mut self,
         name: &str,
         args: Value,
         doc: &mut Document,
-    ) -> Option<Result<Value, String>>;
+    ) -> Option<Result<Value, McpToolError>>;
 }
 
 /// Stateful MCP JSON-RPC 2.0 session owning the active [`Document`], Rhino command cursor,
@@ -184,12 +229,12 @@ pub fn handle_jsonrpc_message(session: &mut McpSession, raw_message: &str) -> Op
     let has_id = obj.contains_key("id");
     let req_id = match obj.get("id") {
         None => Value::Null,
-        Some(v) if v.is_string() || v.is_number() || v.is_null() => v.clone(),
+        Some(v) if v.is_string() || v.is_i64() || v.is_u64() => v.clone(),
         Some(_) => {
             return Some(encode_error(
                 Value::Null,
                 JSONRPC_INVALID_REQUEST,
-                "Invalid Request: 'id' must be a string, number, or null",
+                "Invalid Request: 'id' must be a string or integer",
             ));
         }
     };
@@ -214,10 +259,27 @@ pub fn handle_jsonrpc_message(session: &mut McpSession, raw_message: &str) -> Op
 
     // Notifications carry no `id` and MUST NOT produce a response frame.
     if !has_id {
-        if method == "notifications/initialized" {
+        if method == "notifications/initialized" && session.initialized {
             session.client_ready = true;
         }
         return None;
+    }
+
+    let requires_handshake = matches!(
+        method,
+        "tools/list"
+            | "tools/call"
+            | "resources/list"
+            | "resources/read"
+            | "prompts/list"
+            | "prompts/get"
+    );
+    if requires_handshake && (!session.initialized || !session.client_ready) {
+        return Some(encode_error(
+            req_id,
+            JSONRPC_INVALID_REQUEST,
+            "Invalid Request: MCP initialization handshake ('initialize' + 'notifications/initialized') must complete first",
+        ));
     }
 
     let dispatch_res = match method {
@@ -242,18 +304,34 @@ pub fn handle_jsonrpc_message(session: &mut McpSession, raw_message: &str) -> Op
 }
 
 /// Serves line-delimited JSON-RPC 2.0 over arbitrary `BufRead` / `Write` streams.
+///
+/// Decodes each frame as UTF-8 individually so a single malformed byte line produces
+/// a `-32700` parse error response without dropping subsequent valid requests.
 pub fn serve_reader_writer<R: BufRead, W: Write>(
     session: &mut McpSession,
     mut reader: R,
     mut writer: W,
 ) -> io::Result<()> {
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let resp = encode_error(
+                    Value::Null,
+                    JSONRPC_PARSE_ERROR,
+                    format!("Parse error: invalid UTF-8 frame ({err})"),
+                );
+                writeln!(writer, "{resp}")?;
+                writer.flush()?;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -317,13 +395,61 @@ fn handle_initialize(
     session: &mut McpSession,
     params: Option<&Value>,
 ) -> Result<Value, (i32, String)> {
-    let map = ensure_optional_object(params)?;
-    let requested = map
-        .and_then(|m| m.get("protocolVersion"))
-        .and_then(Value::as_str);
+    if session.initialized {
+        return Err((
+            JSONRPC_INVALID_REQUEST,
+            "Invalid Request: MCP session is already initialized".into(),
+        ));
+    }
+
+    let Some(map) = params.and_then(Value::as_object) else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: 'initialize' requires a params object".into(),
+        ));
+    };
+
+    let Some(requested) = map
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: 'initialize' requires non-empty string 'protocolVersion'".into(),
+        ));
+    };
+
+    if !map.get("capabilities").is_some_and(Value::is_object) {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: 'initialize' requires object 'capabilities'".into(),
+        ));
+    }
+
+    let Some(client_info) = map.get("clientInfo").and_then(Value::as_object) else {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: 'initialize' requires object 'clientInfo'".into(),
+        ));
+    };
+    let valid_name = client_info
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let valid_ver = client_info
+        .get("version")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !valid_name || !valid_ver {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            "Invalid params: 'clientInfo' requires non-empty string 'name' and 'version'".into(),
+        ));
+    }
 
     let negotiated = match requested {
-        Some(MCP_PROTOCOL_VERSION_2024) => MCP_PROTOCOL_VERSION_2024,
+        MCP_PROTOCOL_VERSION_2024 => MCP_PROTOCOL_VERSION_2024,
         _ => MCP_PROTOCOL_VERSION_2025,
     };
 
@@ -485,7 +611,7 @@ fn handle_prompts_get(
     };
 
     let args_obj = match map.get("arguments") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::Object(m)) => Some(m),
         Some(_) => {
             return Err((
@@ -577,18 +703,21 @@ enum ToolCallError {
     DomainFailure(String),
 }
 
-fn wrap_tool_success(structured: Value) -> Value {
-    let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
-    json!({
+fn wrap_tool_success(payload: Value) -> Value {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    let mut res = json!({
         "content": [
             {
                 "type": "text",
                 "text": text
             }
         ],
-        "structuredContent": structured,
         "isError": false
-    })
+    });
+    if payload.is_object() {
+        res["structuredContent"] = payload;
+    }
+    res
 }
 
 fn wrap_tool_domain_error(doc: &Document, message: impl Into<String>) -> Value {
@@ -610,11 +739,22 @@ fn wrap_tool_domain_error(doc: &Document, message: impl Into<String>) -> Value {
     })
 }
 
+fn restore_session_snapshot(
+    session: &mut McpSession,
+    doc_backup: Document,
+    path_backup: Option<PathBuf>,
+    cursor_backup: Vec2d,
+) {
+    session.doc = doc_backup;
+    session.project_path = path_backup;
+    session.rhino_executor.set_last_point(cursor_backup);
+}
+
 fn handle_tools_call(
     session: &mut McpSession,
     params: Option<&Value>,
 ) -> Result<Value, (i32, String)> {
-    let Some(map) = ensure_optional_object(params)? else {
+    let Some(map) = params.and_then(Value::as_object) else {
         return Err((
             JSONRPC_INVALID_PARAMS,
             "Invalid params: 'tools/call' requires a params object".into(),
@@ -628,7 +768,7 @@ fn handle_tools_call(
     };
 
     let args_val = match map.get("arguments") {
-        None | Some(Value::Null) => Value::Object(Map::new()),
+        None => Value::Object(Map::new()),
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => {
             return Err((
@@ -638,26 +778,47 @@ fn handle_tools_call(
         }
     };
 
-    // Give registered extension host priority if it owns `tool_name`, or fall back after core tools
-    if !is_core_tool_name(tool_name) {
-        if let Some(ext) = session.extension_host.as_mut() {
-            let backup = session.doc.clone();
-            let rev_before = session.doc.revision;
-            if let Some(ext_outcome) = ext.call_tool(tool_name, args_val, &mut session.doc) {
-                return match ext_outcome {
-                    Ok(val) => {
-                        if let Err(save_err) = session.maybe_auto_save(rev_before) {
-                            return Ok(wrap_tool_domain_error(&session.doc, save_err));
-                        }
-                        Ok(wrap_tool_success(val))
-                    }
-                    Err(err_msg) => {
-                        session.doc = backup;
-                        Ok(wrap_tool_domain_error(&session.doc, err_msg))
-                    }
-                };
+    let doc_backup = session.doc.clone();
+    let path_backup = session.project_path.clone();
+    let cursor_backup = session.rhino_executor.last_point();
+    let rev_before = session.doc.revision;
+
+    // Give registered extension host precedence matching `list_all_tools()`, falling through on `None`
+    let ext_outcome = if let Some(ext) = session.extension_host.as_mut() {
+        ext.call_tool(tool_name, args_val.clone(), &mut session.doc)
+    } else {
+        None
+    };
+
+    if let Some(outcome) = ext_outcome {
+        return match outcome {
+            Ok(val) => {
+                if let Err(save_err) = session.maybe_auto_save(rev_before) {
+                    restore_session_snapshot(session, doc_backup, path_backup, cursor_backup);
+                    return Ok(wrap_tool_domain_error(&session.doc, save_err));
+                }
+                Ok(wrap_tool_success(val))
             }
-        }
+            Err(McpToolError::InvalidParams(msg)) => {
+                restore_session_snapshot(session, doc_backup, path_backup, cursor_backup);
+                Err((JSONRPC_INVALID_PARAMS, msg))
+            }
+            Err(McpToolError::DomainFailure(msg)) => {
+                restore_session_snapshot(session, doc_backup, path_backup, cursor_backup);
+                Ok(wrap_tool_domain_error(&session.doc, msg))
+            }
+        };
+    }
+
+    // Ensure any accidental mutations during an unhandled (`None`) extension probe are discarded
+    restore_session_snapshot(
+        session,
+        doc_backup.clone(),
+        path_backup.clone(),
+        cursor_backup,
+    );
+
+    if !is_core_tool_name(tool_name) {
         return Err((
             JSONRPC_INVALID_PARAMS,
             format!("Unknown tool name: '{tool_name}'"),
@@ -665,23 +826,23 @@ fn handle_tools_call(
     }
 
     let args = args_val.as_object().expect("checked object");
-    let backup = session.doc.clone();
-    let rev_before = session.doc.revision;
-
     let outcome = dispatch_core_tool(session, tool_name, args);
     match outcome {
         Ok(payload) => {
-            if let Err(save_err) = session.maybe_auto_save(rev_before) {
-                return Ok(wrap_tool_domain_error(&session.doc, save_err));
+            if !matches!(tool_name, "project_load" | "project_save") {
+                if let Err(save_err) = session.maybe_auto_save(rev_before) {
+                    restore_session_snapshot(session, doc_backup, path_backup, cursor_backup);
+                    return Ok(wrap_tool_domain_error(&session.doc, save_err));
+                }
             }
             Ok(wrap_tool_success(payload))
         }
         Err(ToolCallError::InvalidParams(msg)) => {
-            session.doc = backup;
+            restore_session_snapshot(session, doc_backup, path_backup, cursor_backup);
             Err((JSONRPC_INVALID_PARAMS, msg))
         }
         Err(ToolCallError::DomainFailure(msg)) => {
-            session.doc = backup;
+            restore_session_snapshot(session, doc_backup, path_backup, cursor_backup);
             Ok(wrap_tool_domain_error(&session.doc, msg))
         }
     }
@@ -1037,6 +1198,7 @@ fn dispatch_core_tool(
     match name {
         "project_inspect" => {
             let include_elements = opt_bool(args, "include_elements", true)?;
+            let include_mesh_geometry = opt_bool(args, "include_mesh_geometry", false)?;
             let cat_filter = opt_str(args, &["category"])?.map(|s| s.to_ascii_lowercase());
             let story_filter = match args.get("story_id") {
                 None | Some(Value::Null) => None,
@@ -1045,7 +1207,7 @@ fn dispatch_core_tool(
 
             let mut summary = build_project_summary_json(&session.doc);
             if include_elements {
-                let elements: Vec<&BimElement> = session
+                let elements: Vec<Value> = session
                     .doc
                     .elements
                     .values()
@@ -1077,16 +1239,38 @@ fn dispatch_core_tool(
                         }
                         true
                     })
+                    .map(|el| match el {
+                        BimElement::DirectSolid {
+                            id,
+                            name,
+                            story_id,
+                            layer,
+                            mesh,
+                        } if !include_mesh_geometry => json!({
+                            "kind": "DirectSolid",
+                            "id": id,
+                            "name": name,
+                            "story_id": story_id,
+                            "layer": layer,
+                            "mesh_summary": {
+                                "vertex_count": mesh.vertices.len(),
+                                "triangle_count": mesh.triangles.len(),
+                                "face_count": mesh.faces.len(),
+                                "edge_count": mesh.edges.len(),
+                                "is_closed_solid": mesh.is_closed_solid,
+                                "bbox": mesh.bbox(),
+                                "volume_mm3": mesh.volume_mm3(),
+                            }
+                        }),
+                        other => serde_json::to_value(other).unwrap_or_default(),
+                    })
                     .collect();
                 if let Some(obj) = summary.as_object_mut() {
                     obj.insert(
                         "stories".into(),
                         serde_json::to_value(&session.doc.stories).unwrap_or_default(),
                     );
-                    obj.insert(
-                        "elements".into(),
-                        serde_json::to_value(elements).unwrap_or_default(),
-                    );
+                    obj.insert("elements".into(), Value::Array(elements));
                 }
             }
             Ok(summary)
@@ -1335,20 +1519,25 @@ fn dispatch_core_tool(
             let story_id = opt_story_id(args, 1)?;
             let material = opt_str(args, &["material"])?.unwrap_or_else(|| "Concrete".into());
 
-            if nx_u64 == 0 || ny_u64 == 0 || nx_u64.saturating_mul(ny_u64) > 10_000 {
-                return Err(ToolCallError::DomainFailure(
-                    "nx and ny must be >= 1 (max 10,000 columns)".into(),
-                ));
-            }
-            if (nx_u64 > 1 && spacing_x_mm <= 0.0) || (ny_u64 > 1 && spacing_y_mm <= 0.0) {
+            let nx = usize::try_from(nx_u64).map_err(|_| {
+                ToolCallError::DomainFailure(format!(
+                    "nx and ny must be >= 1 (max {MAX_COLUMN_GRID_COUNT} columns)"
+                ))
+            })?;
+            let ny = usize::try_from(ny_u64).map_err(|_| {
+                ToolCallError::DomainFailure(format!(
+                    "nx and ny must be >= 1 (max {MAX_COLUMN_GRID_COUNT} columns)"
+                ))
+            })?;
+            let total = validate_column_grid_dims(nx, ny)
+                .map_err(|e| ToolCallError::DomainFailure(e.to_string()))?;
+            if (nx > 1 && spacing_x_mm <= 0.0) || (ny > 1 && spacing_y_mm <= 0.0) {
                 return Err(ToolCallError::DomainFailure(
                     "column grid spacing must be > 0".into(),
                 ));
             }
 
-            let nx = nx_u64 as usize;
-            let ny = ny_u64 as usize;
-            let mut ops = Vec::with_capacity(nx * ny);
+            let mut ops = Vec::with_capacity(total);
             for iy in 0..ny {
                 for ix in 0..nx {
                     let id = session.doc.alloc_element_id();
@@ -1554,7 +1743,13 @@ fn dispatch_core_tool(
         }
 
         "element_transform" => {
-            let ids = extract_id_list(args)?;
+            let raw_ids = extract_id_list(args)?;
+            let mut ids = Vec::with_capacity(raw_ids.len());
+            for id in raw_ids {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
             let translate = match args.get("translate_mm") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(parse_vec3_val(v, "translate_mm")?),
@@ -1578,17 +1773,37 @@ fn dispatch_core_tool(
                 }
             }
 
-            let moved_walls: Vec<ElementId> = ids
+            let wall_set: BTreeSet<ElementId> = ids
                 .iter()
                 .copied()
                 .filter(|id| matches!(session.doc.elements.get(id), Some(BimElement::Wall { .. })))
                 .collect();
+            let moved_walls: Vec<ElementId> = wall_set.iter().copied().collect();
+
+            if let Some(deg) = rotate_deg {
+                for &id in &ids {
+                    let el = session.doc.elements.get(&id).unwrap();
+                    validate_element_rotation_2d(el, deg, &wall_set)
+                        .map_err(|e| ToolCallError::DomainFailure(e.to_string()))?;
+                }
+            }
+
+            let dz_warnings = match translate {
+                Some(delta) => collect_story_bound_dz_warnings(&session.doc, &ids, delta.z),
+                None => Vec::new(),
+            };
+
             let pivot =
                 explicit_pivot.unwrap_or_else(|| compute_elements_pivot_2d(&session.doc, &ids));
 
             let mut ops = Vec::with_capacity(ids.len());
             for id in ids {
                 let mut el = session.doc.elements.get(&id).cloned().unwrap();
+                if let BimElement::Opening { host_wall_id, .. } = &el {
+                    if wall_set.contains(host_wall_id) {
+                        continue;
+                    }
+                }
                 if let Some(deg) = rotate_deg {
                     el = rotate_element_2d(&el, pivot, deg);
                 }
@@ -1603,21 +1818,18 @@ fn dispatch_core_tool(
             } else {
                 Op::Batch { ops }
             };
-            let report = session
+            let mut report = session
                 .doc
                 .apply_op(op)
                 .map_err(|e| ToolCallError::DomainFailure(e.to_string()))?;
+            report.warnings.extend(dz_warnings);
             to_delta_json(&report)
         }
 
         "element_delete" => {
             let ids = extract_id_list(args)?;
-            let ops: Vec<Op> = ids.into_iter().map(|id| Op::RemoveElement { id }).collect();
-            let op = if ops.len() == 1 {
-                ops.into_iter().next().unwrap()
-            } else {
-                Op::Batch { ops }
-            };
+            let op = build_cascade_safe_delete_op(&session.doc, &ids)
+                .map_err(|e| ToolCallError::DomainFailure(e.to_string()))?;
             let report = session
                 .doc
                 .apply_op(op)
@@ -1723,7 +1935,8 @@ fn dispatch_core_tool(
                 }
             };
 
-            let mut last_report = None;
+            let before_elements = session.doc.elements.clone();
+            let mut last_summary = String::new();
             for _ in 0..steps {
                 let rep = match action.as_str() {
                     "undo" => session
@@ -1740,9 +1953,18 @@ fn dispatch_core_tool(
                         )));
                     }
                 };
-                last_report = Some(rep);
+                last_summary = rep.summary;
             }
-            let report = last_report.expect("steps >= 1");
+            let mut report = diff_elements_report(&before_elements, &session.doc);
+            if steps == 1 {
+                report.summary = last_summary;
+            } else {
+                report.summary = format!(
+                    "{} x{steps} applied (rev {})",
+                    if action == "undo" { "Undo" } else { "Redo" },
+                    session.doc.revision
+                );
+            }
             to_delta_json(&report)
         }
 
@@ -1778,7 +2000,8 @@ pub fn core_tool_catalog() -> Vec<McpToolDef> {
                 "properties": {
                     "category": { "type": "string", "description": "Optional category filter (Wall, Opening, Slab, Column, Roof, Stair, Room, DirectSolid)" },
                     "story_id": { "type": "integer", "minimum": 1 },
-                    "include_elements": { "type": "boolean", "default": true }
+                    "include_elements": { "type": "boolean", "default": true },
+                    "include_mesh_geometry": { "type": "boolean", "default": false, "description": "When false (default), DirectSolid elements emit a compact mesh_summary instead of raw vertex/triangle arrays" }
                 }
             }),
         ),
@@ -2072,6 +2295,32 @@ mod tests {
         serde_json::from_str(&resp_str).expect("response must be valid JSON")
     }
 
+    fn complete_handshake(session: &mut McpSession) {
+        let init_resp = send_rpc(
+            session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "init",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0.0" }
+                }
+            }),
+        );
+        assert!(
+            init_resp.get("result").is_some(),
+            "handshake initialize failed: {init_resp}"
+        );
+        let notif = handle_jsonrpc_message(
+            session,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        assert!(notif.is_none());
+        assert!(session.initialized && session.client_ready);
+    }
+
     #[test]
     fn mcp_full_lifecycle_initialize_tools_resources_and_prompts() {
         let mut session = McpSession::new(Document::new("Courtyard Pavilion"));
@@ -2204,7 +2453,11 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": "init-2024",
                 "method": "initialize",
-                "params": { "protocolVersion": "2024-11-05" }
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "legacy-client", "version": "0.1.0" }
+                }
             }),
         );
         assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
@@ -2214,6 +2467,7 @@ mod tests {
     #[test]
     fn jsonrpc_strict_error_codes_and_batch_array_rejection() {
         let mut session = McpSession::default();
+        complete_handshake(&mut session);
 
         // -32700 Parse error with id: null
         let raw_parse_err = handle_jsonrpc_message(&mut session, "{malformed json").unwrap();
@@ -2277,6 +2531,7 @@ mod tests {
     #[test]
     fn bad_geometry_and_domain_errors_return_is_error_true_with_zero_mutation() {
         let mut session = McpSession::new(Document::new("ZeroMutation"));
+        complete_handshake(&mut session);
         let rev0 = session.doc.revision;
         let next_id0 = session.doc.next_element_id;
 
@@ -2335,6 +2590,7 @@ mod tests {
     #[test]
     fn all_eighteen_core_tools_execute_and_persist_roundtrip() {
         let mut session = McpSession::new(Document::new("All18Tools"));
+        complete_handshake(&mut session);
 
         let mut call = |id: u64, name: &str, args: Value| -> Value {
             let resp = send_rpc(
@@ -2427,6 +2683,7 @@ mod tests {
         call(18, "project_save", json!({"path": path_str}));
 
         let mut fresh = McpSession::default();
+        complete_handshake(&mut fresh);
         let load_resp = send_rpc(
             &mut fresh,
             json!({
@@ -2472,7 +2729,7 @@ mod tests {
             name: &str,
             args: Value,
             doc: &mut Document,
-        ) -> Option<Result<Value, String>> {
+        ) -> Option<Result<Value, McpToolError>> {
             match name {
                 "bim_schedule" => {
                     self.calls += 1;
@@ -2487,7 +2744,7 @@ mod tests {
                     if w % 64 != 0 {
                         // Mutate doc before failing to verify automatic rollback!
                         let _ = doc.alloc_element_id();
-                        Some(Err("width must be a multiple of 64".into()))
+                        Some(Err(McpToolError::domain("width must be a multiple of 64")))
                     } else {
                         Some(Ok(json!({"rendered_width": w})))
                     }
@@ -2502,6 +2759,7 @@ mod tests {
     fn mcp_extension_host_merges_tools_dispatches_and_rolls_back_errors() {
         let host = Box::new(MockCliExtensions { calls: 0 });
         let mut session = McpSession::with_extension(Document::new("ExtTest"), host);
+        complete_handshake(&mut session);
 
         let list = send_rpc(
             &mut session,
@@ -2540,7 +2798,7 @@ mod tests {
     fn serve_reader_writer_emits_pure_line_delimited_jsonrpc_without_log_noise() {
         let mut session = McpSession::new(Document::new("StdioFraming"));
         let input_stream = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stdio-test","version":"1.0"}}}"#,
             "\n",
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
             "\n",
@@ -2569,6 +2827,7 @@ mod tests {
     #[test]
     fn mcp_slab_with_void_hole_computes_exact_net_gfa() {
         let mut session = McpSession::new(Document::new("AtriumSlab"));
+        complete_handshake(&mut session);
         let resp = send_rpc(
             &mut session,
             json!({
@@ -2596,6 +2855,7 @@ mod tests {
     #[test]
     fn mcp_voice_command_ambiguity_returns_is_error_true_without_mutating_doc() {
         let mut session = McpSession::new(Document::new("VoiceMcpGuard"));
+        complete_handshake(&mut session);
         send_rpc(
             &mut session,
             json!({
@@ -2631,6 +2891,7 @@ mod tests {
     #[test]
     fn mcp_resources_and_prompts_reject_unknown_uris_and_names_with_32602() {
         let mut session = McpSession::default();
+        complete_handshake(&mut session);
         let bad_res = send_rpc(
             &mut session,
             json!({
@@ -2662,6 +2923,7 @@ mod tests {
         let mut session = McpSession::new(Document::new("AutoSaveTest"))
             .with_project_path(&proj_path)
             .with_auto_save(true);
+        complete_handshake(&mut session);
 
         let resp = send_rpc(
             &mut session,
@@ -2681,5 +2943,492 @@ mod tests {
         assert_eq!(on_disk.elements.len(), 1);
         assert!(on_disk.writer_nonce >= 1);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn regression_p0_6_1_and_6_2_mcp_cascade_delete_and_colgrid_2500_cap() {
+        let mut session = McpSession::new(Document::new("McpDeleteAndGridCap"));
+        complete_handshake(&mut session);
+
+        send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "bim_create_wall",
+                    "arguments": { "start": [0.0, 0.0], "end": [6000.0, 0.0] }
+                }
+            }),
+        );
+        send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bim_place_opening",
+                    "arguments": { "host_wall_id": 1, "kind": "window" }
+                }
+            }),
+        );
+
+        let del = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "element_delete",
+                    "arguments": { "ids": [1, 2] }
+                }
+            }),
+        );
+        assert_eq!(del["result"]["isError"], false, "{del}");
+        assert_eq!(
+            del["result"]["structuredContent"]["removed_ids"],
+            json!([1, 2])
+        );
+        assert!(session.doc.elements.is_empty());
+
+        let rev_before = session.doc.revision;
+        let next_id_before = session.doc.next_element_id;
+        let over_cap = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "bim_column_grid",
+                    "arguments": {
+                        "nx": 51,
+                        "ny": 50,
+                        "spacing_x_mm": 3000.0,
+                        "spacing_y_mm": 3000.0
+                    }
+                }
+            }),
+        );
+        assert_eq!(over_cap["result"]["isError"], true);
+        assert_eq!(session.doc.revision, rev_before);
+        assert_eq!(session.doc.next_element_id, next_id_before);
+    }
+
+    struct OverrideAndSchemaExtHost;
+
+    impl McpExtensionHost for OverrideAndSchemaExtHost {
+        fn extra_tools(&self) -> Vec<McpToolDef> {
+            vec![
+                McpToolDef::new(
+                    "element_delete",
+                    "Custom policy delete override",
+                    json!({"type": "object"}),
+                ),
+                McpToolDef::new(
+                    "ext_typed_tool",
+                    "Tests -32602 and array payload",
+                    json!({"type": "object"}),
+                ),
+            ]
+        }
+
+        fn call_tool(
+            &mut self,
+            name: &str,
+            args: Value,
+            doc: &mut Document,
+        ) -> Option<Result<Value, McpToolError>> {
+            match name {
+                "element_delete" => {
+                    if args.get("delegate_core").and_then(Value::as_bool) == Some(true) {
+                        // Mutate before returning None to prove unhandled probes roll back cleanly
+                        let _ = doc.alloc_element_id();
+                        return None;
+                    }
+                    Some(Ok(json!({"intercepted_by_extension": true})))
+                }
+                "ext_typed_tool" => {
+                    let Some(mode) = args.get("mode").and_then(Value::as_str) else {
+                        let _ = doc.alloc_element_id();
+                        return Some(Err(McpToolError::invalid_params(
+                            "missing required string 'mode'",
+                        )));
+                    };
+                    if mode == "array" {
+                        Some(Ok(json!([1, 2])))
+                    } else {
+                        Some(Ok(json!({"mode": mode})))
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn regression_p1_6_4_and_c5_extension_override_precedence_32602_and_non_object_result() {
+        let mut session = McpSession::with_extension(
+            Document::new("ExtPrecedence"),
+            Box::new(OverrideAndSchemaExtHost),
+        );
+        complete_handshake(&mut session);
+
+        // 1. Overridden core tool dispatches to extension (matching list_all_tools)
+        let intercept = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "element_delete", "arguments": { "id": 999 } }
+            }),
+        );
+        assert_eq!(intercept["result"]["isError"], false);
+        assert_eq!(
+            intercept["result"]["structuredContent"]["intercepted_by_extension"],
+            true
+        );
+
+        // 2. Returning None falls back to core tool AND discards probe mutations
+        send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bim_create_wall",
+                    "arguments": { "start": [0.0, 0.0], "end": [4000.0, 0.0] }
+                }
+            }),
+        );
+        let next_id_after_wall = session.doc.next_element_id;
+        let fallback_del = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "element_delete",
+                    "arguments": { "id": 1, "delegate_core": true }
+                }
+            }),
+        );
+        assert_eq!(fallback_del["result"]["isError"], false);
+        assert!(session.doc.elements.is_empty());
+        assert_eq!(session.doc.next_element_id, next_id_after_wall);
+
+        // 3. McpToolError::InvalidParams returns JSON-RPC -32602 with rollback
+        let bad_ext = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "ext_typed_tool", "arguments": {} }
+            }),
+        );
+        assert_eq!(bad_ext["error"]["code"], -32602);
+        assert_eq!(session.doc.next_element_id, next_id_after_wall);
+
+        // 4. Non-object extension payload omits structuredContent while returning text
+        let arr_ext = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "ext_typed_tool", "arguments": { "mode": "array" } }
+            }),
+        );
+        assert_eq!(arr_ext["result"]["isError"], false);
+        assert!(arr_ext["result"].get("structuredContent").is_none());
+        assert_eq!(arr_ext["result"]["content"][0]["text"], "[1,2]");
+    }
+
+    #[test]
+    fn regression_p1_6_4_and_c3_auto_save_failure_rolls_back_doc_cursor_and_load_skips_resave() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mrarch-ai-autosave-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Blocker regular file so child path `blocker/impossible.mrarch.json` guaranteed fails auto-save
+        let blocker = tmp_dir.join("regular_file");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let impossible_path = blocker.join("impossible.mrarch.json");
+
+        let mut session = McpSession::new(Document::new("AutoSaveRollback"))
+            .with_project_path(&impossible_path)
+            .with_auto_save(true);
+        complete_handshake(&mut session);
+        let baseline_json = serde_json::to_string(&session.doc).unwrap();
+
+        let failed = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "rhino_command",
+                    "arguments": { "command": "WA 0,0 6000,0" }
+                }
+            }),
+        );
+        assert_eq!(failed["result"]["isError"], true);
+        assert_eq!(failed["result"]["structuredContent"]["revision"], 0);
+        assert_eq!(failed["result"]["structuredContent"]["total_elements"], 0);
+
+        // Document, undo stack, writer_nonce, next_element_id, and Rhino cursor must ALL be untouched
+        assert!(session.doc.elements.is_empty());
+        assert_eq!(session.doc.revision, 0);
+        assert_eq!(session.doc.next_element_id, 1);
+        assert_eq!(session.doc.writer_nonce, 0);
+        assert_eq!(session.rhino_executor.last_point(), Vec2d::ZERO);
+        assert!(session.doc.undo().is_err());
+        assert_eq!(serde_json::to_string(&session.doc).unwrap(), baseline_json);
+
+        // Point project_path to a valid file: retry now starts cleanly from (0, 0) with ID #1
+        let good_path = tmp_dir.join("good.mrarch.json");
+        session.project_path = Some(good_path.clone());
+        let retry = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "rhino_command",
+                    "arguments": { "command": "WA @0,0 @6000,0" }
+                }
+            }),
+        );
+        assert_eq!(retry["result"]["isError"], false);
+        assert_eq!(
+            retry["result"]["structuredContent"]["added_ids"],
+            json!([1])
+        );
+
+        // `project_load` into a fresh auto_save session must NOT rewrite the loaded file
+        let saved_doc = Document::load(&good_path).unwrap();
+        let saved_nonce = saved_doc.writer_nonce;
+        let mut loader_session = McpSession::default().with_auto_save(true);
+        complete_handshake(&mut loader_session);
+        let load_res = send_rpc(
+            &mut loader_session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_load",
+                    "arguments": { "path": good_path.to_string_lossy() }
+                }
+            }),
+        );
+        assert_eq!(load_res["result"]["isError"], false);
+        let after_load_disk = Document::load(&good_path).unwrap();
+        assert_eq!(after_load_disk.writer_nonce, saved_nonce);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn regression_p1_c4_and_c10_strict_mcp_id_handshake_null_args_and_invalid_utf8_recovery() {
+        let mut session = McpSession::default();
+
+        // 1. Null and fractional request IDs must return -32600
+        let null_id = send_rpc(
+            &mut session,
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+        );
+        assert_eq!(null_id["error"]["code"], -32600);
+
+        let float_id = send_rpc(
+            &mut session,
+            json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+        );
+        assert_eq!(float_id["error"]["code"], -32600);
+
+        // 2. ping works before initialize, but premature notifications/initialized is ignored
+        let pre_ping = send_rpc(
+            &mut session,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        );
+        assert_eq!(pre_ping["result"], json!({}));
+
+        assert!(handle_jsonrpc_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        .is_none());
+        assert!(!session.client_ready);
+
+        // Operational tool call before handshake must return -32600 without mutating doc
+        let pre_call = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "bim_create_wall",
+                    "arguments": { "start": [0.0, 0.0], "end": [5000.0, 0.0] }
+                }
+            }),
+        );
+        assert_eq!(pre_call["error"]["code"], -32600);
+        assert!(session.doc.elements.is_empty());
+
+        // 3. Empty/incomplete initialize params return -32602; unknown version negotiates fallback
+        let bad_init = send_rpc(
+            &mut session,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}),
+        );
+        assert_eq!(bad_init["error"]["code"], -32602);
+        assert!(!session.initialized);
+
+        let fallback_init = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2099-01-01",
+                    "capabilities": {},
+                    "clientInfo": { "name": "future-client", "version": "9.0" }
+                }
+            }),
+        );
+        assert_eq!(fallback_init["result"]["protocolVersion"], "2025-06-18");
+
+        // Still blocked until notifications/initialized arrives
+        let mid_call = send_rpc(
+            &mut session,
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/list"}),
+        );
+        assert_eq!(mid_call["error"]["code"], -32600);
+
+        handle_jsonrpc_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        assert!(session.client_ready);
+
+        // 4. Explicit `arguments: null` in tools/call returns -32602
+        let null_args = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "project_inspect", "arguments": null }
+            }),
+        );
+        assert_eq!(null_args["error"]["code"], -32602);
+
+        // 5. Invalid UTF-8 line in serve_reader_writer emits -32700 and continues to next frame
+        let mut raw_stream: Vec<u8> = vec![0xFF, 0xFE, b'\n'];
+        raw_stream.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#);
+        raw_stream.push(b'\n');
+
+        let mut out_buf = Vec::new();
+        serve_reader_writer(&mut session, io::Cursor::new(raw_stream), &mut out_buf).unwrap();
+        let out_str = String::from_utf8(out_buf).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let err_frame: Value = serde_json::from_str(lines[0]).unwrap();
+        let ping_frame: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(err_frame["error"]["code"], -32700);
+        assert_eq!(ping_frame["id"], 7);
+        assert_eq!(ping_frame["result"], json!({}));
+    }
+
+    #[test]
+    fn regression_p1_c8_c9_and_p2_6_8_multi_step_undo_direct_solid_summary_and_transform_checks() {
+        let mut session = McpSession::new(Document::new("McpInspectUndoTransform"));
+        complete_handshake(&mut session);
+
+        send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "direct_box",
+                    "arguments": { "width_mm": 1000.0, "depth_mm": 2000.0, "height_mm": 3000.0 }
+                }
+            }),
+        );
+        send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "rhino_command",
+                    "arguments": { "command": "COL 0,0 w=600mm d=300mm" }
+                }
+            }),
+        );
+
+        // project_inspect summarizes DirectSolid mesh by default instead of duplicating vertex arrays
+        let inspect = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "project_inspect", "arguments": { "category": "DirectSolid" } }
+            }),
+        );
+        let ds_el = &inspect["result"]["structuredContent"]["elements"][0];
+        assert!(ds_el.get("mesh").is_none());
+        assert_eq!(ds_el["mesh_summary"]["triangle_count"], 12);
+
+        // Non-90° rotation on rectangular column #2 returns isError: true
+        let bad_rot = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "element_transform",
+                    "arguments": { "id": 2, "rotate_deg": 45.0 }
+                }
+            }),
+        );
+        assert_eq!(bad_rot["result"]["isError"], true);
+
+        // Multi-step undo (steps: 2) reports net removed_ids [1, 2]
+        let undo2 = send_rpc(
+            &mut session,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "history_undo_redo",
+                    "arguments": { "action": "undo", "steps": 2 }
+                }
+            }),
+        );
+        assert_eq!(undo2["result"]["isError"], false);
+        assert_eq!(
+            undo2["result"]["structuredContent"]["removed_ids"],
+            json!([1, 2])
+        );
     }
 }

@@ -8,9 +8,103 @@ use mrarch_core::{
     Vec2d, Vec3d, WallJustification,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use thiserror::Error;
+
+/// Maximum total number of columns allowed in a single `COLGRID` / `bim_column_grid` / voice grid batch.
+pub const MAX_COLUMN_GRID_COUNT: usize = 2_500;
+
+/// Validates `nx × ny` column grid dimensions using checked arithmetic against [`MAX_COLUMN_GRID_COUNT`].
+pub(crate) fn validate_column_grid_dims(
+    nx: usize,
+    ny: usize,
+) -> Result<usize, mrarch_core::CoreError> {
+    if nx == 0 || ny == 0 {
+        return Err(mrarch_core::CoreError::InvalidGeometry(format!(
+            "column grid nx and ny must be >= 1 (max {MAX_COLUMN_GRID_COUNT} columns)"
+        )));
+    }
+    let Some(total) = nx
+        .checked_mul(ny)
+        .filter(|&n| (1..=MAX_COLUMN_GRID_COUNT).contains(&n))
+    else {
+        return Err(mrarch_core::CoreError::InvalidGeometry(format!(
+            "column grid {nx}x{ny} exceeds maximum allowed count ({MAX_COLUMN_GRID_COUNT} columns)"
+        )));
+    };
+    Ok(total)
+}
+
+/// Builds a cascade-safe [`Op`] to delete `ids`:
+/// 1. Validates every target ID exists in `doc.elements`.
+/// 2. Deduplicates duplicate target IDs.
+/// 3. Omits redundant `RemoveElement` ops for hosted `Opening`s whose `host_wall_id`
+///    is also being deleted in the same batch (preventing post-cascade `ElementNotFound`).
+pub(crate) fn build_cascade_safe_delete_op(
+    doc: &Document,
+    ids: &[ElementId],
+) -> Result<Op, mrarch_core::CoreError> {
+    let mut unique = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !doc.elements.contains_key(&id) {
+            return Err(mrarch_core::CoreError::ElementNotFound(id));
+        }
+        unique.push(id);
+    }
+    unique.sort_unstable();
+    unique.dedup();
+
+    let walls_to_delete: BTreeSet<ElementId> = unique
+        .iter()
+        .copied()
+        .filter(|id| matches!(doc.elements.get(id), Some(BimElement::Wall { .. })))
+        .collect();
+
+    unique.retain(|id| match doc.elements.get(id) {
+        Some(BimElement::Opening { host_wall_id, .. }) => !walls_to_delete.contains(host_wall_id),
+        _ => true,
+    });
+
+    // Place standalone opening deletions before any other removals
+    unique.sort_by_key(|id| !matches!(doc.elements.get(id), Some(BimElement::Opening { .. })));
+
+    let mut ops: Vec<Op> = unique
+        .into_iter()
+        .map(|id| Op::RemoveElement { id })
+        .collect();
+    if ops.len() == 1 {
+        Ok(ops.pop().expect("len == 1"))
+    } else {
+        Ok(Op::Batch { ops })
+    }
+}
+
+/// Computes the net [`DeltaReport`] between `before` and `doc.elements`, reconciling
+/// elements added-then-modified or added-then-removed across multi-step operations.
+pub(crate) fn diff_elements_report(
+    before: &BTreeMap<ElementId, BimElement>,
+    doc: &Document,
+) -> DeltaReport {
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+
+    for (id, after_el) in &doc.elements {
+        match before.get(id) {
+            None => added.push(*id),
+            Some(before_el) if before_el != after_el => modified.push(*id),
+            Some(_) => {}
+        }
+    }
+    for id in before.keys() {
+        if !doc.elements.contains_key(id) {
+            removed.push(*id);
+        }
+    }
+
+    doc.build_report(added, modified, removed)
+}
 
 #[derive(Debug, Error)]
 pub enum RhinoCmdError {
@@ -150,7 +244,7 @@ const COMMAND_CATALOG: &[CommandSpec] = &[
         canonical: "Rotate",
         extra_aliases: &[],
         syntax: "RO <id|selected> <deg> [origin|pivot=x,y]",
-        description: "Rotate elements in plan around their collective centroid, world origin, or custom pivot.",
+        description: "Rotate elements in plan around their collective bounding-box center, world origin, or custom pivot.",
     },
     CommandSpec {
         alias: "DEL",
@@ -193,6 +287,13 @@ const COMMAND_CATALOG: &[CommandSpec] = &[
         extra_aliases: &[],
         syntax: "REDO",
         description: "Redo the most recently undone document transaction.",
+    },
+    CommandSpec {
+        alias: "DEMO",
+        canonical: "Demo",
+        extra_aliases: &[],
+        syntax: "DEMO",
+        description: "Populate a courtyard pavilion showcase scene in one atomic batch.",
     },
 ];
 
@@ -314,20 +415,36 @@ impl RhinoCommandExecutor {
 
         if statements.len() == 1 {
             let mut cursor = self.last_point();
-            let report = execute_single_statement(doc, &statements[0], &mut cursor)?;
-            self.set_last_point(cursor);
-            return Ok(report);
+            let prev_next_el = doc.next_element_id;
+            let prev_next_story = doc.next_story_id;
+            match execute_single_statement(doc, &statements[0], &mut cursor) {
+                Ok(report) => {
+                    self.set_last_point(cursor);
+                    return Ok(report);
+                }
+                Err(err) => {
+                    doc.next_element_id = prev_next_el;
+                    doc.next_story_id = prev_next_story;
+                    return Err(err);
+                }
+            }
         }
 
-        // Multi-statement macro: roll back cleanly if any statement fails
+        // Multi-statement macro: roll back cleanly if any statement fails, and compute net DeltaReport
         let backup = doc.clone();
         let initial_cursor = self.last_point();
         let mut cursor = initial_cursor;
-        let mut last_report = None;
+        let mut extra_warnings: Vec<String> = Vec::new();
 
         for stmt in &statements {
             match execute_single_statement(doc, stmt, &mut cursor) {
-                Ok(rep) => last_report = Some(rep),
+                Ok(rep) => {
+                    for w in rep.warnings {
+                        if !extra_warnings.contains(&w) {
+                            extra_warnings.push(w);
+                        }
+                    }
+                }
                 Err(err) => {
                     *doc = backup;
                     self.set_last_point(initial_cursor);
@@ -337,7 +454,13 @@ impl RhinoCommandExecutor {
         }
 
         self.set_last_point(cursor);
-        last_report.ok_or(RhinoCmdError::EmptyCommand)
+        let mut net_report = diff_elements_report(&backup.elements, doc);
+        for w in extra_warnings {
+            if !net_report.warnings.contains(&w) {
+                net_report.warnings.push(w);
+            }
+        }
+        Ok(net_report)
     }
 }
 
@@ -575,10 +698,10 @@ pub fn parse_coord_2d(raw: &str, anchor: Vec2d) -> Result<Vec2d, RhinoCmdError> 
             return Ok(anchor + Vec2d::new(len * c, len * sn));
         }
         let parts: Vec<&str> = rel.split(',').collect();
-        if parts.len() < 2 || parts.len() > 3 {
+        if parts.len() != 2 {
             return Err(RhinoCmdError::InvalidCoordinate(
                 raw.into(),
-                "expected @dx,dy or @len<deg".into(),
+                "expected @dx,dy (2 components) or @len<deg".into(),
             ));
         }
         let dx = parse_length_mm(parts[0])
@@ -599,10 +722,10 @@ pub fn parse_coord_2d(raw: &str, anchor: Vec2d) -> Result<Vec2d, RhinoCmdError> 
     };
 
     let parts: Vec<&str> = body.split(',').collect();
-    if parts.len() < 2 || parts.len() > 3 {
+    if parts.len() != 2 {
         return Err(RhinoCmdError::InvalidCoordinate(
             raw.into(),
-            "expected x,y coordinate".into(),
+            "expected x,y (2 components) coordinate".into(),
         ));
     }
     let x = parse_length_mm(parts[0])
@@ -720,7 +843,9 @@ fn resolve_target_ids(
                     mrarch_core::CoreError::ElementNotFound(id),
                 ));
             }
-            ids.push(id);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
         }
         return Ok(ids);
     }
@@ -739,7 +864,9 @@ fn resolve_target_ids(
                 mrarch_core::CoreError::ElementNotFound(id),
             ));
         }
-        ids.push(id);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
     if ids.is_empty() {
         return Err(RhinoCmdError::Syntax {
@@ -970,7 +1097,34 @@ pub(crate) fn translate_element(
     cloned
 }
 
-/// Computes the collective 2D XY bounding center of the given elements for rotation pivot.
+/// Collects diagnostic warnings when a non-zero vertical `dz` translation is applied
+/// to story-bound elements (`Column`, `Stair`, `Room`) that lack a vertical offset field.
+pub(crate) fn collect_story_bound_dz_warnings(
+    doc: &Document,
+    ids: &[ElementId],
+    dz: f64,
+) -> Vec<String> {
+    if dz.abs() <= 1e-9 {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    for id in ids {
+        let kind_label = match doc.elements.get(id) {
+            Some(BimElement::Column { .. }) => Some("Column"),
+            Some(BimElement::Stair { .. }) => Some("Stair"),
+            Some(BimElement::Room { .. }) => Some("Room"),
+            _ => None,
+        };
+        if let Some(kind) = kind_label {
+            warnings.push(format!(
+                "{kind} #{id} is story-bound; vertical translation dz={dz:.1} mm was ignored"
+            ));
+        }
+    }
+    warnings
+}
+
+/// Computes the collective 2D XY bounding-box center of the given elements for rotation pivot.
 pub(crate) fn compute_elements_pivot_2d(doc: &Document, ids: &[ElementId]) -> Vec2d {
     let mut pts = Vec::new();
     for id in ids {
@@ -982,8 +1136,16 @@ pub(crate) fn compute_elements_pivot_2d(doc: &Document, ids: &[ElementId]) -> Ve
                 pts.push(Vec3d::new(start.x, start.y, 0.0));
                 pts.push(Vec3d::new(end.x, end.y, 0.0));
             }
-            BimElement::Column { center, .. } => {
-                pts.push(Vec3d::new(center.x, center.y, 0.0));
+            BimElement::Column {
+                center,
+                width_mm,
+                depth_mm,
+                ..
+            } => {
+                let hw = width_mm * 0.5;
+                let hd = depth_mm * 0.5;
+                pts.push(Vec3d::new(center.x - hw, center.y - hd, 0.0));
+                pts.push(Vec3d::new(center.x + hw, center.y + hd, 0.0));
             }
             BimElement::Slab { outer_loop, .. } => {
                 for p in outer_loop {
@@ -1002,8 +1164,8 @@ pub(crate) fn compute_elements_pivot_2d(doc: &Document, ids: &[ElementId]) -> Ve
             }
             BimElement::DirectSolid { mesh, .. } => {
                 if let Some(bb) = mesh.bbox() {
-                    let c = bb.center();
-                    pts.push(Vec3d::new(c.x, c.y, 0.0));
+                    pts.push(Vec3d::new(bb.min.x, bb.min.y, 0.0));
+                    pts.push(Vec3d::new(bb.max.x, bb.max.y, 0.0));
                 }
             }
             BimElement::Opening { .. } => {}
@@ -1014,6 +1176,62 @@ pub(crate) fn compute_elements_pivot_2d(doc: &Document, ids: &[ElementId]) -> Ve
         Vec2d::new(c.x, c.y)
     } else {
         Vec2d::ZERO
+    }
+}
+
+/// Validates whether `el` can faithfully represent a 2D Z-axis rotation by `deg` degrees
+/// in the current `BimElement` schema before committing any updates.
+pub(crate) fn validate_element_rotation_2d(
+    el: &BimElement,
+    deg: f64,
+    rotated_wall_ids: &BTreeSet<ElementId>,
+) -> Result<(), mrarch_core::CoreError> {
+    let rem360 = deg.rem_euclid(360.0);
+    let is_mult_360 = rem360 < 1e-6 || (360.0 - rem360) < 1e-6;
+    let rem90 = deg.rem_euclid(90.0);
+    let is_mult_90 = rem90 < 1e-6 || (90.0 - rem90) < 1e-6;
+
+    match el {
+        BimElement::Opening {
+            id, host_wall_id, ..
+        } => {
+            if !rotated_wall_ids.contains(host_wall_id) {
+                return Err(mrarch_core::CoreError::InvalidGeometry(format!(
+                    "Opening #{id} is hosted on Wall #{host_wall_id} and cannot be rotated independently"
+                )));
+            }
+            Ok(())
+        }
+        BimElement::Column {
+            id,
+            width_mm,
+            depth_mm,
+            circular,
+            ..
+        } => {
+            let is_true_circle = *circular && (*width_mm - *depth_mm).abs() < 1e-6;
+            if !is_true_circle && !is_mult_90 {
+                return Err(mrarch_core::CoreError::InvalidGeometry(format!(
+                    "Column #{id} cross-section is axis-aligned and only supports 90-degree multiple rotations (got {deg}°); convert to DirectSolid or use a circular column"
+                )));
+            }
+            Ok(())
+        }
+        BimElement::Roof { id, roof_kind, .. } => match roof_kind {
+            RoofKind::Flat => Ok(()),
+            RoofKind::Gable { pitch_deg, .. } if pitch_deg.abs() > 1e-9 && !is_mult_90 => {
+                Err(mrarch_core::CoreError::InvalidGeometry(format!(
+                    "Gable Roof #{id} ridge axis only supports 90-degree multiple rotations (got {deg}°)"
+                )))
+            }
+            RoofKind::Shed { pitch_deg, .. } if pitch_deg.abs() > 1e-9 && !is_mult_360 => {
+                Err(mrarch_core::CoreError::InvalidGeometry(format!(
+                    "Shed Roof #{id} slope axis is fixed along +Y and cannot represent {deg}° rotation"
+                )))
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
     }
 }
 
@@ -1162,10 +1380,28 @@ fn execute_single_statement(
         "SEL" | "SELECT" => cmd_select(doc, &args),
         "SEC" | "SECTION" => cmd_section(doc, &args),
         "STORY" | "LEVEL" => cmd_story(doc, &args),
-        "UNDO" | "U" => doc.undo().map_err(RhinoCmdError::Core),
-        "REDO" => doc.redo().map_err(RhinoCmdError::Core),
+        "DEMO" => cmd_demo(doc, cursor),
+        "UNDO" | "U" => {
+            let before = doc.elements.clone();
+            let rep = doc.undo().map_err(RhinoCmdError::Core)?;
+            let mut net = diff_elements_report(&before, doc);
+            net.summary = rep.summary;
+            Ok(net)
+        }
+        "REDO" => {
+            let before = doc.elements.clone();
+            let rep = doc.redo().map_err(RhinoCmdError::Core)?;
+            let mut net = diff_elements_report(&before, doc);
+            net.summary = rep.summary;
+            Ok(net)
+        }
         _ => Err(RhinoCmdError::UnknownCommand(head.clone())),
     }
+}
+
+fn is_coord_token(tok: &str) -> bool {
+    let s = tok.trim();
+    s.contains(',') || s.starts_with('@')
 }
 
 fn cmd_wall(
@@ -1181,7 +1417,7 @@ fn cmd_wall(
     }
 
     let thickness_mm = args.get_len("WA", &["thick", "thickness", "t"], 240.0)?;
-    let height_mm = args.get_len("WA", &["h", "height"], 3300.0)?;
+    let mut height_mm = args.get_len("WA", &["h", "height"], 3300.0)?;
     let base_offset_mm = args.get_len("WA", &["base", "base_offset", "z"], 0.0)?;
     let story_id = args.get_story("WA", 1)?;
     let material = args
@@ -1198,14 +1434,49 @@ fn cmd_wall(
     let mut close_chain = false;
     let mut local_anchor = *cursor;
 
-    for tok in &args.positional {
-        if (tok.eq_ignore_ascii_case("c") || tok.eq_ignore_ascii_case("close")) && pts.len() >= 3 {
-            close_chain = true;
-            break;
+    // Support Studio shorthand `wall <x1> <y1> <x2> <y2> [height]` when 4-5 bare lengths are supplied
+    let is_space_separated_coords = matches!(args.positional.len(), 4 | 5)
+        && args.positional[..4].iter().all(|t| {
+            !is_coord_token(t) && !t.eq_ignore_ascii_case("c") && !t.eq_ignore_ascii_case("close")
+        });
+
+    if is_space_separated_coords {
+        let x1 = parse_length_mm(&args.positional[0]).map_err(|e| {
+            RhinoCmdError::InvalidCoordinate(args.positional[0].clone(), e.to_string())
+        })?;
+        let y1 = parse_length_mm(&args.positional[1]).map_err(|e| {
+            RhinoCmdError::InvalidCoordinate(args.positional[1].clone(), e.to_string())
+        })?;
+        let x2 = parse_length_mm(&args.positional[2]).map_err(|e| {
+            RhinoCmdError::InvalidCoordinate(args.positional[2].clone(), e.to_string())
+        })?;
+        let y2 = parse_length_mm(&args.positional[3]).map_err(|e| {
+            RhinoCmdError::InvalidCoordinate(args.positional[3].clone(), e.to_string())
+        })?;
+        if args.positional.len() == 5 && args.get_opt(&["h", "height"]).is_none() {
+            height_mm =
+                parse_length_mm(&args.positional[4]).map_err(|e| RhinoCmdError::Syntax {
+                    command: "WA",
+                    reason: e.to_string(),
+                })?;
         }
-        let pt = parse_coord_2d(tok, local_anchor)?;
-        local_anchor = pt;
-        pts.push(pt);
+        let p1 = Vec2d::new(x1, y1);
+        let p2 = Vec2d::new(x2, y2);
+        pts.push(p1);
+        pts.push(p2);
+        local_anchor = p2;
+    } else {
+        for tok in &args.positional {
+            if (tok.eq_ignore_ascii_case("c") || tok.eq_ignore_ascii_case("close"))
+                && pts.len() >= 3
+            {
+                close_chain = true;
+                break;
+            }
+            let pt = parse_coord_2d(tok, local_anchor)?;
+            local_anchor = pt;
+            pts.push(pt);
+        }
     }
 
     if pts.len() < 2 {
@@ -1263,18 +1534,26 @@ fn cmd_rect_wall(
     args: &ParsedArgs,
     cursor: &mut Vec2d,
 ) -> Result<DeltaReport, RhinoCmdError> {
-    if args.positional.len() < 3 {
-        return Err(RhinoCmdError::Syntax {
-            command: "REC",
-            reason: "expected REC <x,y> <w> <d> [thick=240mm] [h=3300mm] [mat=...]".into(),
-        });
-    }
-    let origin = parse_coord_2d(&args.positional[0], *cursor)?;
-    let w = parse_length_mm(&args.positional[1]).map_err(|e| RhinoCmdError::Syntax {
+    let (origin, w_raw, d_raw) =
+        if args.positional.len() == 2 && !is_coord_token(&args.positional[0]) {
+            (Vec2d::ZERO, &args.positional[0], &args.positional[1])
+        } else if args.positional.len() >= 3 {
+            (
+                parse_coord_2d(&args.positional[0], *cursor)?,
+                &args.positional[1],
+                &args.positional[2],
+            )
+        } else {
+            return Err(RhinoCmdError::Syntax {
+                command: "REC",
+                reason: "expected REC [<x,y>] <w> <d> [thick=240mm] [h=3300mm] [mat=...]".into(),
+            });
+        };
+    let w = parse_length_mm(w_raw).map_err(|e| RhinoCmdError::Syntax {
         command: "REC",
         reason: e.to_string(),
     })?;
-    let d = parse_length_mm(&args.positional[2]).map_err(|e| RhinoCmdError::Syntax {
+    let d = parse_length_mm(d_raw).map_err(|e| RhinoCmdError::Syntax {
         command: "REC",
         reason: e.to_string(),
     })?;
@@ -1368,18 +1647,34 @@ fn cmd_slab(
     args: &ParsedArgs,
     cursor: &mut Vec2d,
 ) -> Result<DeltaReport, RhinoCmdError> {
-    if args.positional.len() < 3 {
-        return Err(RhinoCmdError::Syntax {
-            command: "SL",
-            reason: "expected SL <x,y> <w> <d> [thick=200mm] [z=0] [mat=...]".into(),
-        });
-    }
-    let origin = parse_coord_2d(&args.positional[0], *cursor)?;
-    let w = parse_length_mm(&args.positional[1]).map_err(|e| RhinoCmdError::Syntax {
+    let mut thickness_mm = args.get_len("SL", &["thick", "thickness", "t"], 200.0)?;
+    let (origin, w_raw, d_raw) =
+        if args.positional.len() >= 2 && !is_coord_token(&args.positional[0]) {
+            if args.positional.len() >= 3 && args.get_opt(&["thick", "thickness", "t"]).is_none() {
+                thickness_mm =
+                    parse_length_mm(&args.positional[2]).map_err(|e| RhinoCmdError::Syntax {
+                        command: "SL",
+                        reason: e.to_string(),
+                    })?;
+            }
+            (Vec2d::ZERO, &args.positional[0], &args.positional[1])
+        } else if args.positional.len() >= 3 {
+            (
+                parse_coord_2d(&args.positional[0], *cursor)?,
+                &args.positional[1],
+                &args.positional[2],
+            )
+        } else {
+            return Err(RhinoCmdError::Syntax {
+                command: "SL",
+                reason: "expected SL [<x,y>] <w> <d> [thick=200mm] [z=0] [mat=...]".into(),
+            });
+        };
+    let w = parse_length_mm(w_raw).map_err(|e| RhinoCmdError::Syntax {
         command: "SL",
         reason: e.to_string(),
     })?;
-    let d = parse_length_mm(&args.positional[2]).map_err(|e| RhinoCmdError::Syntax {
+    let d = parse_length_mm(d_raw).map_err(|e| RhinoCmdError::Syntax {
         command: "SL",
         reason: e.to_string(),
     })?;
@@ -1388,7 +1683,6 @@ fn cmd_slab(
             mrarch_core::CoreError::InvalidGeometry("slab width and depth must be > 0".into()),
         ));
     }
-    let thickness_mm = args.get_len("SL", &["thick", "thickness", "t"], 200.0)?;
     let offset_mm = args.get_len("SL", &["z", "offset", "elev"], 0.0)?;
     let story_id = args.get_story("SL", 1)?;
     let material = args
@@ -1526,6 +1820,28 @@ fn cmd_column(
     Ok(report)
 }
 
+fn parse_grid_dim_arg(raw: &str, field: &str) -> Result<usize, RhinoCmdError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RhinoCmdError::Syntax {
+            command: "COLGRID",
+            reason: format!("invalid {field} '{raw}'"),
+        });
+    }
+    match trimmed.parse::<usize>() {
+        Ok(v) => Ok(v),
+        Err(_) if trimmed.chars().all(|c| c.is_ascii_digit()) => {
+            Err(RhinoCmdError::Core(mrarch_core::CoreError::InvalidGeometry(
+                format!("column grid {field} '{raw}' exceeds maximum allowed count ({MAX_COLUMN_GRID_COUNT} columns)"),
+            )))
+        }
+        Err(_) => Err(RhinoCmdError::Syntax {
+            command: "COLGRID",
+            reason: format!("invalid {field} '{raw}'"),
+        }),
+    }
+}
+
 fn cmd_col_grid(
     doc: &mut Document,
     args: &ParsedArgs,
@@ -1539,24 +1855,9 @@ fn cmd_col_grid(
                     .into(),
         });
     }
-    let nx = args.positional[0]
-        .parse::<usize>()
-        .map_err(|_| RhinoCmdError::Syntax {
-            command: "COLGRID",
-            reason: format!("invalid nx '{}'", args.positional[0]),
-        })?;
-    let ny = args.positional[1]
-        .parse::<usize>()
-        .map_err(|_| RhinoCmdError::Syntax {
-            command: "COLGRID",
-            reason: format!("invalid ny '{}'", args.positional[1]),
-        })?;
-    if nx == 0 || ny == 0 || nx * ny > 10_000 {
-        return Err(RhinoCmdError::Syntax {
-            command: "COLGRID",
-            reason: "nx and ny must be >= 1 (max 10,000 columns)".into(),
-        });
-    }
+    let nx = parse_grid_dim_arg(&args.positional[0], "nx")?;
+    let ny = parse_grid_dim_arg(&args.positional[1], "ny")?;
+    let total = validate_column_grid_dims(nx, ny)?;
     let sx = parse_length_mm(&args.positional[2]).map_err(|e| RhinoCmdError::Syntax {
         command: "COLGRID",
         reason: e.to_string(),
@@ -1585,7 +1886,7 @@ fn cmd_col_grid(
         .unwrap_or("Concrete")
         .to_string();
 
-    let mut ops = Vec::with_capacity(nx * ny);
+    let mut ops = Vec::with_capacity(total);
     for iy in 0..ny {
         for ix in 0..nx {
             let id = doc.alloc_element_id();
@@ -1883,12 +2184,18 @@ fn cmd_move(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, RhinoC
         .filter(|id| matches!(doc.elements.get(id), Some(BimElement::Wall { .. })))
         .collect();
 
+    let dz_warnings = collect_story_bound_dz_warnings(doc, &ids, delta.z);
     let mut ops = Vec::with_capacity(ids.len());
     for id in ids {
         let el = doc
             .elements
             .get(&id)
             .ok_or(mrarch_core::CoreError::ElementNotFound(id))?;
+        if let BimElement::Opening { host_wall_id, .. } = el {
+            if moved_walls.contains(host_wall_id) {
+                continue;
+            }
+        }
         let updated = translate_element(el, delta, doc, &moved_walls);
         ops.push(Op::UpdateElement { element: updated });
     }
@@ -1898,7 +2205,9 @@ fn cmd_move(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, RhinoC
     } else {
         Op::Batch { ops }
     };
-    Ok(doc.apply_op(op)?)
+    let mut report = doc.apply_op(op)?;
+    report.warnings.extend(dz_warnings);
+    Ok(report)
 }
 
 fn cmd_rotate(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, RhinoCmdError> {
@@ -1923,7 +2232,9 @@ fn cmd_rotate(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, Rhin
     } else if let Some(piv_raw) = args.get_opt(&["pivot", "about"]) {
         if piv_raw.eq_ignore_ascii_case("origin") {
             Vec2d::ZERO
-        } else if piv_raw.eq_ignore_ascii_case("centroid") || piv_raw.eq_ignore_ascii_case("center")
+        } else if piv_raw.eq_ignore_ascii_case("centroid")
+            || piv_raw.eq_ignore_ascii_case("center")
+            || piv_raw.eq_ignore_ascii_case("bbox")
         {
             compute_elements_pivot_2d(doc, &ids)
         } else {
@@ -1933,12 +2244,31 @@ fn cmd_rotate(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, Rhin
         compute_elements_pivot_2d(doc, &ids)
     };
 
+    let rotated_walls: BTreeSet<ElementId> = ids
+        .iter()
+        .copied()
+        .filter(|id| matches!(doc.elements.get(id), Some(BimElement::Wall { .. })))
+        .collect();
+
+    for &id in &ids {
+        let el = doc
+            .elements
+            .get(&id)
+            .ok_or(mrarch_core::CoreError::ElementNotFound(id))?;
+        validate_element_rotation_2d(el, deg, &rotated_walls)?;
+    }
+
     let mut ops = Vec::with_capacity(ids.len());
     for id in ids {
         let el = doc
             .elements
             .get(&id)
             .ok_or(mrarch_core::CoreError::ElementNotFound(id))?;
+        if let BimElement::Opening { host_wall_id, .. } = el {
+            if rotated_walls.contains(host_wall_id) {
+                continue;
+            }
+        }
         let updated = rotate_element_2d(el, pivot, deg);
         ops.push(Op::UpdateElement { element: updated });
     }
@@ -1958,16 +2288,7 @@ fn cmd_delete(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, Rhin
         .map(String::as_str)
         .unwrap_or("selected");
     let ids = resolve_target_ids("DEL", target, doc)?;
-
-    let mut ops = Vec::with_capacity(ids.len());
-    for id in ids {
-        ops.push(Op::RemoveElement { id });
-    }
-    let op = if ops.len() == 1 {
-        ops.pop().unwrap()
-    } else {
-        Op::Batch { ops }
-    };
+    let op = build_cascade_safe_delete_op(doc, &ids)?;
     Ok(doc.apply_op(op)?)
 }
 
@@ -2185,6 +2506,82 @@ fn cmd_story(doc: &mut Document, args: &ParsedArgs) -> Result<DeltaReport, Rhino
             height_mm,
         },
     })?)
+}
+
+fn cmd_demo(doc: &mut Document, cursor: &mut Vec2d) -> Result<DeltaReport, RhinoCmdError> {
+    let slab_id = doc.alloc_element_id();
+    let mut ops = Vec::with_capacity(8);
+    ops.push(Op::AddElement {
+        element: BimElement::Slab {
+            id: slab_id,
+            name: format!("Pavilion Slab {slab_id}"),
+            story_id: 1,
+            layer: "Slabs".into(),
+            outer_loop: Document::rect_loop(0.0, 0.0, 12_000.0, 7_200.0),
+            holes: vec![Document::rect_loop(4_550.0, 1_900.0, 2_900.0, 3_400.0)],
+            thickness_mm: 200.0,
+            offset_mm: 0.0,
+            material: "Concrete".into(),
+        },
+    });
+    let Op::Batch { ops: wall_ops } = build_rect_walls_batch(
+        doc,
+        RectWallsSpec {
+            origin: Vec2d::ZERO,
+            width_mm: 12_000.0,
+            depth_mm: 7_200.0,
+            thickness_mm: 240.0,
+            height_mm: 3_300.0,
+            story_id: 1,
+            material: "Concrete",
+        },
+    )?
+    else {
+        unreachable!("rect walls always produces Op::Batch");
+    };
+    let south_wall_id = match wall_ops.first() {
+        Some(Op::AddElement { element }) => element.id(),
+        _ => unreachable!(),
+    };
+    ops.extend(wall_ops);
+
+    let win_id = doc.alloc_element_id();
+    ops.push(Op::AddElement {
+        element: BimElement::Opening {
+            id: win_id,
+            name: format!("Window {win_id}"),
+            host_wall_id: south_wall_id,
+            opening_kind: OpeningKind::Window,
+            offset_along_mm: 6_000.0,
+            width_mm: 2_400.0,
+            height_mm: 2_100.0,
+            sill_height_mm: 150.0,
+            swing_positive: true,
+        },
+    });
+
+    let roof_id = doc.alloc_element_id();
+    ops.push(Op::AddElement {
+        element: BimElement::Roof {
+            id: roof_id,
+            name: format!("Pavilion Roof {roof_id}"),
+            story_id: 1,
+            layer: "Roofs".into(),
+            footprint: Document::rect_loop(0.0, 0.0, 12_000.0, 7_200.0),
+            thickness_mm: 220.0,
+            base_elevation_mm: 3_300.0,
+            roof_kind: RoofKind::Gable {
+                pitch_deg: 22.0,
+                ridge_along_x: true,
+                overhang_mm: 600.0,
+            },
+            material: "Timber".into(),
+        },
+    });
+
+    let report = doc.apply_op(Op::Batch { ops })?;
+    *cursor = Vec2d::ZERO;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2546,5 +2943,149 @@ mod tests {
 
         assert!(exec.execute_text(&mut doc, "FOOBAR 1 2 3").is_err());
         assert!(exec.execute_text(&mut doc, "   ").is_err());
+    }
+
+    #[test]
+    fn regression_p0_6_1_cascade_safe_batch_delete_and_dedup() {
+        let mut doc = Document::new("CascadeBatchDelete");
+        let exec = RhinoCommandExecutor::new();
+        exec.execute_text(&mut doc, "WA 0,0 6000,0").unwrap();
+        exec.execute_text(&mut doc, "WIN 1 offset=mid").unwrap();
+        exec.execute_text(&mut doc, "DR 1 offset=1200mm").unwrap();
+
+        // `SEL all; DEL selected` deletes Wall #1 + hosted Openings #2, #3 without ElementNotFound
+        let rep = exec
+            .execute_text(&mut doc, "SEL all; DEL selected")
+            .unwrap();
+        assert_eq!(rep.removed_ids, vec![1, 2, 3]);
+        assert!(doc.elements.is_empty());
+
+        // Duplicate target IDs and wall-before-opening explicit lists also succeed cleanly
+        exec.execute_text(&mut doc, "WA 0,0 6000,0; WIN 4 offset=mid")
+            .unwrap();
+        let rep2 = exec.execute_text(&mut doc, "DEL 4,5,4").unwrap();
+        assert_eq!(rep2.removed_ids, vec![4, 5]);
+        assert!(doc.elements.is_empty());
+    }
+
+    #[test]
+    fn regression_p0_6_2_colgrid_checked_mul_and_2500_cap() {
+        let mut doc = Document::new("ColGridCap");
+        let exec = RhinoCommandExecutor::new();
+
+        // Overflow, >2500, and 0 counts must be rejected without panic or ID leakage
+        for bad in [
+            "COLGRID 51 50 3000 3000",
+            "COLGRID 4294967296 4294967296 3000 3000",
+            "COLGRID 999999999999999999999999999 2 3000 3000",
+            "COLGRID 0 4 3000 3000",
+        ] {
+            assert!(exec.execute_text(&mut doc, bad).is_err(), "{bad} must fail");
+            assert_eq!(doc.revision, 0);
+            assert_eq!(doc.next_element_id, 1);
+            assert!(doc.elements.is_empty());
+        }
+
+        // Exact 50x50 = 2500 cap succeeds
+        let ok = exec
+            .execute_text(&mut doc, "COLGRID 50 50 3000 3000")
+            .unwrap();
+        assert_eq!(ok.added_ids.len(), MAX_COLUMN_GRID_COUNT);
+    }
+
+    #[test]
+    fn regression_p1_6_3_and_c8_macro_net_report_and_failed_single_id_rollback() {
+        let mut doc = Document::new("MacroNetAndRollback");
+        let exec = RhinoCommandExecutor::new();
+
+        // Failed single command must NOT consume next_element_id or advance cursor
+        assert!(exec.execute_text(&mut doc, "WA 0,0 0,0").is_err());
+        assert_eq!(doc.revision, 0);
+        assert_eq!(doc.next_element_id, 1);
+        assert_eq!(exec.last_point(), Vec2d::ZERO);
+
+        // Multi-statement macro accumulates all added IDs across statements (even ending in SEL)
+        let rep = exec
+            .execute_text(&mut doc, "WA 0,0 6000,0; WIN 1 offset=mid; SEL 1")
+            .unwrap();
+        assert_eq!(rep.added_ids, vec![1, 2]);
+        assert_eq!(rep.total_elements, 2);
+
+        // Add-then-delete inside a macro reconciles to zero net added/removed for that temp element
+        let rep_cancel = exec.execute_text(&mut doc, "COL 1000,1000; DEL 3").unwrap();
+        assert!(rep_cancel.added_ids.is_empty());
+        assert!(rep_cancel.removed_ids.is_empty());
+
+        // UNDO / REDO report net element diffs
+        exec.execute_text(&mut doc, "COL 2000,2000").unwrap();
+        let col_id = *doc.elements.keys().max().unwrap();
+        let undo_rep = exec.execute_text(&mut doc, "UNDO").unwrap();
+        assert_eq!(undo_rep.removed_ids, vec![col_id]);
+        let redo_rep = exec.execute_text(&mut doc, "REDO").unwrap();
+        assert_eq!(redo_rep.added_ids, vec![col_id]);
+    }
+
+    #[test]
+    fn regression_p1_c9_rotate_collective_bbox_pivot_and_unrepresentable_rejection() {
+        let mut doc = Document::new("RotateBBoxAndValidation");
+        let exec = RhinoCommandExecutor::new();
+
+        // Two boxes spanning X in [0, 1000] and [2000, 6000] -> collective X range [0, 6000], pivot X = 3000
+        exec.execute_text(&mut doc, "BOX 0,0,0 1000 1000 1000")
+            .unwrap();
+        exec.execute_text(&mut doc, "BOX 2000,0,0 4000 1000 1000")
+            .unwrap();
+        exec.execute_text(&mut doc, "RO 1,2 180").unwrap();
+        let bb = doc.estimate_scene_bbox().unwrap();
+        assert!((bb.min.x - 0.0).abs() < 1e-6, "got min.x = {}", bb.min.x);
+        assert!((bb.max.x - 6000.0).abs() < 1e-6, "got max.x = {}", bb.max.x);
+
+        // Non-90° rotation on rectangular column must fail without mutating doc
+        exec.execute_text(&mut doc, "COL 0,0 w=600mm d=300mm")
+            .unwrap();
+        let rev_before = doc.revision;
+        assert!(exec.execute_text(&mut doc, "RO 3 45 origin").is_err());
+        assert_eq!(doc.revision, rev_before);
+
+        // Standalone hosted opening rotation must fail, while rotating wall+opening together succeeds
+        exec.execute_text(&mut doc, "WA 0,0 6000,0; WIN 4 offset=mid")
+            .unwrap();
+        let rev_wall = doc.revision;
+        assert!(exec.execute_text(&mut doc, "RO 5 90").is_err());
+        assert_eq!(doc.revision, rev_wall);
+        assert!(exec.execute_text(&mut doc, "RO 4,5 90").is_ok());
+    }
+
+    #[test]
+    fn regression_p2_c11_and_p2_6_6_6_9_strict_2d_coords_dz_warning_and_studio_shorthands() {
+        let mut doc = Document::new("Strict2DAndStudioChips");
+        let exec = RhinoCommandExecutor::new();
+
+        // 3rd field in 2D coordinates must be rejected (and trigger full macro rollback)
+        assert!(exec.execute_text(&mut doc, "WA 0,0 @6000,0,typo").is_err());
+        assert!(exec
+            .execute_text(&mut doc, "WA 0,0 6000,0; WA 0,0 0,4000,extra")
+            .is_err());
+        assert!(doc.elements.is_empty());
+
+        // Translating a story-bound Column with dz != 0 emits an explicit warning
+        exec.execute_text(&mut doc, "COL 0,0").unwrap();
+        let mv = exec.execute_text(&mut doc, "M 1 500,0,300").unwrap();
+        assert!(
+            mv.warnings.iter().any(|w| w.contains("story-bound")),
+            "expected story-bound dz warning, got {:?}",
+            mv.warnings
+        );
+
+        // Studio UI quick chips and space-separated shorthands work cleanly
+        let mut studio_doc = Document::new("StudioChips");
+        exec.execute_text(&mut studio_doc, "slab 6m 4.5m").unwrap();
+        assert!((studio_doc.gross_floor_area_m2() - 27.0).abs() < 1e-6);
+        exec.execute_text(&mut studio_doc, "wall 0 0 6m 0").unwrap();
+        exec.execute_text(&mut studio_doc, "REC 12m 8m").unwrap();
+
+        let mut demo_doc = Document::new("DemoChip");
+        let demo_rep = exec.execute_text(&mut demo_doc, "demo").unwrap();
+        assert!(demo_rep.added_ids.len() >= 6);
     }
 }

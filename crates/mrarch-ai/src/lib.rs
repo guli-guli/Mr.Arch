@@ -13,15 +13,15 @@ pub mod voice;
 
 pub use mcp::{
     core_tool_catalog, handle_jsonrpc_message, serve_reader_writer, serve_stdio, McpExtensionHost,
-    McpSession, McpToolDef, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
+    McpSession, McpToolDef, McpToolError, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
     MCP_PROTOCOL_VERSION_2024, MCP_PROTOCOL_VERSION_2025,
 };
 pub use rhino_cmd::{
     execute_rhino_command, parse_coord_2d, parse_coord_3d, suggest_commands, CommandHint,
-    RhinoCmdError, RhinoCommandExecutor,
+    RhinoCmdError, RhinoCommandExecutor, MAX_COLUMN_GRID_COUNT,
 };
 pub use voice::{
-    extract_length_mm, mac_say_args, parse_and_execute_voice, parse_chinese_number,
-    VoiceExecutionResult, VoiceTranscript, WhisperAdapterConfig,
+    execute_voice_transcript, extract_length_mm, mac_say_args, parse_and_execute_voice,
+    parse_chinese_number, VoiceExecutionResult, VoiceTranscript, WhisperAdapterConfig,
 };

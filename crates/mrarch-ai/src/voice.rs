@@ -4,10 +4,13 @@
 //! module operates exclusively on `.char_indices()`, `.chars()`, and `&[char]` buffers —
 //! with **zero** raw `&str[a..b]` byte slicing anywhere.
 
-use crate::rhino_cmd::{build_rect_walls_batch, RectWallsSpec};
+use crate::rhino_cmd::{
+    build_cascade_safe_delete_op, build_rect_walls_batch, diff_elements_report,
+    validate_column_grid_dims, RectWallsSpec, MAX_COLUMN_GRID_COUNT,
+};
 use mrarch_core::{
-    BimElement, DeltaReport, Document, ElementId, Op, OpeningKind, Plane3d, RoofKind, SectionPlane,
-    Vec2d, WallJustification,
+    BimElement, DeltaReport, Document, ElementCategory, ElementId, Op, OpeningKind, Plane3d,
+    RoofKind, SectionPlane, Vec2d, WallJustification,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +67,22 @@ impl VoiceExecutionResult {
             warnings: vec![warning.into()],
         }
     }
+
+    fn domain_error_with_clarify(
+        utterance: &str,
+        intent_summary: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        let msg = message.into();
+        Self {
+            utterance: utterance.to_string(),
+            intent_summary: intent_summary.into(),
+            executed: false,
+            delta_report: None,
+            clarification_question: Some(msg.clone()),
+            warnings: vec![msg],
+        }
+    }
 }
 
 fn default_confidence() -> f64 {
@@ -103,9 +122,69 @@ impl VoiceTranscript {
         serde_json::from_str(raw)
     }
 
+    /// Parses either a flat [`VoiceTranscript`] JSON object or `whisper.cpp` CLI `-oj` JSON output
+    /// (`{"result":{"language":"zh"},"transcription":[{"text":"..."}]}`).
+    pub fn from_whisper_json(raw: &str) -> Result<Self, serde_json::Error> {
+        let val: serde_json::Value = serde_json::from_str(raw)?;
+        if val.get("text").is_some() {
+            return serde_json::from_value(val);
+        }
+        let segments = val
+            .get("transcription")
+            .or_else(|| val.get("segments"))
+            .and_then(serde_json::Value::as_array);
+        if let Some(arr) = segments {
+            let mut combined = String::new();
+            for seg in arr {
+                if let Some(t) = seg.get("text").and_then(serde_json::Value::as_str) {
+                    let piece = t.trim();
+                    if !piece.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
+                        combined.push_str(piece);
+                    }
+                }
+            }
+            let language = val
+                .get("result")
+                .and_then(|r| r.get("language"))
+                .or_else(|| val.get("language"))
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            return Ok(Self {
+                text: combined,
+                language,
+                confidence: 1.0,
+                is_final: true,
+                timestamp_ms: None,
+            });
+        }
+        serde_json::from_value(val)
+    }
+
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
+}
+
+/// Executes a [`VoiceTranscript`] against `doc`, ignoring non-final streaming ASR hypotheses
+/// (`!transcript.is_final`) without mutating `doc`.
+pub fn execute_voice_transcript(
+    doc: &mut Document,
+    transcript: &VoiceTranscript,
+) -> VoiceExecutionResult {
+    if !transcript.is_final {
+        return VoiceExecutionResult {
+            utterance: transcript.text.clone(),
+            intent_summary: "interim_transcript_ignored".into(),
+            executed: false,
+            delta_report: None,
+            clarification_question: None,
+            warnings: Vec::new(),
+        };
+    }
+    parse_and_execute_voice(doc, &transcript.text)
 }
 
 /// Configuration for invoking an external local `whisper.cpp` CLI adapter on macOS/POSIX.
@@ -425,7 +504,18 @@ enum UnitMatch {
     Steps,
 }
 
-fn match_unit_at(chars: &[char], pos: usize) -> Option<(UnitMatch, usize)> {
+fn is_english_preposition_in_context(after_in: &[char]) -> bool {
+    let trimmed = trim_leading_ws(after_in);
+    const PREP_FOLLOWERS: &[&str] = &[
+        "this", "the", "that", "a ", "an ", "my ", "our ", "south", "north", "east", "west",
+        "selected", "current", "wall", "walls", "room", "slab", "roof", "front", "back",
+    ];
+    PREP_FOLLOWERS
+        .iter()
+        .any(|kw| chars_starts_with_ci(trimmed, kw))
+}
+
+fn match_unit_at(chars: &[char], pos: usize, had_space_before: bool) -> Option<(UnitMatch, usize)> {
     let rem = &chars[pos..];
 
     let cjk_patterns: &[(&[char], UnitMatch)] = &[
@@ -435,6 +525,8 @@ fn match_unit_at(chars: &[char], pos: usize) -> Option<(UnitMatch, usize)> {
         (&['公', '分'], UnitMatch::LengthMm(10.0)),
         (&['分', '米'], UnitMatch::LengthMm(100.0)),
         (&['公', '尺'], UnitMatch::LengthMm(1000.0)),
+        (&['英', '尺'], UnitMatch::LengthMm(304.8)),
+        (&['英', '寸'], UnitMatch::LengthMm(25.4)),
         (&['踏', '步'], UnitMatch::Steps),
         (&['米'], UnitMatch::LengthMm(1000.0)),
         (&['度'], UnitMatch::AngleDeg),
@@ -463,6 +555,10 @@ fn match_unit_at(chars: &[char], pos: usize) -> Option<(UnitMatch, usize)> {
         ("degree", UnitMatch::AngleDeg),
         ("meters", UnitMatch::LengthMm(1000.0)),
         ("meter", UnitMatch::LengthMm(1000.0)),
+        ("inches", UnitMatch::LengthMm(25.4)),
+        ("inch", UnitMatch::LengthMm(25.4)),
+        ("feet", UnitMatch::LengthMm(304.8)),
+        ("foot", UnitMatch::LengthMm(304.8)),
         ("risers", UnitMatch::Steps),
         ("riser", UnitMatch::Steps),
         ("steps", UnitMatch::Steps),
@@ -472,6 +568,7 @@ fn match_unit_at(chars: &[char], pos: usize) -> Option<(UnitMatch, usize)> {
         ("cm", UnitMatch::LengthMm(10.0)),
         ("dm", UnitMatch::LengthMm(100.0)),
         ("ft", UnitMatch::LengthMm(304.8)),
+        ("in", UnitMatch::LengthMm(25.4)),
         ("m", UnitMatch::LengthMm(1000.0)),
     ];
 
@@ -483,6 +580,12 @@ fn match_unit_at(chars: &[char], pos: usize) -> Option<(UnitMatch, usize)> {
                 .enumerate()
                 .all(|(k, pc)| lower_at(k) == Some(pc));
             if matches_all {
+                if pat == "in"
+                    && had_space_before
+                    && is_english_preposition_in_context(&rem[plen..])
+                {
+                    continue;
+                }
                 return Some((kind, plen));
             }
         }
@@ -506,6 +609,14 @@ struct ScannedSpan {
     value: SpanValue,
 }
 
+fn starts_unsigned_number_at(chars: &[char], idx: usize) -> bool {
+    match chars.get(idx) {
+        Some(&'.') => chars.get(idx + 1).is_some_and(|c| c.is_ascii_digit()),
+        Some(&c) => is_number_char(c),
+        None => false,
+    }
+}
+
 /// Scans `chars` into ordered numeric/dimensional spans using zero byte slicing.
 fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
     let mut spans = Vec::new();
@@ -513,47 +624,72 @@ fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
 
     while i < chars.len() {
         let ch = chars[i];
-        // Don't start a number on a bare '.' unless followed by an ASCII digit
-        let starts_num = if ch == '.' {
-            chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())
+        let (sign, num_start, mag_start) = if ch == '负' && starts_unsigned_number_at(chars, i + 1)
+        {
+            (-1.0, i, i + 1)
+        } else if (ch == '-' || ch == '+') && starts_unsigned_number_at(chars, i + 1) {
+            let valid_unary_prefix = if i == 0 {
+                true
+            } else {
+                let prev = chars[i - 1];
+                !prev.is_ascii_alphanumeric()
+                    && mandarin_digit(prev).is_none()
+                    && mandarin_multiplier(prev).is_none()
+            };
+            if valid_unary_prefix {
+                (if ch == '-' { -1.0 } else { 1.0 }, i, i + 1)
+            } else {
+                i += 1;
+                continue;
+            }
+        } else if starts_unsigned_number_at(chars, i) {
+            (1.0, i, i)
         } else {
-            is_number_char(ch)
-        };
-
-        if !starts_num {
             i += 1;
             continue;
-        }
+        };
 
-        let num_start = i;
-        let mut num_end = i;
+        let mut num_end = mag_start;
         while num_end < chars.len() && is_number_char(chars[num_end]) {
-            // Stop before '半' if we haven't consumed a digit yet? ('半米' is valid: num_start == num_end)
             num_end += 1;
         }
 
-        let Some(base_num) = parse_number_chars(&chars[num_start..num_end]) else {
+        let mag_slice = &chars[mag_start..num_end];
+        let Some(abs_base) = parse_number_chars(mag_slice) else {
             i += 1;
             continue;
         };
+        let signed_base = sign * abs_base;
+        let has_decimal_or_half = mag_slice.iter().any(|&c| matches!(c, '.' | '点' | '半'));
 
         let mut cur = num_end;
         while cur < chars.len() && chars[cur] == ' ' {
             cur += 1;
         }
+        let had_space_before_unit = cur > num_end;
 
-        if let Some((unit, ulen)) = match_unit_at(chars, cur) {
+        if let Some((unit, ulen)) = match_unit_at(chars, cur, had_space_before_unit) {
             let after_unit = cur + ulen;
             match unit {
                 UnitMatch::LengthMm(factor) => {
-                    let mut total_mm = base_num * factor;
+                    let mut abs_total_mm = abs_base * factor;
                     let mut final_end = after_unit;
+                    let is_cjk_unit = chars
+                        .get(cur)
+                        .is_some_and(|&c| matches!(c, '米' | '分' | '公'));
 
-                    // Colloquial Mandarin post-unit suffix: "一米半" (1500), "两米四" (2400),
+                    // Colloquial Mandarin post-unit suffix (only on integer base + CJK 米/分米/公尺):
+                    // "一米半" (1500), "负一米半" (-1500), "两米四" (2400),
                     // "两米零五" (2050), or compound "两米四十厘米" (2400).
-                    if factor >= 100.0 && after_unit < chars.len() {
+                    // Never merges "6米240毫米厚", "6米240厚", or "2.4米30厘米厚"!
+                    if is_cjk_unit
+                        && factor >= 100.0
+                        && !has_decimal_or_half
+                        && abs_base.fract() == 0.0
+                        && after_unit < chars.len()
+                    {
                         if chars[after_unit] == '半' {
-                            total_mm += 0.5 * factor;
+                            abs_total_mm += 0.5 * factor;
                             final_end = after_unit + 1;
                         } else if any_single_digit(chars[after_unit]).is_some()
                             || chars[after_unit] == '十'
@@ -566,40 +702,50 @@ fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
                                 sub_end += 1;
                             }
                             let sub_slice = &chars[after_unit..sub_end];
-                            // Check if this trailing number carries its OWN unit (e.g. "四十厘米")
                             if let Some((UnitMatch::LengthMm(sub_factor), sub_ulen)) =
-                                match_unit_at(chars, sub_end)
+                                match_unit_at(chars, sub_end, false)
                             {
-                                if sub_factor < factor {
+                                let post_sub_char = chars.get(sub_end + sub_ulen).copied();
+                                let followed_by_role =
+                                    matches!(post_sub_char, Some('厚' | '宽' | '高' | '深' | '长'));
+                                // Only absorb cm/dm after m (never mm/毫米 after 米!), and abort if followed by a dimension role
+                                if sub_factor >= 10.0 && sub_factor < factor && !followed_by_role {
                                     if let Some(sub_val) = parse_number_chars(sub_slice) {
-                                        total_mm += sub_val * sub_factor;
-                                        final_end = sub_end + sub_ulen;
-                                    }
-                                }
-                            } else if match_unit_at(chars, sub_end).is_none() {
-                                // Implicit decimal places after 米:
-                                // "两米四" -> +0.4m, "两米零五" -> +0.05m, "两米四十" -> +0.40m
-                                if sub_slice.contains(&'十') {
-                                    if let Some(cm_val) = parse_mandarin_integer_chars(sub_slice) {
-                                        total_mm += (cm_val / 100.0) * factor;
-                                        final_end = sub_end;
-                                    }
-                                } else {
-                                    let mut frac = 0.0;
-                                    let mut scale = 0.1;
-                                    let mut ok = true;
-                                    for &sc in sub_slice {
-                                        if let Some(d) = any_single_digit(sc) {
-                                            frac += d * scale;
-                                            scale *= 0.1;
-                                        } else {
-                                            ok = false;
-                                            break;
+                                        if sub_val > 0.0 && sub_val * sub_factor < factor {
+                                            abs_total_mm += sub_val * sub_factor;
+                                            final_end = sub_end + sub_ulen;
                                         }
                                     }
-                                    if ok {
-                                        total_mm += frac * factor;
-                                        final_end = sub_end;
+                                }
+                            } else if match_unit_at(chars, sub_end, false).is_none() {
+                                // Never absorb architectural thickness shorthands like "240厚"
+                                let followed_by_thick = chars.get(sub_end) == Some(&'厚');
+                                if !followed_by_thick {
+                                    if sub_slice.contains(&'十') {
+                                        if let Some(cm_val) =
+                                            parse_mandarin_integer_chars(sub_slice)
+                                        {
+                                            if cm_val > 0.0 && cm_val < 100.0 {
+                                                abs_total_mm += (cm_val / 100.0) * factor;
+                                                final_end = sub_end;
+                                            }
+                                        }
+                                    } else if sub_slice.len() == 1 {
+                                        if let Some(d) = any_single_digit(sub_slice[0]) {
+                                            if d > 0.0 {
+                                                abs_total_mm += (d * 0.1) * factor;
+                                                final_end = sub_end;
+                                            }
+                                        }
+                                    } else if sub_slice.len() == 2
+                                        && matches!(sub_slice[0], '零' | '〇')
+                                    {
+                                        if let Some(d) = any_single_digit(sub_slice[1]) {
+                                            if d > 0.0 {
+                                                abs_total_mm += (d * 0.01) * factor;
+                                                final_end = sub_end;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -609,7 +755,7 @@ fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
                     spans.push(ScannedSpan {
                         start: num_start,
                         end: final_end,
-                        value: SpanValue::LengthMm(total_mm),
+                        value: SpanValue::LengthMm(sign * abs_total_mm),
                     });
                     i = final_end;
                     continue;
@@ -618,17 +764,17 @@ fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
                     spans.push(ScannedSpan {
                         start: num_start,
                         end: after_unit,
-                        value: SpanValue::AngleDeg(base_num),
+                        value: SpanValue::AngleDeg(signed_base),
                     });
                     i = after_unit;
                     continue;
                 }
                 UnitMatch::Steps => {
-                    if base_num >= 1.0 {
+                    if signed_base >= 1.0 {
                         spans.push(ScannedSpan {
                             start: num_start,
                             end: after_unit,
-                            value: SpanValue::StepCount(base_num.round() as u32),
+                            value: SpanValue::StepCount(signed_base.round() as u32),
                         });
                         i = after_unit;
                         continue;
@@ -638,11 +784,11 @@ fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
         }
 
         // Architectural millimeter shorthand like "240厚"
-        if base_num >= 50.0 && chars.get(cur) == Some(&'厚') {
+        if signed_base >= 50.0 && chars.get(cur) == Some(&'厚') {
             spans.push(ScannedSpan {
                 start: num_start,
                 end: cur,
-                value: SpanValue::LengthMm(base_num),
+                value: SpanValue::LengthMm(signed_base),
             });
             i = cur;
             continue;
@@ -651,7 +797,7 @@ fn scan_spans(chars: &[char]) -> Vec<ScannedSpan> {
         spans.push(ScannedSpan {
             start: num_start,
             end: num_end,
-            value: SpanValue::BareNumber(base_num),
+            value: SpanValue::BareNumber(signed_base),
         });
         i = num_end;
     }
@@ -880,18 +1026,42 @@ fn find_length_pair(chars: &[char], spans: &[ScannedSpan]) -> Option<(f64, f64, 
     None
 }
 
-fn find_grid_count_pair(chars: &[char], spans: &[ScannedSpan]) -> Option<(usize, usize)> {
+fn chars_contains_word_ci(haystack: &[char], word: &str) -> bool {
+    let pat: Vec<char> = word.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if pat.is_empty() {
+        return true;
+    }
+    if haystack.len() < pat.len() {
+        return false;
+    }
+    for i in 0..=(haystack.len() - pat.len()) {
+        let before_ok = i == 0 || !haystack[i - 1].is_ascii_alphanumeric();
+        let after_ok =
+            i + pat.len() == haystack.len() || !haystack[i + pat.len()].is_ascii_alphanumeric();
+        if before_ok
+            && after_ok
+            && haystack[i..i + pat.len()]
+                .iter()
+                .zip(pat.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn chars_contains_any_word_ci(haystack: &[char], words: &[&str]) -> bool {
+    words.iter().any(|w| chars_contains_word_ci(haystack, w))
+}
+
+fn find_raw_grid_pair(chars: &[char], spans: &[ScannedSpan]) -> Option<(f64, f64)> {
     for idx in 0..spans.len().saturating_sub(1) {
         if let (SpanValue::BareNumber(a), SpanValue::BareNumber(b)) =
             (spans[idx].value, spans[idx + 1].value)
         {
-            if a >= 1.0
-                && b >= 1.0
-                && (a - a.round()).abs() < 1e-6
-                && (b - b.round()).abs() < 1e-6
-                && is_multiply_bridge(&chars[spans[idx].end..spans[idx + 1].start])
-            {
-                return Some((a.round() as usize, b.round() as usize));
+            if is_multiply_bridge(&chars[spans[idx].end..spans[idx + 1].start]) {
+                return Some((a, b));
             }
         }
     }
@@ -933,7 +1103,14 @@ impl CardinalDir {
     }
 }
 
-fn detect_cardinal_wall_ref(chars: &[char]) -> Option<CardinalDir> {
+fn detect_all_cardinal_wall_refs(chars: &[char]) -> Vec<CardinalDir> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |d: CardinalDir| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+
     if chars_contains_any(
         chars,
         &[
@@ -941,50 +1118,60 @@ fn detect_cardinal_wall_ref(chars: &[char]) -> Option<CardinalDir> {
             "南侧墙",
             "南面墙",
             "南外墙",
+            "南北墙",
+            "南、北墙",
             "south wall",
             "south facade",
         ],
     ) {
-        Some(CardinalDir::South)
-    } else if chars_contains_any(
+        push_unique(CardinalDir::South);
+    }
+    if chars_contains_any(
         chars,
         &[
             "北墙",
             "北侧墙",
             "北面墙",
             "北外墙",
+            "南北墙",
+            "南、北墙",
             "north wall",
             "north facade",
         ],
     ) {
-        Some(CardinalDir::North)
-    } else if chars_contains_any(
+        push_unique(CardinalDir::North);
+    }
+    if chars_contains_any(
         chars,
         &[
             "东墙",
             "东侧墙",
             "东面墙",
             "东外墙",
+            "东西墙",
+            "东、西墙",
             "east wall",
             "east facade",
         ],
     ) {
-        Some(CardinalDir::East)
-    } else if chars_contains_any(
+        push_unique(CardinalDir::East);
+    }
+    if chars_contains_any(
         chars,
         &[
             "西墙",
             "西侧墙",
             "西面墙",
             "西外墙",
+            "东西墙",
+            "东、西墙",
             "west wall",
             "west facade",
         ],
     ) {
-        Some(CardinalDir::West)
-    } else {
-        None
+        push_unique(CardinalDir::West);
     }
+    dirs
 }
 
 fn has_deictic_wall_ref(chars: &[char]) -> bool {
@@ -1004,8 +1191,44 @@ fn has_deictic_wall_ref(chars: &[char]) -> bool {
     )
 }
 
-/// Resolves a target host wall by deictic selection or cardinal centroid extremes,
-/// returning `Err(clarification_question)` whenever ambiguous.
+fn resolve_cardinal_wall(
+    all_walls: &[(ElementId, Vec2d, Vec2d)],
+    dir: CardinalDir,
+) -> Result<(ElementId, Vec2d, Vec2d), String> {
+    let score = |mid: Vec2d| match dir {
+        CardinalDir::South => -mid.y,
+        CardinalDir::North => mid.y,
+        CardinalDir::East => mid.x,
+        CardinalDir::West => -mid.x,
+    };
+
+    let mut best_score = f64::NEG_INFINITY;
+    for &(_, s, e) in all_walls {
+        let sc = score((s + e) * 0.5);
+        if sc > best_score {
+            best_score = sc;
+        }
+    }
+
+    let winners: Vec<(ElementId, Vec2d, Vec2d)> = all_walls
+        .iter()
+        .copied()
+        .filter(|&(_, s, e)| (score((s + e) * 0.5) - best_score).abs() <= 1.0)
+        .collect();
+
+    if winners.len() == 1 {
+        Ok(winners[0])
+    } else {
+        let ids: Vec<ElementId> = winners.iter().map(|w| w.0).collect();
+        Err(format!(
+            "检测到多面并列的{}候选 {ids:?}，请先选中目标墙体以消除歧义。",
+            dir.label_zh()
+        ))
+    }
+}
+
+/// Resolves a target host wall by deictic selection and/or cardinal centroid extremes,
+/// verifying that all explicit references in the utterance agree on one unique wall.
 fn resolve_voice_target_wall(
     doc: &Document,
     chars: &[char],
@@ -1021,7 +1244,7 @@ fn resolve_voice_target_wall(
 
     if all_walls.is_empty() {
         return Err(
-            "当前模型中没有任何墙体，请先创建墙体后再布置门窗洞口。 / No walls exist in the document yet."
+            "当前模型中没有任何墙体，请先创建墙体后再操作。 / No walls exist in the document yet."
                 .into(),
         );
     }
@@ -1035,51 +1258,45 @@ fn resolve_voice_target_wall(
         })
         .collect();
 
-    if has_deictic_wall_ref(chars) {
-        return match selected_walls.len() {
-            1 => Ok(selected_walls[0]),
-            0 => Err(
-                "未选中目标墙体（「这面墙 / this wall」无指向对象）：请先选中一面墙，或改用「南墙 / 北墙 / 东墙 / 西墙」指明方位。"
-                    .into(),
-            ),
+    let deictic = has_deictic_wall_ref(chars);
+    let cardinals = detect_all_cardinal_wall_refs(chars);
+    let mut resolved_refs: Vec<(&str, (ElementId, Vec2d, Vec2d))> = Vec::new();
+
+    if deictic {
+        match selected_walls.len() {
+            1 => resolved_refs.push(("这面墙/selected", selected_walls[0])),
+            0 => {
+                return Err(
+                    "未选中目标墙体（「这面墙 / this wall」无指向对象）：请先选中一面墙，或改用「南墙 / 北墙 / 东墙 / 西墙」指明方位。"
+                        .into(),
+                );
+            }
             n => {
                 let ids: Vec<ElementId> = selected_walls.iter().map(|w| w.0).collect();
-                Err(format!(
+                return Err(format!(
                     "当前同时选中了 {n} 面墙 {ids:?}，指向不唯一；请只选中一面墙或指明具体方位。"
-                ))
+                ));
             }
-        };
+        }
     }
 
-    if let Some(dir) = detect_cardinal_wall_ref(chars) {
-        let score = |mid: Vec2d| match dir {
-            CardinalDir::South => -mid.y, // min y -> max -y
-            CardinalDir::North => mid.y,  // max y
-            CardinalDir::East => mid.x,   // max x
-            CardinalDir::West => -mid.x,  // min x -> max -x
-        };
+    for dir in cardinals {
+        let w = resolve_cardinal_wall(&all_walls, dir)?;
+        resolved_refs.push((dir.label_zh(), w));
+    }
 
-        let mut best_score = f64::NEG_INFINITY;
-        for &(_, s, e) in &all_walls {
-            let sc = score((s + e) * 0.5);
-            if sc > best_score {
-                best_score = sc;
-            }
+    if !resolved_refs.is_empty() {
+        let first = resolved_refs[0].1;
+        if resolved_refs.iter().all(|(_, w)| w.0 == first.0) {
+            return Ok(first);
         }
-
-        let winners: Vec<(ElementId, Vec2d, Vec2d)> = all_walls
+        let desc: Vec<String> = resolved_refs
             .iter()
-            .copied()
-            .filter(|&(_, s, e)| (score((s + e) * 0.5) - best_score).abs() <= 1.0)
+            .map(|(label, w)| format!("{label}(#{})", w.0))
             .collect();
-
-        if winners.len() == 1 {
-            return Ok(winners[0]);
-        }
-        let ids: Vec<ElementId> = winners.iter().map(|w| w.0).collect();
         return Err(format!(
-            "检测到多面并列的{}候选 {ids:?}，请先选中目标墙体以消除歧义。",
-            dir.label_zh()
+            "指令中包含多个或相互矛盾的墙体指向 [{}]，请只指定唯一目标墙体。",
+            desc.join(", ")
         ));
     }
 
@@ -1142,27 +1359,45 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                 continue;
             }
 
-            if v > 0.0 && v < 30.0 {
+            if v.abs() > 0.0 && v.abs() < 30.0 {
                 let mut pe = sp.start;
                 while pe > 0 && matches!(chars[pe - 1], ' ' | ':' | '=') {
                     pe -= 1;
                 }
-                let pre = &chars[pe.saturating_sub(8)..pe];
+                let pre = &chars[pe.saturating_sub(10)..pe];
+
+                if chars_contains_any(pre, &["坡度", "pitch", "slope"]) {
+                    continue;
+                }
 
                 let mut ss = sp.end;
                 while ss < chars.len() && chars[ss] == ' ' {
                     ss += 1;
                 }
-                let suf = &chars[ss..(ss + 8).min(chars.len())];
+                let suf = &chars[ss..(ss + 10).min(chars.len())];
 
                 let pre_dim = [
-                    "长", "宽", "高", "深", "厚", "距", "length", "width", "height", "thick",
+                    "长",
+                    "宽",
+                    "高",
+                    "深",
+                    "厚",
+                    "距",
+                    "挑檐",
+                    "出挑",
+                    "length",
+                    "width",
+                    "height",
+                    "thick",
+                    "thickness",
+                    "overhang",
                 ]
                 .iter()
                 .any(|kw| chars_ends_with_ci(pre, kw));
 
                 let suf_dim = [
-                    "长", "宽", "高", "深", "long", "wide", "high", "tall", "thick",
+                    "长", "宽", "高", "深", "厚", "挑檐", "出挑", "long", "wide", "high", "tall",
+                    "thick", "overhang",
                 ]
                 .iter()
                 .any(|kw| chars_starts_with_ci(suf, kw));
@@ -1179,10 +1414,53 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
     None
 }
 
+fn has_negated_intent(chars: &[char]) -> bool {
+    if chars_contains_any(
+        chars,
+        &[
+            "不要",
+            "不用",
+            "不必",
+            "请勿",
+            "切勿",
+            "别删",
+            "别移除",
+            "别建",
+            "别开",
+            "别加",
+            "别做",
+            "别撤",
+            "别动",
+            "取消删除",
+            "don't",
+            "do not",
+        ],
+    ) {
+        return true;
+    }
+    chars_contains_any_word_ci(chars, &["dont", "never"])
+}
+
+fn is_delete_utterance(chars: &[char]) -> bool {
+    chars_contains_any(chars, &["删除", "删掉", "移除", "去掉"])
+        || chars_contains_any_word_ci(chars, &["delete", "remove", "erase"])
+}
+
 /// Parses and executes a bilingual (ZH/EN) architectural voice command against `doc`.
 ///
-/// Never mutates `doc` when an utterance is ambiguous or invalid.
+/// Never mutates `doc` (or advances ID counters) when an utterance is negated, ambiguous, or invalid.
 pub fn parse_and_execute_voice(doc: &mut Document, utterance: &str) -> VoiceExecutionResult {
+    let prev_next_el = doc.next_element_id;
+    let prev_next_story = doc.next_story_id;
+    let result = parse_and_execute_voice_inner(doc, utterance);
+    if !result.executed {
+        doc.next_element_id = prev_next_el;
+        doc.next_story_id = prev_next_story;
+    }
+    result
+}
+
+fn parse_and_execute_voice_inner(doc: &mut Document, utterance: &str) -> VoiceExecutionResult {
     let chars = normalize_chars(utterance);
     let has_non_ws = chars.iter().any(|c| !c.is_whitespace());
     if !has_non_ws {
@@ -1193,16 +1471,35 @@ pub fn parse_and_execute_voice(doc: &mut Document, utterance: &str) -> VoiceExec
         );
     }
 
+    if has_negated_intent(&chars) {
+        return VoiceExecutionResult::clarify(
+            utterance,
+            "negated_command_noop",
+            "检测到否定指令，未执行任何修改。如需操作请直接说出目标建模或删除指令。",
+        );
+    }
+
     // 1. Undo / Redo
-    if chars_contains_any(&chars, &["撤销", "回退", "undo"]) {
+    if chars_contains_any(&chars, &["撤销", "回退"]) || chars_contains_word_ci(&chars, "undo") {
+        let before = doc.elements.clone();
         return match doc.undo() {
-            Ok(rep) => VoiceExecutionResult::executed(utterance, "Undo last transaction", rep),
+            Ok(rep) => {
+                let mut net = diff_elements_report(&before, doc);
+                net.summary = rep.summary;
+                VoiceExecutionResult::executed(utterance, "Undo last transaction", net)
+            }
             Err(e) => VoiceExecutionResult::rejected(utterance, "Undo", e.to_string()),
         };
     }
-    if chars_contains_any(&chars, &["重做", "恢复上一步", "redo"]) {
+    if chars_contains_any(&chars, &["重做", "恢复上一步"]) || chars_contains_word_ci(&chars, "redo")
+    {
+        let before = doc.elements.clone();
         return match doc.redo() {
-            Ok(rep) => VoiceExecutionResult::executed(utterance, "Redo transaction", rep),
+            Ok(rep) => {
+                let mut net = diff_elements_report(&before, doc);
+                net.summary = rep.summary;
+                VoiceExecutionResult::executed(utterance, "Redo transaction", net)
+            }
             Err(e) => VoiceExecutionResult::rejected(utterance, "Redo", e.to_string()),
         };
     }
@@ -1225,8 +1522,8 @@ pub fn parse_and_execute_voice(doc: &mut Document, utterance: &str) -> VoiceExec
         return execute_voice_section(doc, utterance, &chars, &spans);
     }
 
-    // 3. Delete element (`删除` / `删掉` / `delete`)
-    if chars_contains_any(&chars, &["删除", "删掉", "移除", "delete ", "remove "]) {
+    // 3. Delete element (`删除` / `删掉` / `delete` / `remove`)
+    if is_delete_utterance(&chars) {
         return execute_voice_delete(doc, utterance, &chars);
     }
 
@@ -1382,38 +1679,386 @@ fn execute_voice_section(
     }
 }
 
+fn apply_voice_delete_ids(
+    doc: &mut Document,
+    utterance: &str,
+    summary: impl Into<String>,
+    ids: &[ElementId],
+) -> VoiceExecutionResult {
+    match build_cascade_safe_delete_op(doc, ids) {
+        Ok(op) => match doc.apply_op(op) {
+            Ok(rep) => VoiceExecutionResult::executed(utterance, summary, rep),
+            Err(e) => VoiceExecutionResult::rejected(utterance, "Delete elements", e.to_string()),
+        },
+        Err(e) => VoiceExecutionResult::rejected(utterance, "Delete elements", e.to_string()),
+    }
+}
+
+fn detect_delete_opening_kind(chars: &[char]) -> Option<Option<OpeningKind>> {
+    if chars_contains_any(chars, &["拱门", "门洞", "垭口", "拱洞"])
+        || chars_contains_any_word_ci(chars, &["archway", "archways"])
+    {
+        Some(Some(OpeningKind::Archway))
+    } else if chars_contains_any(chars, &["窗"])
+        || chars_contains_any_word_ci(chars, &["window", "windows"])
+    {
+        Some(Some(OpeningKind::Window))
+    } else if chars_contains_any(chars, &["门"])
+        || chars_contains_any_word_ci(chars, &["door", "doors"])
+    {
+        Some(Some(OpeningKind::Door))
+    } else if chars_contains_any(chars, &["洞口"])
+        || chars_contains_any_word_ci(chars, &["opening", "openings"])
+    {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+fn detect_delete_non_wall_category(chars: &[char]) -> Option<(ElementCategory, &'static str)> {
+    if chars_contains_any(chars, &["屋顶", "屋面"])
+        || chars_contains_any_word_ci(chars, &["roof", "roofs"])
+    {
+        Some((ElementCategory::Roof, "屋顶/Roof"))
+    } else if chars_contains_any(chars, &["楼板", "底板", "顶板", "地坪"])
+        || chars_contains_any_word_ci(chars, &["slab", "slabs"])
+    {
+        Some((ElementCategory::Slab, "楼板/Slab"))
+    } else if chars_contains_any(chars, &["柱网", "柱"])
+        || chars_contains_any_word_ci(chars, &["column", "columns"])
+    {
+        Some((ElementCategory::Column, "柱/Column"))
+    } else if chars_contains_any(chars, &["楼梯", "梯段"])
+        || chars_contains_any_word_ci(chars, &["stair", "stairs"])
+    {
+        Some((ElementCategory::Stair, "楼梯/Stair"))
+    } else if chars_contains_any(
+        chars,
+        &["房间", "客厅", "主卧", "卧室", "茶室", "书房", "展厅"],
+    ) || chars_contains_any_word_ci(chars, &["room", "rooms"])
+    {
+        Some((ElementCategory::Room, "房间/Room"))
+    } else {
+        None
+    }
+}
+
 fn execute_voice_delete(
     doc: &mut Document,
     utterance: &str,
     chars: &[char],
 ) -> VoiceExecutionResult {
-    if chars_contains_any(chars, &["墙", "wall"]) {
-        match resolve_voice_target_wall(doc, chars) {
-            Ok((wall_id, _, _)) => match doc.apply_op(Op::RemoveElement { id: wall_id }) {
-                Ok(rep) => VoiceExecutionResult::executed(
+    let delete_all = chars_contains_any(chars, &["所有", "全部", "柱网"])
+        || chars_contains_word_ci(chars, "all");
+
+    // Guard against ambiguous compound delete ("删除南墙和窗" / "delete wall and window")
+    let mentions_wall =
+        chars_contains_any(chars, &["墙"]) || chars_contains_any_word_ci(chars, &["wall", "walls"]);
+
+    // 1. Hosted opening target (e.g., "删除南墙上的窗", "delete the window on the south wall")
+    if let Some(opt_kind) = detect_delete_opening_kind(chars) {
+        if mentions_wall
+            && (chars_contains_any(chars, &["墙和", "墙与", "墙以及", "和墙", "与墙"])
+                || chars_contains_ci(chars, "wall and")
+                || chars_contains_ci(chars, "and wall")
+                || chars_contains_ci(chars, "and the wall"))
+        {
+            return VoiceExecutionResult::clarify(
+                utterance,
+                "delete_compound_clarify",
+                "检测到同时请求删除墙体与门窗：删除墙体会级联移除其上所有洞口，请明确只删除门窗还是删除整面墙。",
+            );
+        }
+
+        let kind_label = match opt_kind {
+            Some(OpeningKind::Window) => "window",
+            Some(OpeningKind::Door) => "door",
+            Some(OpeningKind::Archway) => "archway",
+            None => "opening",
+        };
+        let has_wall_qualifier =
+            has_deictic_wall_ref(chars) || !detect_all_cardinal_wall_refs(chars).is_empty();
+
+        if has_wall_qualifier {
+            let (wall_id, _, _) = match resolve_voice_target_wall(doc, chars) {
+                Ok(t) => t,
+                Err(q) => {
+                    return VoiceExecutionResult::clarify(
+                        utterance,
+                        "delete_opening_wall_clarify",
+                        q,
+                    );
+                }
+            };
+
+            let candidates: Vec<ElementId> = doc
+                .elements
+                .iter()
+                .filter_map(|(&id, el)| match el {
+                    BimElement::Opening {
+                        host_wall_id,
+                        opening_kind,
+                        ..
+                    } if *host_wall_id == wall_id
+                        && opt_kind.is_none_or(|k| *opening_kind == k) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                return VoiceExecutionResult::clarify(
                     utterance,
-                    format!("Delete wall #{wall_id}"),
-                    rep,
-                ),
-                Err(e) => VoiceExecutionResult::rejected(utterance, "Delete wall", e.to_string()),
-            },
-            Err(q) => VoiceExecutionResult::clarify(utterance, "delete_wall_clarify", q),
+                    "delete_opening_not_found",
+                    format!("墙体 #{wall_id} 上没有找到匹配的门窗洞口可删除。"),
+                );
+            }
+
+            let target_ids = if delete_all || candidates.len() == 1 {
+                candidates
+            } else {
+                let selected_cands: Vec<ElementId> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|id| doc.active_selection.contains(id))
+                    .collect();
+                if selected_cands.len() == 1 {
+                    selected_cands
+                } else {
+                    return VoiceExecutionResult::clarify(
+                        utterance,
+                        "delete_opening_ambiguous",
+                        format!(
+                            "墙体 #{wall_id} 上共有 {} 个匹配的洞口 {candidates:?}，请先选中具体洞口或指明「删除全部」。",
+                            candidates.len()
+                        ),
+                    );
+                }
+            };
+
+            return apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete {kind_label} {target_ids:?} on wall #{wall_id}"),
+                &target_ids,
+            );
         }
-    } else if !doc.active_selection.is_empty() {
-        let ops: Vec<Op> = doc
-            .active_selection
+
+        // Opening deletion without wall qualifier: check active selection or unique document match
+        let all_cands: Vec<ElementId> = doc
+            .elements
             .iter()
-            .map(|&id| Op::RemoveElement { id })
+            .filter_map(|(&id, el)| match el {
+                BimElement::Opening { opening_kind, .. }
+                    if opt_kind.is_none_or(|k| *opening_kind == k) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
             .collect();
-        match doc.apply_op(Op::Batch { ops }) {
-            Ok(rep) => VoiceExecutionResult::executed(utterance, "Delete selected elements", rep),
-            Err(e) => VoiceExecutionResult::rejected(utterance, "Delete selected", e.to_string()),
+
+        if delete_all {
+            if all_cands.is_empty() {
+                return VoiceExecutionResult::clarify(
+                    utterance,
+                    "delete_opening_not_found",
+                    "当前模型中没有匹配的门窗洞口可删除。",
+                );
+            }
+            return apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete all matching {kind_label}s {all_cands:?}"),
+                &all_cands,
+            );
         }
+
+        if !doc.active_selection.is_empty() {
+            let sel_cands: Vec<ElementId> = doc
+                .active_selection
+                .iter()
+                .copied()
+                .filter(|id| all_cands.contains(id))
+                .collect();
+            if sel_cands.is_empty() || sel_cands.len() != doc.active_selection.len() {
+                return VoiceExecutionResult::clarify(
+                    utterance,
+                    "delete_selection_mismatch",
+                    "当前选中的构件类别与要删除的门窗洞口不符，请只选中目标门窗或指明所在墙体（如「删除南墙上的窗」）。",
+                );
+            }
+            return apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete selected {kind_label} {sel_cands:?}"),
+                &sel_cands,
+            );
+        }
+
+        if chars_contains_any(chars, &["这扇", "这个", "当前", "选中"])
+            || chars_contains_any_word_ci(chars, &["this", "selected", "current"])
+        {
+            return VoiceExecutionResult::clarify(
+                utterance,
+                "delete_opening_unselected",
+                "未选中目标门窗洞口，请先选中或指明所在墙体（如「删除南墙上的窗」）。",
+            );
+        }
+
+        return match all_cands.len() {
+            1 => apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete {kind_label} #{}", all_cands[0]),
+                &all_cands,
+            ),
+            0 => VoiceExecutionResult::clarify(
+                utterance,
+                "delete_opening_not_found",
+                "当前模型中没有匹配的门窗洞口可删除。",
+            ),
+            n => VoiceExecutionResult::clarify(
+                utterance,
+                "delete_opening_ambiguous",
+                format!(
+                    "当前共有 {n} 个匹配的洞口 {all_cands:?}，请先选中具体洞口或指明所在墙体（如「删除南墙上的窗」）。"
+                ),
+            ),
+        };
+    }
+
+    // 2. Specific non-wall BIM category (Roof, Slab, Column, Stair, Room)
+    if let Some((cat, label)) = detect_delete_non_wall_category(chars) {
+        let all_cands: Vec<ElementId> = doc
+            .elements
+            .iter()
+            .filter_map(|(&id, el)| (el.category() == cat).then_some(id))
+            .collect();
+
+        if delete_all {
+            if all_cands.is_empty() {
+                return VoiceExecutionResult::clarify(
+                    utterance,
+                    "delete_category_not_found",
+                    format!("当前模型中没有找到可删除的 {label}。"),
+                );
+            }
+            return apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete all {label} {all_cands:?}"),
+                &all_cands,
+            );
+        }
+
+        if !doc.active_selection.is_empty() {
+            let sel_cands: Vec<ElementId> = doc
+                .active_selection
+                .iter()
+                .copied()
+                .filter(|id| all_cands.contains(id))
+                .collect();
+            if sel_cands.is_empty() || sel_cands.len() != doc.active_selection.len() {
+                return VoiceExecutionResult::clarify(
+                    utterance,
+                    "delete_selection_mismatch",
+                    format!(
+                        "当前选中的构件与请求删除的目标类别（{label}）不一致，已取消删除以保护选择集。"
+                    ),
+                );
+            }
+            return apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete selected {label} {sel_cands:?}"),
+                &sel_cands,
+            );
+        }
+
+        return match all_cands.len() {
+            1 => apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete {label} #{}", all_cands[0]),
+                &all_cands,
+            ),
+            0 => VoiceExecutionResult::clarify(
+                utterance,
+                "delete_category_not_found",
+                format!("当前模型中没有找到可删除的 {label}。"),
+            ),
+            n => VoiceExecutionResult::clarify(
+                utterance,
+                "delete_category_ambiguous",
+                format!(
+                    "当前模型中共有 {n} 个 {label} {all_cands:?}，请先选中具体目标或指明「删除全部」。"
+                ),
+            ),
+        };
+    }
+
+    // 3. Explicit Wall deletion (only when explicitly targeting wall(s), allowing hosted cascade)
+    if mentions_wall {
+        if delete_all
+            && !has_deictic_wall_ref(chars)
+            && detect_all_cardinal_wall_refs(chars).is_empty()
+        {
+            let wall_ids: Vec<ElementId> = doc
+                .elements
+                .iter()
+                .filter_map(|(&id, el)| matches!(el, BimElement::Wall { .. }).then_some(id))
+                .collect();
+            if wall_ids.is_empty() {
+                return VoiceExecutionResult::clarify(
+                    utterance,
+                    "delete_wall_clarify",
+                    "当前模型中没有任何墙体可删除。",
+                );
+            }
+            return apply_voice_delete_ids(doc, utterance, "Delete all walls", &wall_ids);
+        }
+
+        if !doc.active_selection.is_empty()
+            && !has_deictic_wall_ref(chars)
+            && detect_all_cardinal_wall_refs(chars).is_empty()
+        {
+            let non_wall_selected = doc
+                .active_selection
+                .iter()
+                .any(|id| !matches!(doc.elements.get(id), Some(BimElement::Wall { .. })));
+            if non_wall_selected {
+                return VoiceExecutionResult::clarify(
+                    utterance,
+                    "delete_wall_clarify",
+                    "当前选择集中包含非墙体构件且未指明墙体方位，请只选中目标墙体或指明如「删除南墙」。",
+                );
+            }
+        }
+
+        return match resolve_voice_target_wall(doc, chars) {
+            Ok((wall_id, _, _)) => apply_voice_delete_ids(
+                doc,
+                utterance,
+                format!("Delete wall #{wall_id}"),
+                &[wall_id],
+            ),
+            Err(q) => VoiceExecutionResult::clarify(utterance, "delete_wall_clarify", q),
+        };
+    }
+
+    // 4. Unqualified delete ("删除" / "删除选中" / "delete selected")
+    if !doc.active_selection.is_empty() {
+        let sel = doc.active_selection.clone();
+        apply_voice_delete_ids(doc, utterance, "Delete selected elements", &sel)
     } else {
         VoiceExecutionResult::clarify(
             utterance,
             "delete_clarify",
-            "未选中任何构件：请先选中要删除的对象，或指明如「删除南墙」。",
+            "未选中任何构件：请先选中要删除的对象，或指明如「删除南墙」「删除南墙上的窗」。",
         )
     }
 }
@@ -1524,6 +2169,13 @@ fn execute_voice_wall(
             "请补充墙体长度与方向（例如：「沿X轴建一道6米长、240厚、3.3米高的外墙」）。",
         );
     };
+    if len <= 0.0 || thickness_mm <= 0.0 || height_mm <= 0.0 {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Create wall",
+            "wall length, thickness, and height must all be > 0 mm",
+        );
+    }
 
     let dir = if chars_contains_any(chars, &["沿y", "y轴", "along y", "向北", "north"]) {
         Vec2d::new(0.0, 1.0)
@@ -1642,6 +2294,19 @@ fn execute_voice_opening(
     let w = width_mm.unwrap_or(default_w);
     let h = height_mm.unwrap_or(default_h);
     let sill = sill_mm.unwrap_or(default_sill);
+    if w <= 0.0
+        || h <= 0.0
+        || sill < 0.0
+        || offset_left.is_some_and(|v| v < 0.0)
+        || offset_right.is_some_and(|v| v < 0.0)
+        || offset_from_start.is_some_and(|v| v < 0.0)
+    {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Place opening",
+            "opening width/height must be > 0 and sill/offsets must be >= 0",
+        );
+    }
 
     let wall_vec = end - start;
     let wall_len = wall_vec.length();
@@ -1722,7 +2387,7 @@ fn execute_voice_columns(
 
     let circular = chars_contains_any(chars, &["圆", "round", "circular"]);
     let material = detect_material(chars, "Concrete");
-    let grid_counts = find_grid_count_pair(chars, spans);
+    let raw_grid_pair = find_raw_grid_pair(chars, spans);
 
     let mut spacing_x = None;
     let mut spacing_y = None;
@@ -1748,12 +2413,58 @@ fn execute_voice_columns(
         }
     }
 
-    if let Some((nx, ny)) = grid_counts {
+    if let Some((raw_nx, raw_ny)) = raw_grid_pair {
+        if !raw_nx.is_finite()
+            || !raw_ny.is_finite()
+            || raw_nx < 1.0
+            || raw_ny < 1.0
+            || (raw_nx - raw_nx.round()).abs() > 1e-6
+            || (raw_ny - raw_ny.round()).abs() > 1e-6
+        {
+            return VoiceExecutionResult::domain_error_with_clarify(
+                utterance,
+                "Create column grid",
+                format!(
+                    "柱网行列数必须为正整数（总柱数上限 {MAX_COLUMN_GRID_COUNT}），当前输入为 {raw_nx}×{raw_ny}。"
+                ),
+            );
+        }
+        let nx_r = raw_nx.round();
+        let ny_r = raw_ny.round();
+        if nx_r > MAX_COLUMN_GRID_COUNT as f64 || ny_r > MAX_COLUMN_GRID_COUNT as f64 {
+            return VoiceExecutionResult::domain_error_with_clarify(
+                utterance,
+                "Create column grid",
+                format!(
+                    "柱网数量超出安全上限（最大 {MAX_COLUMN_GRID_COUNT} 根柱），请缩小行列数（当前 {nx_r:.0}×{ny_r:.0}）。"
+                ),
+            );
+        }
+        let nx = nx_r as usize;
+        let ny = ny_r as usize;
+        let total = match validate_column_grid_dims(nx, ny) {
+            Ok(t) => t,
+            Err(e) => {
+                return VoiceExecutionResult::domain_error_with_clarify(
+                    utterance,
+                    "Create column grid",
+                    format!("柱网数量超出安全上限（最大 {MAX_COLUMN_GRID_COUNT} 根柱）：{e}"),
+                );
+            }
+        };
+
         let sx = spacing_x.unwrap_or(3600.0);
         let sy = spacing_y.unwrap_or(sx);
         let d = diameter_mm.unwrap_or(300.0);
+        if (nx > 1 && sx <= 0.0) || (ny > 1 && sy <= 0.0) || d <= 0.0 || height_mm <= 0.0 {
+            return VoiceExecutionResult::rejected(
+                utterance,
+                "Create column grid",
+                "column grid spacing, diameter, and height must be > 0 mm",
+            );
+        }
 
-        let mut ops = Vec::with_capacity(nx * ny);
+        let mut ops = Vec::with_capacity(total);
         for iy in 0..ny {
             for ix in 0..nx {
                 let id = doc.alloc_element_id();
@@ -1864,6 +2575,13 @@ fn execute_voice_slab(
             "请指明楼板的长宽尺寸（例如：「建一块12米乘8米、厚200毫米的楼板」）。",
         );
     };
+    if w <= 0.0 || d <= 0.0 || thickness_mm <= 0.0 {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Create slab",
+            "slab width, depth, and thickness must all be > 0 mm",
+        );
+    }
 
     let material = detect_material(chars, "Concrete");
     let id = doc.alloc_element_id();
@@ -1895,6 +2613,10 @@ fn execute_voice_roof(
     chars: &[char],
     spans: &[ScannedSpan],
 ) -> VoiceExecutionResult {
+    if let Some(q) = check_ambiguous_bare_dimension(chars, spans) {
+        return VoiceExecutionResult::clarify(utterance, "roof_unit_clarify", q);
+    }
+
     let mut pitch_deg = None;
     let mut overhang_mm = 600.0;
     let mut thickness_mm = 220.0;
@@ -1944,6 +2666,13 @@ fn execute_voice_roof(
             "请指明屋顶覆盖尺寸（如「12米乘8米」），或先创建下方墙体/柱网后再添加屋顶。",
         );
     };
+    if w <= 0.0 || d <= 0.0 || thickness_mm <= 0.0 || overhang_mm < 0.0 {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Create roof",
+            "roof width, depth, thickness must be > 0 mm and overhang >= 0 mm",
+        );
+    }
 
     let ridge_along_x = !chars_contains_any(chars, &["脊沿y", "ridge y", "ridge along y"]);
     let resolved_pitch = pitch_deg.unwrap_or(22.0);
@@ -2016,6 +2745,13 @@ fn execute_voice_stair(
         }
     }
 
+    if width_mm <= 0.0 || total_rise_mm <= 0.0 || run_mm.is_some_and(|r| r <= 0.0) {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Create stair",
+            "stair width, total rise, and run must all be > 0 mm",
+        );
+    }
     let steps = riser_count.unwrap_or_else(|| (total_rise_mm / 165.0).round().max(2.0) as u32);
     let riser_h = total_rise_mm / f64::from(steps);
     let tread = (620.0 - 2.0 * riser_h).clamp(260.0, 320.0);
@@ -2091,6 +2827,13 @@ fn execute_voice_room(
             "请指明房间的长宽尺寸（例如：「定义一个6米乘4米的客厅」）。",
         );
     };
+    if w <= 0.0 || d <= 0.0 {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Define room",
+            "room width and depth must be > 0 mm",
+        );
+    }
 
     let id = doc.alloc_element_id();
     match doc.apply_op(Op::AddElement {
@@ -2476,5 +3219,229 @@ mod tests {
         assert!(sl.clarification_question.is_some());
         assert_eq!(doc.revision, 0);
         assert!(doc.elements.is_empty());
+    }
+
+    #[test]
+    fn regression_p0_c1_and_p1_6_5_delete_window_preserves_host_wall_negation_and_category_guard() {
+        let mut doc = Document::new("SafeVoiceDelete");
+        parse_and_execute_voice(&mut doc, "建一个12米乘8米的围合庭院墙体");
+        // South wall is #1; place Window #5 and Door #6 on South wall
+        let win1 = parse_and_execute_voice(&mut doc, "在南墙正中开一扇1.8米宽的窗");
+        assert!(win1.executed);
+        let door1 = parse_and_execute_voice(&mut doc, "在南墙偏左2.5米处开一扇1米宽的门");
+        assert!(door1.executed);
+        assert_eq!(doc.elements.len(), 6);
+
+        // 1. Negated delete must NOT mutate revision, selection, elements, or next_element_id
+        doc.apply_op(Op::SetSelection { ids: vec![1] }).unwrap();
+        let rev_before_neg = doc.revision;
+        let next_id_before_neg = doc.next_element_id;
+        for negated in ["不要删除南墙", "别删这面墙", "Don't delete the south wall"] {
+            let neg_res = parse_and_execute_voice(&mut doc, negated);
+            assert!(!neg_res.executed, "{negated} should not execute");
+            assert_eq!(doc.revision, rev_before_neg);
+            assert_eq!(doc.active_selection, vec![1]);
+            assert_eq!(doc.next_element_id, next_id_before_neg);
+            assert_eq!(doc.elements.len(), 6);
+        }
+
+        // 2. Category mismatch against active selection ("删除屋顶" while Wall #1 is selected) must NOT delete selection
+        let mismatch = parse_and_execute_voice(&mut doc, "删除屋顶");
+        assert!(!mismatch.executed);
+        assert!(mismatch.clarification_question.is_some());
+        assert!(doc.elements.contains_key(&1));
+
+        // 3. "删除南墙上的窗" must delete ONLY Window #5 — preserving South Wall #1 and Door #6!
+        let del_zh = parse_and_execute_voice(&mut doc, "删除南墙上的窗");
+        assert!(del_zh.executed, "{del_zh:?}");
+        assert_eq!(del_zh.delta_report.as_ref().unwrap().removed_ids, vec![5]);
+        assert!(doc.elements.contains_key(&1), "South wall #1 must remain");
+        assert!(doc.elements.contains_key(&6), "Door #6 must remain");
+
+        // 4. English "delete the window on the south wall" also deletes ONLY the window
+        let win2 = parse_and_execute_voice(&mut doc, "Put a 1.5m wide window in the south wall");
+        assert!(win2.executed);
+        let win2_id = win2.delta_report.unwrap().added_ids[0];
+        let del_en = parse_and_execute_voice(&mut doc, "delete the window on the south wall");
+        assert!(del_en.executed, "{del_en:?}");
+        assert_eq!(
+            del_en.delta_report.as_ref().unwrap().removed_ids,
+            vec![win2_id]
+        );
+        assert!(doc.elements.contains_key(&1));
+        assert!(doc.elements.contains_key(&6));
+
+        // 5. Selecting all elements (walls + hosted door) and saying "delete selected" cascades cleanly
+        let all_ids: Vec<ElementId> = doc.elements.keys().copied().collect();
+        doc.apply_op(Op::SetSelection { ids: all_ids }).unwrap();
+        let del_all = parse_and_execute_voice(&mut doc, "delete selected");
+        assert!(del_all.executed, "{del_all:?}");
+        assert!(doc.elements.is_empty());
+    }
+
+    #[test]
+    fn regression_p0_c2_voice_column_grid_2500_cap_and_bounds() {
+        let mut doc = Document::new("VoiceColGridCap");
+        for over in [
+            "生成101乘100的柱网",
+            "生成51乘50的柱网",
+            "生成100000乘100000的柱网",
+            "生成0乘4的柱网",
+        ] {
+            let res = parse_and_execute_voice(&mut doc, over);
+            assert!(!res.executed, "{over} must be rejected");
+            assert_eq!(doc.revision, 0);
+            assert_eq!(doc.next_element_id, 1);
+            assert!(doc.elements.is_empty());
+        }
+
+        let ok = parse_and_execute_voice(&mut doc, "生成50乘50的柱网");
+        assert!(ok.executed, "{ok:?}");
+        assert_eq!(
+            ok.delta_report.unwrap().added_ids.len(),
+            MAX_COLUMN_GRID_COUNT
+        );
+    }
+
+    #[test]
+    fn regression_p1_6_5_mandarin_compound_length_boundaries_and_roof_bare_unit_guard() {
+        // "6米240毫米厚" must split into 6000 mm length + 240 mm thickness (NEVER 6240 mm!)
+        let mut doc1 = Document::new("UnpunctuatedMm");
+        let r1 = parse_and_execute_voice(&mut doc1, "建一道6米240毫米厚的外墙");
+        assert!(r1.executed, "{r1:?}");
+        match doc1.elements.get(&1).unwrap() {
+            BimElement::Wall {
+                end, thickness_mm, ..
+            } => {
+                assert_eq!(*end, Vec2d::new(6000.0, 0.0));
+                assert!((thickness_mm - 240.0).abs() < 1e-9);
+            }
+            other => panic!("expected Wall, got {other:?}"),
+        }
+
+        // "6米240厚" must split into 6000 mm length + 240 mm thickness
+        let mut doc2 = Document::new("UnpunctuatedShorthand");
+        let r2 = parse_and_execute_voice(&mut doc2, "建一道6米240厚的外墙");
+        assert!(r2.executed, "{r2:?}");
+        match doc2.elements.get(&1).unwrap() {
+            BimElement::Wall {
+                end, thickness_mm, ..
+            } => {
+                assert_eq!(*end, Vec2d::new(6000.0, 0.0));
+                assert!((thickness_mm - 240.0).abs() < 1e-9);
+            }
+            other => panic!("expected Wall, got {other:?}"),
+        }
+
+        // "2.4米30厘米厚" (decimal base) must split into 2400 mm length + 300 mm thickness
+        let mut doc3 = Document::new("DecimalPlusCm");
+        let r3 = parse_and_execute_voice(&mut doc3, "建一道2.4米30厘米厚的外墙");
+        assert!(r3.executed, "{r3:?}");
+        match doc3.elements.get(&1).unwrap() {
+            BimElement::Wall {
+                end, thickness_mm, ..
+            } => {
+                assert_eq!(*end, Vec2d::new(2400.0, 0.0));
+                assert!((thickness_mm - 300.0).abs() < 1e-9);
+            }
+            other => panic!("expected Wall, got {other:?}"),
+        }
+
+        // Roof bare-number unit guard ("高3.3" / "厚20") asks clarification, while "坡度22" works
+        let mut roof_doc = Document::new("RoofUnitGuard");
+        parse_and_execute_voice(&mut roof_doc, "建一个12米乘8米的围合庭院墙体");
+        let rev = roof_doc.revision;
+
+        let bare_h = parse_and_execute_voice(&mut roof_doc, "加一个高3.3的双坡屋顶");
+        assert!(!bare_h.executed);
+        assert!(bare_h.clarification_question.is_some());
+        assert_eq!(roof_doc.revision, rev);
+
+        let bare_t = parse_and_execute_voice(&mut roof_doc, "加一个厚20的双坡屋顶");
+        assert!(!bare_t.executed);
+        assert!(bare_t.clarification_question.is_some());
+        assert_eq!(roof_doc.revision, rev);
+
+        let valid_pitch = parse_and_execute_voice(&mut roof_doc, "加上坡度22的双坡屋顶");
+        assert!(valid_pitch.executed, "{valid_pitch:?}");
+    }
+
+    #[test]
+    fn regression_p1_c6_multi_cardinal_and_contradictory_deictic_wall_refs_clarify() {
+        let mut doc = Document::new("MultiWallRefs");
+        parse_and_execute_voice(&mut doc, "建一个12米乘8米的围合庭院墙体");
+        // Wall #1 = South, Wall #3 = North
+        let rev = doc.revision;
+
+        // Multiple cardinal directions ("南墙或北墙") must ask clarification
+        let multi_dir = parse_and_execute_voice(&mut doc, "在南墙或北墙开一扇窗");
+        assert!(!multi_dir.executed);
+        assert!(multi_dir.clarification_question.is_some());
+        assert_eq!(doc.revision, rev);
+
+        // North wall (#3) selected, but utterance says "在这面墙也就是南墙开窗" -> conflict!
+        doc.apply_op(Op::SetSelection { ids: vec![3] }).unwrap();
+        let rev_sel = doc.revision;
+        let conflict = parse_and_execute_voice(&mut doc, "在这面墙也就是南墙开窗");
+        assert!(!conflict.executed);
+        assert!(conflict.clarification_question.is_some());
+        assert_eq!(doc.revision, rev_sel);
+
+        // South wall (#1) selected and utterance says "在这面墙也就是南墙开窗" -> agrees on #1!
+        doc.apply_op(Op::SetSelection { ids: vec![1] }).unwrap();
+        let agreed = parse_and_execute_voice(&mut doc, "在这面墙也就是南墙开窗");
+        assert!(agreed.executed, "{agreed:?}");
+    }
+
+    #[test]
+    fn regression_p1_c7_c8_and_p2_6_7_6_9_negative_elevations_imperial_and_whisper_transcript() {
+        let mut doc = Document::new("NegElevAndWhisper");
+
+        // Negative Mandarin colloquial & English section elevations
+        let neg_zh = parse_and_execute_voice(&mut doc, "剖切负一米半");
+        assert!(neg_zh.executed, "{neg_zh:?}");
+        assert!(doc.section_plane.enabled);
+        assert!((doc.section_plane.origin.z - (-1500.0)).abs() < 1e-6);
+
+        let neg_en = parse_and_execute_voice(&mut doc, "section cut at -2.5m");
+        assert!(neg_en.executed, "{neg_en:?}");
+        assert!((doc.section_plane.origin.z - (-2500.0)).abs() < 1e-6);
+
+        // Zero or negative wall length fails domain check without consuming next_element_id
+        assert_eq!(doc.next_element_id, 1);
+        let zero_wall = parse_and_execute_voice(&mut doc, "建一道0米长的墙");
+        assert!(!zero_wall.executed);
+        assert_eq!(doc.next_element_id, 1);
+        let neg_wall = parse_and_execute_voice(&mut doc, "建一道负6米长的墙");
+        assert!(!neg_wall.executed);
+        assert_eq!(doc.next_element_id, 1);
+
+        // Imperial feet/inches parse accurately without hijacking English preposition "in"
+        assert!((extract_length_mm("10 feet").unwrap() - 3048.0).abs() < 1e-6);
+        assert!((extract_length_mm("12 inches").unwrap() - 304.8).abs() < 1e-6);
+        assert!((extract_length_mm("12in").unwrap() - 304.8).abs() < 1e-6);
+
+        // whisper.cpp `-oj` JSON schema + interim `is_final: false` guard
+        let whisper_oj = r#"{
+            "result": { "language": "zh" },
+            "transcription": [
+                { "text": " 关闭剖切 " }
+            ]
+        }"#;
+        let mut vt = VoiceTranscript::from_whisper_json(whisper_oj).unwrap();
+        assert_eq!(vt.text, "关闭剖切");
+        assert_eq!(vt.language.as_deref(), Some("zh"));
+
+        vt.is_final = false;
+        let rev_before = doc.revision;
+        let interim = execute_voice_transcript(&mut doc, &vt);
+        assert!(!interim.executed);
+        assert_eq!(doc.revision, rev_before);
+        assert!(doc.section_plane.enabled);
+
+        vt.is_final = true;
+        let final_res = execute_voice_transcript(&mut doc, &vt);
+        assert!(final_res.executed);
+        assert!(!doc.section_plane.enabled);
     }
 }
