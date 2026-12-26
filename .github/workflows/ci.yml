@@ -10,42 +10,68 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  headless-linux:
-    name: Format, Clippy & Headless Tests (Ubuntu)
+  linux-x86_64:
+    name: Full Workspace & Release (Linux x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install X11/Wayland/OpenGL build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgtk-3-dev \
+            libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy headless crates
+      - name: Clippy full workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test full workspace
+        run: cargo test --workspace --locked
+      - name: Package Linux x86_64 release
         run: |
-          cargo clippy \
-            -p mrarch-core \
-            -p mrarch-kernel \
-            -p mrarch-graph \
-            -p mrarch-dwg \
-            -p mrarch-ai \
-            -p mrarch-render \
-            -p mrarch-cli \
-            --all-targets --locked -- -D warnings
-      - name: Test headless crates
-        run: |
-          cargo test \
-            -p mrarch-core \
-            -p mrarch-kernel \
-            -p mrarch-graph \
-            -p mrarch-dwg \
-            -p mrarch-ai \
-            -p mrarch-render \
-            -p mrarch-cli \
-            --locked
+          chmod +x scripts/build-linux.sh
+          bash scripts/build-linux.sh
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mr.Arch-0.2.0-linux-x86_64
+          path: release/Mr.Arch-0.2.0-linux-x86_64.tar.gz
 
-  full-macos:
-    name: Full Workspace Clippy & Tests (macOS)
+  windows-x86_64:
+    name: Full Workspace & Release (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy full workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test full workspace
+        run: cargo test --workspace --locked
+      - name: Package Windows x86_64 release
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mr.Arch-0.2.0-windows-x86_64
+          path: release/Mr.Arch-0.2.0-windows-x86_64.zip
+
+  macos-arm64:
+    name: Full Workspace & Release (macOS arm64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,8 +83,12 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test full workspace
         run: cargo test --workspace --locked
-      - name: Smoke-check release binaries
+      - name: Package macOS arm64 release & smoke-check showcase
         run: |
-          cargo build --release --locked -p mrarch-app -p mrarch-cli
-          ./target/release/mrarch-app --smoke-check
+          zsh scripts/build-macos-app.sh
           ./target/release/mrarch demo-showcase --out-dir /tmp/mrarch-ci-showcase
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mr.Arch-0.2.0-macos-arm64
+          path: release/Mr.Arch-0.2.0-macos-arm64.zip

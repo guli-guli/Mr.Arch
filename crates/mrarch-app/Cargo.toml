@@ -12,6 +12,7 @@ mrarch-kernel.workspace = true
 mrarch-graph.workspace = true
 mrarch-ai.workspace = true
 mrarch-render.workspace = true
+mrarch-server.workspace = true
 eframe.workspace = true
 glam.workspace = true
 rfd.workspace = true
