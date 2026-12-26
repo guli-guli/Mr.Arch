@@ -10,10 +10,11 @@
 
 use eframe::glow::{self, HasContext};
 use glam::{Vec2, Vec3, Vec4};
-use mrarch_core::{BodyMesh, EdgeKind, NprStyle, SectionPlane, Vec3d};
+use mrarch_core::{EdgeKind, NprStyle, SectionPlane, Vec3d};
 use mrarch_render::{
-    clip_bodies_for_render, clip_segment_near_plane_f32, CameraFrame, CameraState, StylePalette,
+    clip_segment_near_plane_f32, CameraFrame, CameraState, ClippedScene, StylePalette,
 };
+use std::sync::Arc;
 
 /// Strict GLSL 150 mesh vertex shader with `gl_ClipDistance[0]` section-plane support.
 pub const MESH_VERT_GLSL: &str = r#"#version 150
@@ -249,15 +250,78 @@ pub fn expand_clipped_line_segments(
     out
 }
 
-/// Snapshot of scene data passed into `egui_glow::CallbackFn` each frame.
+/// Snapshot of cached scene data passed into `egui_glow::CallbackFn` each frame.
+///
+/// Holds an `Arc<ClippedScene>` cached by `(doc.revision, doc.section_plane)` so interactive
+/// 60/120 Hz camera orbiting never re-runs `earcutr` triangulation per frame.
 #[derive(Debug, Clone)]
 pub struct ViewportFrameData {
-    pub bodies: Vec<BodyMesh>,
+    pub scene: Arc<ClippedScene>,
     pub camera: CameraState,
     pub style: NprStyle,
     pub section: SectionPlane,
     pub show_grid: bool,
     pub sun_direction: Vec3d,
+}
+
+/// Builds `(opaque_verts, poche_verts, glass_verts)` in camera-relative `f32` coordinates,
+/// sorting translucent glazing triangles back-to-front by camera-space depth (`cam_z` ascending).
+pub fn build_gl_mesh_buffers(
+    scene: &ClippedScene,
+    frame: &CameraFrame,
+    palette: &StylePalette,
+) -> (Vec<MeshVertex>, Vec<MeshVertex>, Vec<MeshVertex>) {
+    let mut opaque_verts: Vec<MeshVertex> = Vec::with_capacity(scene.triangles.len() * 3);
+    let mut poche_verts: Vec<MeshVertex> = Vec::with_capacity(scene.poche_triangles.len() * 3);
+    let mut translucent: Vec<(f64, &mrarch_render::ClippedTriangle, [f32; 4])> = Vec::new();
+
+    for tri in &scene.triangles {
+        let rgba = palette.material_base_rgba(tri.category, tri.color_rgba);
+        if rgba[3] < 0.98 {
+            let centroid = (tri.v[0] + tri.v[1] + tri.v[2]) / 3.0;
+            let cam_z = frame.world_to_camera_f64(centroid).z;
+            translucent.push((cam_z, tri, rgba));
+        } else {
+            let n = tri.normal.normalize_or(Vec3d::Z).as_vec3().to_array();
+            for &p in &tri.v {
+                opaque_verts.push(MeshVertex {
+                    pos_rel: frame.world_to_relative_f32(p).to_array(),
+                    normal: n,
+                    color: rgba,
+                    is_poche: 0.0,
+                });
+            }
+        }
+    }
+
+    for cap in &scene.poche_triangles {
+        let n = cap.normal.normalize_or(Vec3d::Z).as_vec3().to_array();
+        for &p in &cap.v {
+            poche_verts.push(MeshVertex {
+                pos_rel: frame.world_to_relative_f32(p).to_array(),
+                normal: n,
+                color: [1.0, 1.0, 1.0, 1.0],
+                is_poche: 1.0,
+            });
+        }
+    }
+
+    // Back-to-front sort: more negative camera-space Z is farther from the viewer -> draw first.
+    translucent.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut glass_verts: Vec<MeshVertex> = Vec::with_capacity(translucent.len() * 3);
+    for (_, tri, rgba) in translucent {
+        let n = tri.normal.normalize_or(Vec3d::Z).as_vec3().to_array();
+        for &p in &tri.v {
+            glass_verts.push(MeshVertex {
+                pos_rel: frame.world_to_relative_f32(p).to_array(),
+                normal: n,
+                color: rgba,
+                is_poche: 0.0,
+            });
+        }
+    }
+
+    (opaque_verts, poche_verts, glass_verts)
 }
 
 /// OpenGL 3.2 Core renderer owned inside an `Arc<Mutex<ViewportGlRenderer>>`.
@@ -351,47 +415,19 @@ impl ViewportGlRenderer {
         data: &ViewportFrameData,
     ) {
         let palette = StylePalette::for_style(data.style);
-        let scene = clip_bodies_for_render(&data.bodies, &data.section);
+        let scene = &data.scene;
         let vp_w = (viewport_px[2].max(1)) as f64;
         let vp_h = (viewport_px[3].max(1)) as f64;
         let origin = scene.bbox.map(|b| b.center()).unwrap_or(data.camera.target);
         let frame = data.camera.build_frame(vp_w / vp_h, Some(origin));
 
-        // Build camera-relative f32 mesh vertices (opaque surfaces + Poché caps + translucent glazing)
-        let mut opaque_verts: Vec<MeshVertex> =
-            Vec::with_capacity((scene.triangles.len() + scene.poche_triangles.len()) * 3);
-        let mut glass_verts: Vec<MeshVertex> = Vec::new();
+        // Build camera-relative f32 mesh buffers (with back-to-front sorted translucent glazing)
+        let (opaque_verts, poche_verts, glass_verts) =
+            build_gl_mesh_buffers(scene, &frame, &palette);
 
-        for tri in &scene.triangles {
-            let rgba = palette.material_base_rgba(tri.category, tri.color_rgba);
-            let n = tri.normal.normalize_or(Vec3d::Z).as_vec3().to_array();
-            let target_vec = if rgba[3] < 0.98 {
-                &mut glass_verts
-            } else {
-                &mut opaque_verts
-            };
-            for &p in &tri.v {
-                target_vec.push(MeshVertex {
-                    pos_rel: frame.world_to_relative_f32(p).to_array(),
-                    normal: n,
-                    color: rgba,
-                    is_poche: 0.0,
-                });
-            }
-        }
-        for cap in &scene.poche_triangles {
-            let n = cap.normal.normalize_or(Vec3d::Z).as_vec3().to_array();
-            for &p in &cap.v {
-                opaque_verts.push(MeshVertex {
-                    pos_rel: frame.world_to_relative_f32(p).to_array(),
-                    normal: n,
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    is_poche: 1.0,
-                });
-            }
-        }
-
-        // Build ground grid + architectural silhouette/crease/section-cut line segments
+        // Build ground grid + architectural silhouette/crease/section-cut line segments.
+        // Lines keep true geometric clip depth (`depth_bias: 0.0`) while filled surfaces use
+        // hardware `glPolygonOffset` so coplanar lines never z-fight and hidden lines never bleed.
         let mut line_segs: Vec<GlLineSegment> = Vec::with_capacity(scene.edges.len() + 64);
         if data.show_grid {
             let gc = rgb_f32(palette.grid_rgb, palette.grid_alpha * 0.85);
@@ -428,10 +464,10 @@ impl ViewportGlRenderer {
         }
 
         for edge in &scene.edges {
-            let (rgb, width_px, bias) = match edge.kind {
-                EdgeKind::SectionCut => (palette.section_cut_rgb, palette.section_cut_px, 0.0025),
-                EdgeKind::Boundary => (palette.boundary_rgb, palette.boundary_px, 0.0014),
-                EdgeKind::GridLine => (palette.grid_rgb, 1.0, 0.0005),
+            let (rgb, width_px) = match edge.kind {
+                EdgeKind::SectionCut => (palette.section_cut_rgb, palette.section_cut_px),
+                EdgeKind::Boundary => (palette.boundary_rgb, palette.boundary_px),
+                EdgeKind::GridLine => (palette.grid_rgb, 1.0),
                 EdgeKind::SharpCrease => {
                     let is_sil = if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
                         let mid = (edge.a + edge.b) * 0.5;
@@ -443,9 +479,9 @@ impl ViewportGlRenderer {
                         false
                     };
                     if is_sil {
-                        (palette.silhouette_rgb, palette.silhouette_px, 0.0018)
+                        (palette.silhouette_rgb, palette.silhouette_px)
                     } else {
-                        (palette.crease_rgb, palette.crease_px, 0.0012)
+                        (palette.crease_rgb, palette.crease_px)
                     }
                 }
             };
@@ -454,21 +490,22 @@ impl ViewportGlRenderer {
                 b: edge.b,
                 color: rgb_f32(rgb, 1.0),
                 width_px,
-                depth_bias: bias,
+                depth_bias: 0.0,
             });
         }
 
-        let line_verts = expand_clipped_line_segments(
-            &line_segs,
-            &frame,
-            [vp_w as f32, vp_h as f32],
-            1e-3,
-        );
+        let line_verts =
+            expand_clipped_line_segments(&line_segs, &frame, [vp_w as f32, vp_h as f32], 1e-3);
 
         unsafe {
             let _guard = GlStateGuard::save(gl);
 
-            gl.viewport(viewport_px[0], viewport_px[1], viewport_px[2], viewport_px[3]);
+            gl.viewport(
+                viewport_px[0],
+                viewport_px[1],
+                viewport_px[2],
+                viewport_px[3],
+            );
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(clip_px[0], clip_px[1], clip_px[2], clip_px[3]);
 
@@ -483,7 +520,13 @@ impl ViewportGlRenderer {
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+            gl.blend_func_separate(
+                glow::SRC_ALPHA,
+                glow::ONE_MINUS_SRC_ALPHA,
+                glow::ONE,
+                glow::ONE_MINUS_SRC_ALPHA,
+            );
 
             if data.section.enabled {
                 gl.enable(glow::CLIP_DISTANCE0);
@@ -491,14 +534,23 @@ impl ViewportGlRenderer {
                 gl.disable(glow::CLIP_DISTANCE0);
             }
 
-            // 1. Draw filled meshes & watertight Poché caps
+            // 1. Draw filled meshes & watertight Poché caps with hardware slope-scaled polygon offset
             gl.use_program(Some(self.mesh_program));
             gl.bind_vertex_array(Some(self.mesh_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mesh_vbo));
 
-            set_mesh_uniforms(gl, self.mesh_program, &frame, data, &palette, scene.ground_z);
+            set_mesh_uniforms(
+                gl,
+                self.mesh_program,
+                &frame,
+                data,
+                &palette,
+                scene.ground_z,
+            );
 
             if !opaque_verts.is_empty() {
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(1.5, 2.0);
                 gl.depth_mask(true);
                 gl.buffer_data_u8_slice(
                     glow::ARRAY_BUFFER,
@@ -507,6 +559,20 @@ impl ViewportGlRenderer {
                 );
                 gl.draw_arrays(glow::TRIANGLES, 0, opaque_verts.len() as i32);
             }
+
+            if !poche_verts.is_empty() {
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(1.0, 1.0);
+                gl.depth_mask(true);
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    as_byte_slice(&poche_verts),
+                    glow::STREAM_DRAW,
+                );
+                gl.draw_arrays(glow::TRIANGLES, 0, poche_verts.len() as i32);
+            }
+
+            gl.disable(glow::POLYGON_OFFSET_FILL);
 
             if !glass_verts.is_empty() {
                 gl.depth_mask(false);
@@ -519,7 +585,7 @@ impl ViewportGlRenderer {
                 gl.depth_mask(true);
             }
 
-            // 2. Draw 6-vertex expanded thick architectural lines (depth-tested!)
+            // 2. Draw 6-vertex expanded thick architectural lines at true depth (depth-tested!)
             gl.disable(glow::CLIP_DISTANCE0);
             if !line_verts.is_empty() {
                 gl.use_program(Some(self.line_program));
@@ -668,7 +734,8 @@ unsafe fn compile_shader(
     Ok(shader)
 }
 
-/// RAII guard saving & restoring all OpenGL state touched inside `egui_glow::CallbackFn`.
+/// RAII guard saving & restoring all OpenGL state touched inside `egui_glow::CallbackFn`,
+/// including separate RGB/Alpha blend factors & equations, clear color, and polygon offset.
 struct GlStateGuard<'a> {
     gl: &'a glow::Context,
     program: Option<glow::Program>,
@@ -682,9 +749,19 @@ struct GlStateGuard<'a> {
     depth_func: u32,
     depth_mask: bool,
     blend: bool,
+    blend_src_rgb: u32,
+    blend_dst_rgb: u32,
+    blend_src_alpha: u32,
+    blend_dst_alpha: u32,
+    blend_eq_rgb: u32,
+    blend_eq_alpha: u32,
+    clear_color: [f32; 4],
     color_mask: [bool; 4],
     cull_face: bool,
     clip_dist0: bool,
+    polygon_offset_fill: bool,
+    polygon_offset_factor: f32,
+    polygon_offset_units: f32,
 }
 
 impl<'a> GlStateGuard<'a> {
@@ -693,6 +770,8 @@ impl<'a> GlStateGuard<'a> {
         gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
         let mut scissor_box = [0i32; 4];
         gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+        let mut clear_color = [0.0f32; 4];
+        gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color);
         Self {
             gl,
             program: gl.get_parameter_program(glow::CURRENT_PROGRAM),
@@ -706,9 +785,19 @@ impl<'a> GlStateGuard<'a> {
             depth_func: gl.get_parameter_i32(glow::DEPTH_FUNC) as u32,
             depth_mask: gl.get_parameter_bool(glow::DEPTH_WRITEMASK),
             blend: gl.is_enabled(glow::BLEND),
+            blend_src_rgb: gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32,
+            blend_dst_rgb: gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32,
+            blend_src_alpha: gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32,
+            blend_dst_alpha: gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32,
+            blend_eq_rgb: gl.get_parameter_i32(glow::BLEND_EQUATION_RGB) as u32,
+            blend_eq_alpha: gl.get_parameter_i32(glow::BLEND_EQUATION_ALPHA) as u32,
+            clear_color,
             color_mask: gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK),
             cull_face: gl.is_enabled(glow::CULL_FACE),
             clip_dist0: gl.is_enabled(glow::CLIP_DISTANCE0),
+            polygon_offset_fill: gl.is_enabled(glow::POLYGON_OFFSET_FILL),
+            polygon_offset_factor: gl.get_parameter_f32(glow::POLYGON_OFFSET_FACTOR),
+            polygon_offset_units: gl.get_parameter_f32(glow::POLYGON_OFFSET_UNITS),
         }
     }
 }
@@ -738,6 +827,19 @@ impl Drop for GlStateGuard<'_> {
             gl.depth_func(self.depth_func);
             gl.depth_mask(self.depth_mask);
             set_gl_cap(gl, glow::BLEND, self.blend);
+            gl.blend_func_separate(
+                self.blend_src_rgb,
+                self.blend_dst_rgb,
+                self.blend_src_alpha,
+                self.blend_dst_alpha,
+            );
+            gl.blend_equation_separate(self.blend_eq_rgb, self.blend_eq_alpha);
+            gl.clear_color(
+                self.clear_color[0],
+                self.clear_color[1],
+                self.clear_color[2],
+                self.clear_color[3],
+            );
             gl.color_mask(
                 self.color_mask[0],
                 self.color_mask[1],
@@ -746,6 +848,8 @@ impl Drop for GlStateGuard<'_> {
             );
             set_gl_cap(gl, glow::CULL_FACE, self.cull_face);
             set_gl_cap(gl, glow::CLIP_DISTANCE0, self.clip_dist0);
+            set_gl_cap(gl, glow::POLYGON_OFFSET_FILL, self.polygon_offset_fill);
+            gl.polygon_offset(self.polygon_offset_factor, self.polygon_offset_units);
         }
     }
 }
@@ -768,7 +872,5 @@ fn rgb_f32(rgb: [u8; 3], a: f32) -> [f32; 4] {
 }
 
 fn as_byte_slice<T: Copy>(slice: &[T]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice))
-    }
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }

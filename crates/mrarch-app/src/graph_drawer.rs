@@ -2,7 +2,13 @@
 //! typed ports, Bezier wires, interactive sliders, and a `Bake to BIM` hook.
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
-use mrarch_core::{BimElement, Document, GraphPreviewSummary, Op, RoofKind, Vec2d, WallJustification};
+use mrarch_core::{
+    BakeEntry, BimElement, DeltaReport, Document, GraphPreviewSummary, Op, RoofKind, Vec2d,
+    WallJustification,
+};
+
+/// Stable graph identifier stored in `Document::bake_manifest` for idempotent Studio GH baking.
+pub const STUDIO_GH_GRAPH_ID: &str = "studio-gh-pavilion";
 
 #[derive(Debug, Clone)]
 pub struct GraphSlider {
@@ -206,8 +212,18 @@ impl GraphCanvasState {
             .unwrap_or(default)
     }
 
-    /// Bakes the current parametric slider configuration into the active `Document`.
+    /// Bakes the current parametric slider configuration into the active `Document` idempotently
+    /// via `Document::bake_manifest`, reusing existing owned element IDs instead of duplicating them.
     pub fn bake_to_document(&mut self, doc: &mut Document) -> Result<String, String> {
+        let (_, msg) = self.bake_to_document_with_report(doc)?;
+        Ok(msg)
+    }
+
+    /// Idempotent manifest-aware bake returning both the `DeltaReport` and a status summary string.
+    pub fn bake_to_document_with_report(
+        &mut self,
+        doc: &mut Document,
+    ) -> Result<(DeltaReport, String), String> {
         let w = self.slider_value(1, 6000.0);
         let d = self.slider_value(2, 4500.0);
         let h = self.slider_value(3, 3300.0);
@@ -221,10 +237,26 @@ impl GraphCanvasState {
             Vec2d::new(0.0, d),
         ];
 
-        let mut ops = Vec::new();
-        let slab_id = doc.alloc_element_id();
-        ops.push(Op::AddElement {
-            element: BimElement::Slab {
+        // Resolve or allocate stable element IDs for each `(node_id, output_slot)`.
+        let mut resolve_slot = |node_id: u64, slot: usize| -> (u64, bool) {
+            if let Some(existing_id) =
+                doc.bake_manifest
+                    .find_element(STUDIO_GH_GRAPH_ID, node_id, slot)
+            {
+                if doc.elements.contains_key(&existing_id) {
+                    return (existing_id, true);
+                }
+            }
+            (doc.alloc_element_id(), false)
+        };
+
+        let mut planned: Vec<(u64, usize, BimElement, bool)> = Vec::with_capacity(6);
+
+        let (slab_id, slab_exists) = resolve_slot(4, 0);
+        planned.push((
+            4,
+            0,
+            BimElement::Slab {
                 id: slab_id,
                 name: "GH Pavilion Slab".into(),
                 story_id: 1,
@@ -235,12 +267,16 @@ impl GraphCanvasState {
                 offset_mm: 0.0,
                 material: "Concrete".into(),
             },
-        });
+            slab_exists,
+        ));
 
         for i in 0..4 {
-            let wid = doc.alloc_element_id();
-            ops.push(Op::AddElement {
-                element: BimElement::Wall {
+            let slot = i + 1;
+            let (wid, wall_exists) = resolve_slot(4, slot);
+            planned.push((
+                4,
+                slot,
+                BimElement::Wall {
                     id: wid,
                     name: format!("GH Wall {}", i + 1),
                     story_id: 1,
@@ -254,12 +290,15 @@ impl GraphCanvasState {
                     exterior_side_left: false,
                     material: "Concrete".into(),
                 },
-            });
+                wall_exists,
+            ));
         }
 
-        let roof_id = doc.alloc_element_id();
-        ops.push(Op::AddElement {
-            element: BimElement::Roof {
+        let (roof_id, roof_exists) = resolve_slot(5, 0);
+        planned.push((
+            5,
+            0,
+            BimElement::Roof {
                 id: roof_id,
                 name: "GH Gable Roof".into(),
                 story_id: 1,
@@ -274,11 +313,40 @@ impl GraphCanvasState {
                 },
                 material: "Timber".into(),
             },
-        });
+            roof_exists,
+        ));
 
-        let report = doc
-            .apply_op(Op::Batch { ops })
-            .map_err(|e| format!("GH bake failed: {e}"))?;
+        let mut ops = Vec::new();
+        let mut manifest_entries = Vec::with_capacity(planned.len());
+        for (node_id, slot, element, existed) in planned {
+            let eid = element.id();
+            manifest_entries.push(BakeEntry {
+                graph_id: STUDIO_GH_GRAPH_ID.to_string(),
+                node_id,
+                output_slot: slot,
+                element_id: eid,
+            });
+            if existed {
+                if doc.elements.get(&eid) != Some(&element) {
+                    ops.push(Op::UpdateElement { element });
+                }
+            } else {
+                ops.push(Op::AddElement { element });
+            }
+        }
+
+        let report = if ops.is_empty() {
+            doc.build_report(Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let r = doc
+                .apply_op(Op::Batch { ops })
+                .map_err(|e| format!("GH bake failed: {e}"))?;
+            for entry in manifest_entries {
+                doc.bake_manifest.upsert(entry);
+            }
+            r
+        };
+
         let msg = format!(
             "Baked pavilion ({w:.0}×{d:.0}×{h:.0} mm, {pitch:.0}°) → {}",
             report.summary
@@ -286,7 +354,7 @@ impl GraphCanvasState {
         self.last_bake_message = Some(msg.clone());
         self.cached_nodes = self.nodes.len();
         self.recomputed_nodes = 0;
-        Ok(msg)
+        Ok((report, msg))
     }
 
     /// Renders the collapsible visual node graph canvas inside an `egui::Ui`.

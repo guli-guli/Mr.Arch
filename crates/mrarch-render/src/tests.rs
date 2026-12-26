@@ -1,6 +1,9 @@
+use crate::raster::pick_nice_scale_bar;
+use crate::svg::xml_escape;
 use crate::{
-    clip_bodies_for_render, clip_segment_near_plane_f32, clip_segment_near_plane_f64, render_png,
-    render_png_with_dims, render_svg, CameraState, RenderError, RenderOptions, StylePalette,
+    clip_bodies_for_render, clip_segment_near_plane_f32, clip_segment_near_plane_f64,
+    clip_triangle_near_plane_with_attr_f64, render_png, render_png_with_dims, render_svg,
+    CameraState, RenderError, RenderOptions, StylePalette,
 };
 use glam::{DVec4, Vec4};
 use mrarch_core::{
@@ -185,8 +188,8 @@ fn all_four_npr_styles_decode_with_distinct_histograms() {
         for j in (i + 1)..signatures.len() {
             let a = signatures[i].1;
             let b = signatures[j].1;
-            let dist = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2))
-                .sqrt();
+            let dist =
+                ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
             assert!(
                 dist > 5.0,
                 "Styles {:?} and {:?} are too similar (mean RGB dist = {dist:.2})",
@@ -233,10 +236,7 @@ fn section_plane_produces_poche_caps_and_clips_roof_shadow() {
         "Expected watertight earcutr Poché cap triangles"
     );
     assert!(
-        clipped
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::SectionCut),
+        clipped.edges.iter().any(|e| e.kind == EdgeKind::SectionCut),
         "Expected bold SectionCut outline edges"
     );
     // All shadow caster vertices must respect z <= 1500 (giant roof at z=3200..3500 is completely clipped!)
@@ -492,4 +492,427 @@ fn hidden_edge_behind_opaque_wall_does_not_bleed_through() {
         "Hidden line bled through opaque front wall! Center pixel = {:?}",
         center
     );
+}
+
+#[test]
+fn internal_contact_miter_wall_closes_poche_cap_without_internal_seam() {
+    let mut wall = BodyMesh::from_box(
+        1,
+        "Mitered Wall",
+        ElementCategory::Wall,
+        [232, 228, 220, 255],
+        Vec3d::ZERO,
+        Vec3d::new(3000.0, 240.0, 3000.0),
+    );
+    wall.faces[4].internal_contact = true; // East miter face (x = 3000)
+
+    let section = SectionPlane {
+        enabled: true,
+        origin: Vec3d::new(0.0, 0.0, 1500.0),
+        normal: Vec3d::Z,
+        poche_rgb: [42, 42, 44],
+    };
+    let scene = clip_bodies_for_render(&[wall], &section);
+
+    // Visible triangles must still exclude the internal contact face at x = 3000
+    assert!(
+        !scene
+            .triangles
+            .iter()
+            .any(|t| t.v.iter().all(|p| (p.x - 3000.0).abs() < 1e-3)),
+        "Internal contact face leaked into visible triangles"
+    );
+
+    // Poché cap must be closed with exact 3000 × 240 = 720,000 mm² area and +Z normal
+    assert!(
+        !scene.poche_triangles.is_empty(),
+        "Mitered wall with internal_contact face lost its Poché cap"
+    );
+    let mut total_area = 0.0;
+    for cap in &scene.poche_triangles {
+        let cross = (cap.v[1] - cap.v[0]).cross(cap.v[2] - cap.v[0]);
+        assert!(
+            cross.z > 0.0,
+            "Poché cap triangle winding should face +Z, got {:?}",
+            cross
+        );
+        total_area += 0.5 * cross.length();
+    }
+    assert!(
+        (total_area - 720_000.0).abs() < 1.0,
+        "Expected 720,000 mm² Poché cap area, got {total_area}"
+    );
+
+    // Internal miter seam along x = 3000 must NOT emit a visible SectionCut edge
+    let seam_edges = scene
+        .edges
+        .iter()
+        .filter(|e| {
+            e.kind == EdgeKind::SectionCut
+                && (e.a.x - 3000.0).abs() < 1e-3
+                && (e.b.x - 3000.0).abs() < 1e-3
+        })
+        .count();
+    assert_eq!(seam_edges, 0, "Internal contact seam should not be drawn");
+
+    // Exterior cut edges (x = 0, y = 0, y = 240) must remain present
+    let visible_cut_edges = scene
+        .edges
+        .iter()
+        .filter(|e| e.kind == EdgeKind::SectionCut)
+        .count();
+    assert!(
+        visible_cut_edges >= 3,
+        "Expected >= 3 exterior SectionCut edges, got {visible_cut_edges}"
+    );
+}
+
+#[test]
+fn tight_perspective_and_close_ortho_hidden_edges_do_not_bleed_in_png_or_svg() {
+    // Astra N4 exact perspective test: near=100, far=50100, front face 10000mm from eye,
+    // hidden edge 10200mm from eye (Δdepth01 ≈ 0.00019647).
+    let front_wall = BodyMesh::from_box(
+        1,
+        "Front Wall",
+        ElementCategory::Wall,
+        [240, 238, 234, 255],
+        Vec3d::new(-2500.0, 0.0, 0.0),
+        Vec3d::new(2500.0, 50.0, 3000.0),
+    );
+    let mut back_marker = BodyMesh::from_box(
+        2,
+        "Close Back Marker",
+        ElementCategory::Wall,
+        [15, 15, 15, 255],
+        Vec3d::new(-800.0, 200.0, 300.0),
+        Vec3d::new(800.0, 300.0, 2700.0),
+    );
+    back_marker.edges.push(FeatureEdge {
+        a: Vec3d::new(0.0, 200.0, 300.0),
+        b: Vec3d::new(0.0, 200.0, 2700.0),
+        kind: EdgeKind::SectionCut,
+        normal_a: None,
+        normal_b: None,
+    });
+
+    let persp_cam = CameraState {
+        eye: Vec3d::new(0.0, -10_000.0, 1500.0),
+        target: Vec3d::new(0.0, 0.0, 1500.0),
+        up_hint: Vec3d::Z,
+        fov_deg: 38.0,
+        orthographic: false,
+        ortho_half_height: 2000.0,
+        near: 100.0,
+        far: 50_100.0,
+    };
+
+    let opts = RenderOptions {
+        width: 256,
+        height: 256,
+        style: NprStyle::TechnicalPen,
+        camera_state: Some(persp_cam),
+        section: SectionPlane::default(),
+        show_grid: false,
+        show_shadows: false,
+        show_title_block: false,
+        ..Default::default()
+    };
+
+    let png_front_only = render_png(std::slice::from_ref(&front_wall), &opts).unwrap();
+    let png_with_hidden = render_png(&[front_wall.clone(), back_marker.clone()], &opts).unwrap();
+    let img_a = image::load_from_memory(&png_front_only).unwrap().to_rgba8();
+    let img_b = image::load_from_memory(&png_with_hidden)
+        .unwrap()
+        .to_rgba8();
+
+    // Central 64×64 region squarely on the opaque front wall must match pixel-for-pixel!
+    for y in 96..160 {
+        for x in 96..160 {
+            assert_eq!(
+                img_a.get_pixel(x, y),
+                img_b.get_pixel(x, y),
+                "Hidden edge 200mm behind wall bled through in perspective PNG at ({x}, {y})"
+            );
+        }
+    }
+
+    // Close-spaced orthographic PNG & SVG check (front wall occludes back marker 200mm behind)
+    let ortho_cam = CameraState {
+        eye: Vec3d::new(0.0, -10_000.0, 1500.0),
+        target: Vec3d::new(0.0, 0.0, 1500.0),
+        up_hint: Vec3d::Z,
+        fov_deg: 35.0,
+        orthographic: true,
+        ortho_half_height: 1800.0,
+        near: 100.0,
+        far: 50_100.0,
+    };
+    let ortho_opts = RenderOptions {
+        camera_state: Some(ortho_cam),
+        ..opts
+    };
+    let ortho_a = image::load_from_memory(
+        &render_png(std::slice::from_ref(&front_wall), &ortho_opts).unwrap(),
+    )
+    .unwrap()
+    .to_rgba8();
+    let ortho_b = image::load_from_memory(
+        &render_png(&[front_wall.clone(), back_marker.clone()], &ortho_opts).unwrap(),
+    )
+    .unwrap()
+    .to_rgba8();
+    for y in 96..160 {
+        for x in 96..160 {
+            assert_eq!(
+                ortho_a.get_pixel(x, y),
+                ortho_b.get_pixel(x, y),
+                "Hidden edge bled through in orthographic PNG at ({x}, {y})"
+            );
+        }
+    }
+
+    // SVG hidden-line occlusion: back marker's SectionCut edge at x=0 behind front wall must be omitted
+    let svg = render_svg(&[front_wall, back_marker], &ortho_opts).unwrap();
+    let poche_start = svg.find(r#"<g id="poche-cut""#).unwrap();
+    let poche_end = svg[poche_start..].find("</g>").unwrap() + poche_start;
+    assert!(
+        !svg[poche_start..poche_end].contains("<line "),
+        "Hidden SectionCut edge behind opaque wall leaked into SVG: {}",
+        &svg[poche_start..poche_end]
+    );
+}
+
+#[test]
+fn svg_all_styles_and_control_chars_are_xml_well_formed_and_clipped() {
+    let bodies = sample_pavilion_meshes();
+    for &style in NprStyle::all() {
+        let opts = RenderOptions {
+            width: 1000,
+            height: 750,
+            style,
+            title: "Pavilion <A&B> \"Test\"\x00\x07\x0B\x0C\x1F\u{FFFE}".into(),
+            ..Default::default()
+        };
+        let svg = render_svg(&bodies, &opts).unwrap();
+
+        // Must have AlignedDims content clipPath matching centered 1000×750 inside 1024×768
+        assert!(svg.contains(
+            r#"<clipPath id="content-clip"><rect x="12.0" y="9.0" width="1000.0" height="750.0"/></clipPath>"#
+        ));
+        assert!(svg.contains(r#"clip-path="url(#content-clip)""#));
+
+        // Zero XML 1.0 illegal control characters
+        for ch in svg.chars() {
+            assert!(
+                matches!(
+                    ch,
+                    '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}'
+                    | '\u{10000}'..='\u{10FFFF}'
+                ),
+                "Illegal XML 1.0 character U+{:04X} found in SVG for {style:?}",
+                ch as u32
+            );
+        }
+
+        // Every '&' in the SVG must be a legal XML entity (catches Ink & Wash AO bare '&'!)
+        let bytes = svg.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'&' {
+                let tail = &svg[i..];
+                assert!(
+                    tail.starts_with("&amp;")
+                        || tail.starts_with("&lt;")
+                        || tail.starts_with("&gt;")
+                        || tail.starts_with("&quot;")
+                        || tail.starts_with("&apos;"),
+                    "Unescaped '&' in SVG for {style:?}: {:?}",
+                    &tail[..tail.len().min(24)]
+                );
+            }
+        }
+
+        if style == NprStyle::InkWashAo {
+            assert!(svg.contains("Ink &amp; Wash AO"));
+        }
+    }
+
+    // Direct xml_escape check
+    assert_eq!(xml_escape("A\x00B&C<D>\x1F"), "AB&amp;C&lt;D&gt;");
+
+    // Tiny viewport omits title block cleanly
+    let tiny_svg = render_svg(
+        &bodies,
+        &RenderOptions {
+            width: 128,
+            height: 64,
+            show_title_block: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!tiny_svg.contains("<text "));
+}
+
+#[test]
+fn orthographic_zoom_is_preserved_in_png_and_svg_exports() {
+    let bar = BodyMesh::from_box(
+        1,
+        "Test Bar",
+        ElementCategory::Wall,
+        [20, 20, 20, 255],
+        Vec3d::new(-1000.0, 0.0, 0.0),
+        Vec3d::new(1000.0, 200.0, 400.0),
+    );
+    let mut cam = CameraState::from_preset(CameraPreset::SouthElevation, bar.bbox(), 1.0);
+    cam.ortho_half_height = 2400.0; // Entire 2000×400 bar fits inside 256×256 even after 2× zoom
+    let opts_1x = RenderOptions {
+        width: 256,
+        height: 256,
+        style: NprStyle::TechnicalPen,
+        camera_state: Some(cam),
+        show_grid: false,
+        show_shadows: false,
+        show_title_block: false,
+        ..Default::default()
+    };
+    cam.zoom(0.5); // 2× zoom in -> ortho_half_height = 1200.0!
+    let opts_2x = RenderOptions {
+        camera_state: Some(cam),
+        ..opts_1x.clone()
+    };
+
+    let bg = StylePalette::for_style(NprStyle::TechnicalPen).background;
+    let count_non_bg = |png: &[u8]| -> usize {
+        let img = image::load_from_memory(png).unwrap().to_rgba8();
+        img.pixels()
+            .filter(|p| {
+                (i32::from(p[0]) - i32::from(bg[0])).abs() > 8
+                    || (i32::from(p[1]) - i32::from(bg[1])).abs() > 8
+            })
+            .count()
+    };
+
+    let px_1x = count_non_bg(&render_png(std::slice::from_ref(&bar), &opts_1x).unwrap());
+    let px_2x = count_non_bg(&render_png(std::slice::from_ref(&bar), &opts_2x).unwrap());
+    assert!(
+        px_2x > px_1x * 3,
+        "2× orthographic zoom should ~4× projected area in PNG (1x={px_1x}, 2x={px_2x})"
+    );
+
+    let svg_1x = render_svg(std::slice::from_ref(&bar), &opts_1x).unwrap();
+    let svg_2x = render_svg(&[bar], &opts_2x).unwrap();
+    assert_ne!(svg_1x, svg_2x, "SVG export must reflect orthographic zoom");
+}
+
+#[test]
+fn metric_scale_bar_is_exact_in_ortho_omitted_in_perspective_and_clipped_on_narrow_canvas() {
+    // Astra N9 exact check: world_per_px = 2.0 mm/px -> 200 mm at EXACTLY 100 px (0% error!)
+    let (mm, px, label) = pick_nice_scale_bar(2.0, 36.0, 120.0).expect("scale bar fits");
+    assert!((mm - 200.0).abs() < 1e-6);
+    assert_eq!(px, 100);
+    assert_eq!(label, "200MM");
+    assert!((f64::from(px) * 2.0 - mm).abs() < 1e-6);
+
+    // Narrow padded canvas (300×240 -> 320×256, content_x=10, content_w=300) with long title
+    let bodies = sample_pavilion_meshes();
+    let narrow_opts = RenderOptions {
+        width: 300,
+        height: 240,
+        style: NprStyle::TechnicalPen,
+        camera: CameraPreset::IsometricNE,
+        title: "VERY LONG ARCHITECTURAL PAVILION STUDY TITLE THAT WOULD OVERFLOW".into(),
+        show_title_block: true,
+        ..Default::default()
+    };
+    let (dims, png) = render_png_with_dims(&bodies, &narrow_opts).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    let bg = StylePalette::for_style(NprStyle::TechnicalPen).background;
+    // Right AlignedDims paper margin outside [content_x .. content_x + content_w] must stay pure bg
+    for y in (dims.content_y + dims.content_h - 26)..(dims.content_y + dims.content_h) {
+        let margin_px = img.get_pixel(dims.canvas_w - 1, y);
+        assert_eq!(
+            [margin_px[0], margin_px[1], margin_px[2]],
+            bg,
+            "Title text spilled into right AlignedDims margin at y={y}"
+        );
+    }
+
+    // Perspective projection must omit the metric graphic scale bar cleanly
+    let persp_opts = RenderOptions {
+        width: 384,
+        height: 256,
+        style: NprStyle::TechnicalPen,
+        camera: CameraPreset::SectionPerspective,
+        title: "P".into(),
+        show_grid: false,
+        show_shadows: false,
+        show_title_block: true,
+        ..Default::default()
+    };
+    let persp_png = render_png(&bodies, &persp_opts).unwrap();
+    let pimg = image::load_from_memory(&persp_png).unwrap().to_rgba8();
+    let title_bg = StylePalette::for_style(NprStyle::TechnicalPen).title_bg_rgb;
+    // Right-hand side of title bar (where ortho scale bar sits) must remain pure title_bg
+    for x in 290..375 {
+        let px = pimg.get_pixel(x, 245);
+        assert_eq!(
+            [px[0], px[1], px[2]],
+            title_bg,
+            "Perspective view unexpectedly drew a metric scale bar at x={x}"
+        );
+    }
+}
+
+#[test]
+fn near_plane_triangle_clipping_rejects_non_finite_and_interpolates_world_z() {
+    // Non-finite x with valid z/w must be rejected completely
+    let nan_tri = [
+        (DVec4::new(f64::NAN, 0.0, 0.0, 1.0), 0.0),
+        (DVec4::new(1.0, 0.0, 0.0, 1.0), 100.0),
+        (DVec4::new(0.0, 1.0, 0.0, 1.0), 200.0),
+    ];
+    assert!(clip_triangle_near_plane_with_attr_f64(nan_tri, 1e-4).is_empty());
+
+    // All behind near plane -> 0 triangles
+    let behind = [
+        (DVec4::new(0.0, 0.0, -5.0, -2.0), 0.0),
+        (DVec4::new(1.0, 0.0, -5.0, -2.0), 100.0),
+        (DVec4::new(0.0, 1.0, -5.0, -2.0), 200.0),
+    ];
+    assert!(clip_triangle_near_plane_with_attr_f64(behind, 1e-4).is_empty());
+
+    // 1 inside (z+w = +2, world_z = 1000) & 2 outside (z+w = -2, world_z = 0) -> 1 tri, cut at t=0.5 => world_z = 500
+    let one_in = [
+        (DVec4::new(0.0, 0.0, 0.0, 2.0), 1000.0),
+        (DVec4::new(-2.0, 0.0, -4.0, 2.0), 0.0),
+        (DVec4::new(2.0, 0.0, -4.0, 2.0), 0.0),
+    ];
+    let clipped1 = clip_triangle_near_plane_with_attr_f64(one_in, 1e-4);
+    assert_eq!(clipped1.len(), 1);
+    assert!((clipped1[0][0].1 - 1000.0).abs() < 1e-6);
+    assert!((clipped1[0][1].1 - 500.0).abs() < 1e-6);
+    assert!((clipped1[0][2].1 - 500.0).abs() < 1e-6);
+
+    // 2 inside (z+w = +2, world_z = 1000) & 1 outside (z+w = -2, world_z = 0) -> 2 tris with interpolated 500
+    let two_in = [
+        (DVec4::new(-1.0, 0.0, 0.0, 2.0), 1000.0),
+        (DVec4::new(1.0, 0.0, 0.0, 2.0), 1000.0),
+        (DVec4::new(0.0, 1.0, -4.0, 2.0), 0.0),
+    ];
+    let clipped2 = clip_triangle_near_plane_with_attr_f64(two_in, 1e-4);
+    assert_eq!(clipped2.len(), 2);
+    let mut has_500 = false;
+    let mut has_1000 = false;
+    for tri in &clipped2 {
+        for &(p, z) in tri {
+            assert!(p.is_finite() && z.is_finite());
+            if (z - 500.0).abs() < 1e-6 {
+                has_500 = true;
+            }
+            if (z - 1000.0).abs() < 1e-6 {
+                has_1000 = true;
+            }
+        }
+    }
+    assert!(has_500 && has_1000);
 }

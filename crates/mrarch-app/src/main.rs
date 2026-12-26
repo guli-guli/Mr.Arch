@@ -1,4 +1,9 @@
 //! Native macOS GPU Studio binary entry point for **Mr.Arch** (`Projects · 2026.10`).
+//!
+//! Integration note: `mrarch-app` stays decoupled from `mrarch-kernel` and `mrarch-ai` via
+//! `mrarch_core::{Tessellator, CommandExecutor}`. Once workspace integration merges PR #5/#6/#7,
+//! the desktop composition root injects `DocumentTessellator` and `RhinoCommandExecutor` through
+//! `StudioApp::new_with_backends`. Standalone runs use `DefaultTessellator` + `DefaultCommandExecutor`.
 
 use mrarch_app::StudioApp;
 use mrarch_core::Document;

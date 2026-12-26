@@ -2,8 +2,8 @@
 //! across all 4 signature architectural NPR styles without hidden-line bleed.
 
 use crate::camera::{
-    clip_segment_near_plane_f64, clip_triangle_near_plane_f64, CameraFrame, CameraState,
-    ContentViewport,
+    clip_segment_near_plane_f64, clip_triangle_near_plane_f64,
+    clip_triangle_near_plane_with_attr_f64, CameraFrame, CameraState, ContentViewport,
 };
 use crate::section::{clip_bodies_for_render, ClippedEdge, ClippedScene, ClippedTriangle};
 use crate::style::{paper_grain_signed, StylePalette};
@@ -28,7 +28,12 @@ pub fn render_png_with_dims(
 
     let scene = clip_bodies_for_render(bodies, &opts.section);
     let aspect = f64::from(dims.content_w) / f64::from(dims.content_h.max(1));
-    let cam = CameraState::from_preset(opts.camera, scene.bbox, aspect);
+    let cam = if let Some(mut cs) = opts.camera_state {
+        cs.sanitize();
+        cs
+    } else {
+        CameraState::from_preset(opts.camera, scene.bbox, aspect)
+    };
     let origin = scene.bbox.map(|b| b.center()).unwrap_or(cam.target);
     let frame = cam.build_frame(aspect, Some(origin));
 
@@ -45,7 +50,7 @@ pub fn render_png_with_dims(
 
     let pixel_count = (ss_w as usize) * (ss_h as usize);
     let mut color_buf = vec![0u8; pixel_count * 3];
-    let mut depth_buf = vec![f32::INFINITY; pixel_count];
+    let mut depth_buf = vec![f64::INFINITY; pixel_count];
 
     // 1. Background fill (with optional cyclorama gradient + subtle vellum grain)
     fill_background(&mut color_buf, ss_w, ss_h, &palette);
@@ -309,8 +314,10 @@ fn draw_ground_grid(
         let Some((ca, cb)) = clip_segment_near_plane_f64(ca, cb, 1e-4) else {
             continue;
         };
-        let (Some(pa), Some(pb)) = (frame.clip_to_viewport(ca, vp), frame.clip_to_viewport(cb, vp))
-        else {
+        let (Some(pa), Some(pb)) = (
+            frame.clip_to_viewport(ca, vp),
+            frame.clip_to_viewport(cb, vp),
+        ) else {
             continue;
         };
         let width_px = (if major { 0.9 } else { 0.55 }) * (ss as f32);
@@ -467,7 +474,7 @@ fn blur_mask_box3(mask: &mut [u8], w: u32, h: u32) {
 #[allow(clippy::too_many_arguments)]
 fn rasterize_surface_triangle(
     color_buf: &mut [u8],
-    depth_buf: &mut [f32],
+    depth_buf: &mut [f64],
     w: u32,
     h: u32,
     frame: &CameraFrame,
@@ -481,9 +488,9 @@ fn rasterize_surface_triangle(
     write_depth: bool,
 ) {
     let clip_in = [
-        frame.world_to_clip_f64(tri.v[0]),
-        frame.world_to_clip_f64(tri.v[1]),
-        frame.world_to_clip_f64(tri.v[2]),
+        (frame.world_to_clip_f64(tri.v[0]), tri.v[0].z),
+        (frame.world_to_clip_f64(tri.v[1]), tri.v[1].z),
+        (frame.world_to_clip_f64(tri.v[2]), tri.v[2].z),
     ];
 
     // Precompute face shading base (directional sun + sky hemisphere)
@@ -506,14 +513,13 @@ fn rasterize_surface_triangle(
     let alpha = base_rgba[3];
 
     let avg_z = (tri.v[0].z + tri.v[1].z + tri.v[2].z) / 3.0;
-    let z_verts = [tri.v[0].z, tri.v[1].z, tri.v[2].z];
 
-    let clipped = clip_triangle_near_plane_f64(clip_in, 1e-4);
-    for (ct_idx, ctri) in clipped.iter().enumerate() {
+    let clipped = clip_triangle_near_plane_with_attr_f64(clip_in, 1e-4);
+    for ctri in clipped {
         let (Some(p0), Some(p1), Some(p2)) = (
-            frame.clip_to_viewport(ctri[0], vp),
-            frame.clip_to_viewport(ctri[1], vp),
-            frame.clip_to_viewport(ctri[2], vp),
+            frame.clip_to_viewport(ctri[0].0, vp),
+            frame.clip_to_viewport(ctri[1].0, vp),
+            frame.clip_to_viewport(ctri[2].0, vp),
         ) else {
             continue;
         };
@@ -523,24 +529,36 @@ fn rasterize_surface_triangle(
             continue;
         }
         let (s0, s1, s2, d0, d1, d2, z0, z1, z2, iw0, iw1, iw2, inv_area) = if area > 0.0 {
-            let (za, zb, zc) = if ct_idx == 0 && clipped.len() == 1 {
-                (z_verts[0], z_verts[1], z_verts[2])
-            } else {
-                (avg_z, avg_z, avg_z)
-            };
             (
-                p0.screen, p1.screen, p2.screen, p0.depth01, p1.depth01, p2.depth01, za, zb, zc,
-                p0.inv_w, p1.inv_w, p2.inv_w, 1.0 / area,
+                p0.screen,
+                p1.screen,
+                p2.screen,
+                p0.depth01,
+                p1.depth01,
+                p2.depth01,
+                ctri[0].1,
+                ctri[1].1,
+                ctri[2].1,
+                p0.inv_w,
+                p1.inv_w,
+                p2.inv_w,
+                1.0 / area,
             )
         } else {
-            let (za, zb, zc) = if ct_idx == 0 && clipped.len() == 1 {
-                (z_verts[0], z_verts[2], z_verts[1])
-            } else {
-                (avg_z, avg_z, avg_z)
-            };
             (
-                p0.screen, p2.screen, p1.screen, p0.depth01, p2.depth01, p1.depth01, za, zb, zc,
-                p0.inv_w, p2.inv_w, p1.inv_w, -1.0 / area,
+                p0.screen,
+                p2.screen,
+                p1.screen,
+                p0.depth01,
+                p2.depth01,
+                p1.depth01,
+                ctri[0].1,
+                ctri[2].1,
+                ctri[1].1,
+                p0.inv_w,
+                p2.inv_w,
+                p1.inv_w,
+                -1.0 / area,
             )
         };
 
@@ -568,8 +586,8 @@ fn rasterize_surface_triangle(
 
                 // Perspective-correct depth & world-Z interpolation
                 let inv_w_interp = w0 * iw0 + w1 * iw1 + w2 * iw2;
-                let depth = (w0 * d0 + w1 * d1 + w2 * d2 - depth_bias) as f32;
-                if !depth.is_finite() || depth < 0.0 || depth > 1.0 {
+                let depth = w0 * d0 + w1 * d1 + w2 * d2 - depth_bias;
+                if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
                     continue;
                 }
                 let pidx = row + px as usize;
@@ -589,7 +607,9 @@ fn rasterize_surface_triangle(
                     1.0
                 };
                 let grain = if palette.paper_grain > 0.0 {
-                    paper_grain_signed((px as u32) / 2, (py as u32) / 2) * palette.paper_grain * 0.65
+                    paper_grain_signed((px as u32) / 2, (py as u32) / 2)
+                        * palette.paper_grain
+                        * 0.65
                 } else {
                     0.0
                 };
@@ -609,12 +629,10 @@ fn rasterize_surface_triangle(
                     let inv_a = 1.0 - alpha;
                     color_buf[cidx] =
                         (f32::from(color_buf[cidx]) * inv_a + r * alpha).clamp(0.0, 255.0) as u8;
-                    color_buf[cidx + 1] =
-                        (f32::from(color_buf[cidx + 1]) * inv_a + g * alpha).clamp(0.0, 255.0)
-                            as u8;
-                    color_buf[cidx + 2] =
-                        (f32::from(color_buf[cidx + 2]) * inv_a + b * alpha).clamp(0.0, 255.0)
-                            as u8;
+                    color_buf[cidx + 1] = (f32::from(color_buf[cidx + 1]) * inv_a + g * alpha)
+                        .clamp(0.0, 255.0) as u8;
+                    color_buf[cidx + 2] = (f32::from(color_buf[cidx + 2]) * inv_a + b * alpha)
+                        .clamp(0.0, 255.0) as u8;
                 }
             }
         }
@@ -624,7 +642,7 @@ fn rasterize_surface_triangle(
 #[allow(clippy::too_many_arguments)]
 fn rasterize_poche_triangle(
     color_buf: &mut [u8],
-    depth_buf: &mut [f32],
+    depth_buf: &mut [f64],
     w: u32,
     h: u32,
     frame: &CameraFrame,
@@ -654,11 +672,23 @@ fn rasterize_poche_triangle(
         }
         let (s0, s1, s2, d0, d1, d2, inv_area) = if area > 0.0 {
             (
-                p0.screen, p1.screen, p2.screen, p0.depth01, p1.depth01, p2.depth01, 1.0 / area,
+                p0.screen,
+                p1.screen,
+                p2.screen,
+                p0.depth01,
+                p1.depth01,
+                p2.depth01,
+                1.0 / area,
             )
         } else {
             (
-                p0.screen, p2.screen, p1.screen, p0.depth01, p2.depth01, p1.depth01, -1.0 / area,
+                p0.screen,
+                p2.screen,
+                p1.screen,
+                p0.depth01,
+                p2.depth01,
+                p1.depth01,
+                -1.0 / area,
             )
         };
 
@@ -681,9 +711,10 @@ fn rasterize_poche_triangle(
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
-                // Slight forward bias so coplanar cut caps cleanly cover clipped edges
-                let depth = (w0 * d0 + w1 * d1 + w2 * d2 - 2.5e-4) as f32;
-                if !depth.is_finite() || depth < 0.0 || depth > 1.0 {
+                // Preserve exact cut-plane depth with minimal coplanar tie-break (1e-7)
+                // so foreground surfaces always occlude Poché caps behind them.
+                let depth = w0 * d0 + w1 * d1 + w2 * d2 - 1.0e-7;
+                if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
                     continue;
                 }
                 let pidx = row + px as usize;
@@ -737,10 +768,73 @@ pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Edg
     }
 }
 
+/// Computes local screen-space depth gradient `(gx + gy)` using min(|fwd|, |bwd|)
+/// so silhouette discontinuities never inflate coplanar edge depth tolerances.
+#[inline]
+pub(crate) fn local_depth_slope(
+    depth_buf: &[f64],
+    w: usize,
+    h: usize,
+    px: usize,
+    py: usize,
+) -> f64 {
+    let d = depth_buf[py * w + px];
+    if !d.is_finite() {
+        return 0.0;
+    }
+    let dx_l = if px > 0 {
+        let dl = depth_buf[py * w + px - 1];
+        if dl.is_finite() {
+            (d - dl).abs()
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        f64::INFINITY
+    };
+    let dx_r = if px + 1 < w {
+        let dr = depth_buf[py * w + px + 1];
+        if dr.is_finite() {
+            (dr - d).abs()
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        f64::INFINITY
+    };
+    let gx = dx_l.min(dx_r);
+    let gx = if gx.is_finite() { gx } else { 0.0 };
+
+    let dy_u = if py > 0 {
+        let du = depth_buf[(py - 1) * w + px];
+        if du.is_finite() {
+            (d - du).abs()
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        f64::INFINITY
+    };
+    let dy_d = if py + 1 < h {
+        let dd = depth_buf[(py + 1) * w + px];
+        if dd.is_finite() {
+            (dd - d).abs()
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        f64::INFINITY
+    };
+    let gy = dy_u.min(dy_d);
+    let gy = if gy.is_finite() { gy } else { 0.0 };
+
+    (gx + gy).min(5.0e-4)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_all_edges(
     color_buf: &mut [u8],
-    depth_buf: &[f32],
+    depth_buf: &[f64],
     w: u32,
     h: u32,
     frame: &CameraFrame,
@@ -762,39 +856,24 @@ fn draw_all_edges(
         let Some((ca, cb)) = clip_segment_near_plane_f64(ca, cb, 1e-4) else {
             continue;
         };
-        let (Some(pa), Some(pb)) = (frame.clip_to_viewport(ca, vp), frame.clip_to_viewport(cb, vp))
-        else {
+        let (Some(pa), Some(pb)) = (
+            frame.clip_to_viewport(ca, vp),
+            frame.clip_to_viewport(cb, vp),
+        ) else {
             continue;
         };
 
-        let (rgb, width_px, depth_tol) = match tier {
-            EdgeTier::SectionCut => (
-                palette.section_cut_rgb,
-                palette.section_cut_px * ss,
-                5.5e-3_f32,
-            ),
-            EdgeTier::Silhouette => (
-                palette.silhouette_rgb,
-                palette.silhouette_px * ss,
-                3.2e-3_f32,
-            ),
-            EdgeTier::Boundary => (palette.boundary_rgb, palette.boundary_px * ss, 2.8e-3_f32),
-            EdgeTier::Crease => (palette.crease_rgb, palette.crease_px * ss, 2.4e-3_f32),
+        // Quantization-level constant epsilon; sloped faces are handled per-pixel via local_depth_slope
+        let (rgb, width_px, base_tol) = match tier {
+            EdgeTier::SectionCut => (palette.section_cut_rgb, palette.section_cut_px * ss, 1.5e-5),
+            EdgeTier::Silhouette => (palette.silhouette_rgb, palette.silhouette_px * ss, 1.0e-5),
+            EdgeTier::Boundary => (palette.boundary_rgb, palette.boundary_px * ss, 1.0e-5),
+            EdgeTier::Crease => (palette.crease_rgb, palette.crease_px * ss, 1.0e-5),
         };
 
         draw_depth_tested_capsule(
-            color_buf,
-            depth_buf,
-            w,
-            h,
-            pa.screen,
-            pb.screen,
-            pa.depth01 as f32,
-            pb.depth01 as f32,
-            rgb,
-            1.0,
-            width_px,
-            depth_tol,
+            color_buf, depth_buf, w, h, pa.screen, pb.screen, pa.depth01, pb.depth01, rgb, 1.0,
+            width_px, base_tol,
         );
 
         // InkWashAo expressive hand-inked micro corner overshoot ticks
@@ -813,12 +892,12 @@ fn draw_all_edges(
                     h,
                     a_ext,
                     pa.screen,
-                    pa.depth01 as f32,
-                    pa.depth01 as f32,
+                    pa.depth01,
+                    pa.depth01,
                     rgb,
                     0.48,
                     (width_px * 0.72).max(1.0),
-                    depth_tol,
+                    base_tol,
                 );
                 draw_depth_tested_capsule(
                     color_buf,
@@ -827,33 +906,34 @@ fn draw_all_edges(
                     h,
                     pb.screen,
                     b_ext,
-                    pb.depth01 as f32,
-                    pb.depth01 as f32,
+                    pb.depth01,
+                    pb.depth01,
                     rgb,
                     0.48,
                     (width_px * 0.72).max(1.0),
-                    depth_tol,
+                    base_tol,
                 );
             }
         }
     }
 }
 
-/// Anti-aliased thick SDF capsule stroke tested per-sample against the unbiased depth buffer.
+/// Anti-aliased thick SDF capsule stroke tested per-sample against the unbiased `f64` depth buffer
+/// using slope-scaled local tolerance (eliminating hidden-line bleed even in tight perspective views).
 #[allow(clippy::too_many_arguments)]
 fn draw_depth_tested_capsule(
     color_buf: &mut [u8],
-    depth_buf: &[f32],
+    depth_buf: &[f64],
     w: u32,
     h: u32,
     a: Vec2d,
     b: Vec2d,
-    da: f32,
-    db: f32,
+    da: f64,
+    db: f64,
     rgb: [u8; 3],
     base_alpha: f32,
     width_px: f32,
-    depth_tol: f32,
+    base_tol: f64,
 ) {
     let radius = f64::from((width_px * 0.5).max(0.5));
     let pad = radius + 1.5;
@@ -872,10 +952,12 @@ fn draw_depth_tested_capsule(
 
     let ab = b - a;
     let ab_len2 = ab.length_squared();
+    let w_usize = w as usize;
+    let h_usize = h as usize;
 
     for py in iy0..=iy1 {
         let p_y = f64::from(py) + 0.5;
-        let row = (py as usize) * (w as usize);
+        let row = (py as usize) * w_usize;
         for px in ix0..=ix1 {
             let p = Vec2d::new(f64::from(px) + 0.5, p_y);
             let t = if ab_len2 > 1e-8 {
@@ -889,10 +971,11 @@ fn draw_depth_tested_capsule(
             if cov <= 0.0 {
                 continue;
             }
-            let edge_depth = da + (db - da) * (t as f32);
+            let edge_depth = da + (db - da) * t;
             let pidx = row + px as usize;
-            // Strict unbiased depth test with tightly bounded tolerance — prevents hidden-line bleed!
-            if edge_depth > depth_buf[pidx] + depth_tol {
+            let slope = local_depth_slope(depth_buf, w_usize, h_usize, px as usize, py as usize);
+            let tol = base_tol + slope * (dist + 1.0);
+            if edge_depth > depth_buf[pidx] + tol {
                 continue;
             }
             let a_final = cov * base_alpha;
@@ -900,12 +983,12 @@ fn draw_depth_tested_capsule(
             let cidx = pidx * 3;
             color_buf[cidx] = (f32::from(color_buf[cidx]) * inv_a + f32::from(rgb[0]) * a_final)
                 .clamp(0.0, 255.0) as u8;
-            color_buf[cidx + 1] =
-                (f32::from(color_buf[cidx + 1]) * inv_a + f32::from(rgb[1]) * a_final)
-                    .clamp(0.0, 255.0) as u8;
-            color_buf[cidx + 2] =
-                (f32::from(color_buf[cidx + 2]) * inv_a + f32::from(rgb[2]) * a_final)
-                    .clamp(0.0, 255.0) as u8;
+            color_buf[cidx + 1] = (f32::from(color_buf[cidx + 1]) * inv_a
+                + f32::from(rgb[1]) * a_final)
+                .clamp(0.0, 255.0) as u8;
+            color_buf[cidx + 2] = (f32::from(color_buf[cidx + 2]) * inv_a
+                + f32::from(rgb[2]) * a_final)
+                .clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -963,12 +1046,12 @@ fn draw_line_untested(
             let cidx = (row + px as usize) * 3;
             color_buf[cidx] = (f32::from(color_buf[cidx]) * inv_a + f32::from(rgb[0]) * a_final)
                 .clamp(0.0, 255.0) as u8;
-            color_buf[cidx + 1] =
-                (f32::from(color_buf[cidx + 1]) * inv_a + f32::from(rgb[1]) * a_final)
-                    .clamp(0.0, 255.0) as u8;
-            color_buf[cidx + 2] =
-                (f32::from(color_buf[cidx + 2]) * inv_a + f32::from(rgb[2]) * a_final)
-                    .clamp(0.0, 255.0) as u8;
+            color_buf[cidx + 1] = (f32::from(color_buf[cidx + 1]) * inv_a
+                + f32::from(rgb[1]) * a_final)
+                .clamp(0.0, 255.0) as u8;
+            color_buf[cidx + 2] = (f32::from(color_buf[cidx + 2]) * inv_a
+                + f32::from(rgb[2]) * a_final)
+                .clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -1021,63 +1104,119 @@ fn draw_title_block(
         }
     }
 
+    // Metric graphic scale bar on the right — orthographic projections ONLY
+    // (perspective foreshortening has no single global scale across depth).
+    let mut title_max_x = x1.saturating_sub(10);
+    if frame.orthographic && dims.content_w >= 220 {
+        let world_per_px = (2.0 * frame.ortho_half_height) / f64::from(dims.content_h.max(1));
+        let max_bar_px = (f64::from(dims.content_w) * 0.32).min(120.0);
+        if let Some((_scale_mm, bar_px, scale_label)) =
+            pick_nice_scale_bar(world_per_px, 36.0, max_bar_px)
+        {
+            if dims.content_w > bar_px + 96 {
+                let bx1 = x1 - 14;
+                let bx0 = bx1 - bar_px;
+                let by = y0 + bar_h / 2 + 2;
+                for x in bx0..=bx1 {
+                    let half = x < bx0 + bar_px / 2;
+                    let c = if half { fg } else { rule };
+                    for dy in 0..4 {
+                        if by + dy < y1 {
+                            img.put_pixel(x, by + dy, c);
+                        }
+                    }
+                }
+                draw_bitmap_text(img, bx0, y0 + 4, &scale_label, fg, x1.saturating_sub(4));
+                title_max_x = bx0.saturating_sub(10);
+            }
+        }
+    }
+
     let label = format!(
         "{}  |  {}  |  MIST ARCHITECT",
         opts.title.to_ascii_uppercase(),
         opts.style.label().to_ascii_uppercase()
     );
-    draw_bitmap_text(img, x0 + 12, y0 + (bar_h.saturating_sub(7)) / 2, &label, fg);
+    draw_bitmap_text(
+        img,
+        x0 + 12,
+        y0 + (bar_h.saturating_sub(7)) / 2,
+        &label,
+        fg,
+        title_max_x,
+    );
+}
 
-    // Graphic scale bar on the right
-    let world_per_px = if frame.orthographic {
-        (2.0 * frame.ortho_half_height) / f64::from(dims.content_h.max(1))
-    } else {
-        let dist = (frame.eye - frame.target).length();
-        (2.0 * dist * 0.35) / f64::from(dims.content_h.max(1))
-    };
-    let (scale_mm, scale_label) = pick_nice_scale_bar(world_per_px, 90.0);
-    let bar_px = ((scale_mm / world_per_px.max(1e-3)).round() as u32).clamp(32, 120);
-    if dims.content_w > bar_px + 90 {
-        let bx1 = x1 - 14;
-        let bx0 = bx1 - bar_px;
-        let by = y0 + bar_h / 2 + 2;
-        for x in bx0..=bx1 {
-            let half = x < bx0 + bar_px / 2;
-            let c = if half { fg } else { rule };
-            for dy in 0..4 {
-                if by + dy < y1 {
-                    img.put_pixel(x, by + dy, c);
+/// Computes an exact metric graphic scale bar `(length_mm, exact_bar_px, label)` using
+/// `1, 2, 5 × 10^k` millimeter steps whose exact pixel length lies within `[min_px, max_px]`.
+/// Returns `None` if no nice step fits cleanly without distorting the physical scale.
+pub(crate) fn pick_nice_scale_bar(
+    world_per_px: f64,
+    min_px: f64,
+    max_px: f64,
+) -> Option<(f64, u32, String)> {
+    if !world_per_px.is_finite() || world_per_px <= 1e-6 || max_px < min_px {
+        return None;
+    }
+    let min_mm = world_per_px * min_px;
+    let max_mm = world_per_px * max_px;
+    let target_px = (min_px + max_px) * 0.55;
+
+    let min_exp = min_mm.log10().floor() as i32 - 1;
+    let max_exp = max_mm.log10().ceil() as i32 + 1;
+
+    let mut best: Option<(f64, u32, f64)> = None;
+    for exp in min_exp..=max_exp {
+        let pow10 = 10.0_f64.powi(exp);
+        for mantissa in [1.0, 2.0, 5.0] {
+            let mm = mantissa * pow10;
+            let px_f = mm / world_per_px;
+            if px_f >= min_px && px_f <= max_px {
+                let px_u = px_f.round() as u32;
+                let err = (px_f - target_px).abs();
+                if best.is_none_or(|(_, _, best_err)| err < best_err) {
+                    best = Some((mm, px_u, err));
                 }
             }
         }
-        draw_bitmap_text(img, bx0, y0 + 4, scale_label, fg);
     }
-}
 
-fn pick_nice_scale_bar(world_per_px: f64, target_px: f64) -> (f64, &'static str) {
-    let raw_mm = world_per_px * target_px;
-    let candidates: &[(f64, &str)] = &[
-        (500.0, "0.5M"),
-        (1000.0, "1M"),
-        (2000.0, "2M"),
-        (5000.0, "5M"),
-        (10_000.0, "10M"),
-        (20_000.0, "20M"),
-    ];
-    for &(mm, lbl) in candidates {
-        if mm >= raw_mm * 0.7 {
-            return (mm, lbl);
+    let (mm, px_u, _) = best?;
+    let label = if mm >= 1_000_000.0 {
+        let km = mm / 1_000_000.0;
+        if (km - km.round()).abs() < 1e-6 {
+            format!("{:.0}KM", km)
+        } else {
+            format!("{:.1}KM", km)
         }
-    }
-    (20_000.0, "20M")
+    } else if mm >= 1000.0 {
+        let m = mm / 1000.0;
+        if (m - m.round()).abs() < 1e-6 {
+            format!("{:.0}M", m)
+        } else {
+            format!("{:.1}M", m)
+        }
+    } else if mm >= 1.0 {
+        format!("{:.0}MM", mm)
+    } else {
+        format!("{:.2}MM", mm)
+    };
+    Some((mm, px_u, label))
 }
 
 /// Minimalist 5×7 ASCII bitmap micro-font for zero-dependency architectural title blocks.
-fn draw_bitmap_text(img: &mut RgbaImage, mut x: u32, y: u32, text: &str, color: Rgba<u8>) {
-    let w = img.width();
+fn draw_bitmap_text(
+    img: &mut RgbaImage,
+    mut x: u32,
+    y: u32,
+    text: &str,
+    color: Rgba<u8>,
+    max_x: u32,
+) {
+    let w = img.width().min(max_x);
     let h = img.height();
     for ch in text.chars() {
-        if x + 6 >= w {
+        if x + 6 > w {
             break;
         }
         let rows = glyph_5x7(ch);
@@ -1138,11 +1277,20 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x02, 0x04],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         ':' => [0x00, 0x06, 0x06, 0x00, 0x06, 0x06, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }

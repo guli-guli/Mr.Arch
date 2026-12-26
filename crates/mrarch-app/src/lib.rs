@@ -6,18 +6,24 @@
 
 pub mod graph_drawer;
 pub mod studio;
-pub mod viewport_gl;
-pub mod watch;
 #[cfg(test)]
 mod tests;
+pub mod viewport_gl;
+pub mod watch;
 
-pub use graph_drawer::{GraphCanvasState, GraphNodeCard, GraphSlider, GraphWire};
+pub use graph_drawer::{
+    GraphCanvasState, GraphNodeCard, GraphSlider, GraphWire, STUDIO_GH_GRAPH_ID,
+};
 pub use studio::{
     ActiveTool, AxisLock, DefaultCommandExecutor, DefaultTessellator, SectionMode, StudioApp,
     StudioKey, COMMAND_CATALOG,
 };
 pub use viewport_gl::{
-    expand_clipped_line_segments, GlLineSegment, LineVertex, MeshVertex, ViewportFrameData,
-    ViewportGlRenderer, LINE_FRAG_GLSL, LINE_VERT_GLSL, MESH_FRAG_GLSL, MESH_VERT_GLSL,
+    build_gl_mesh_buffers, expand_clipped_line_segments, GlLineSegment, LineVertex, MeshVertex,
+    ViewportFrameData, ViewportGlRenderer, LINE_FRAG_GLSL, LINE_VERT_GLSL, MESH_FRAG_GLSL,
+    MESH_VERT_GLSL,
 };
-pub use watch::{compute_bounded_digest, probe_file, reconcile_selection, FileWatcher, WatchEvent};
+pub use watch::{
+    compute_bounded_digest, hash_bytes, load_document_with_snapshot, probe_file,
+    reconcile_selection, FileSnapshot, FileWatcher, WatchEvent,
+};

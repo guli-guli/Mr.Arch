@@ -180,11 +180,7 @@ impl StylePalette {
     }
 
     /// Computes base RGBA albedo (`[r, g, b, a]` in `0.0..=1.0`) for an architectural element category.
-    pub fn material_base_rgba(
-        &self,
-        category: ElementCategory,
-        element_rgba: [u8; 4],
-    ) -> [f32; 4] {
+    pub fn material_base_rgba(&self, category: ElementCategory, element_rgba: [u8; 4]) -> [f32; 4] {
         let el = [
             f32::from(element_rgba[0]) / 255.0,
             f32::from(element_rgba[1]) / 255.0,
@@ -194,13 +190,52 @@ impl StylePalette {
 
         match self.style {
             NprStyle::TechnicalPen => match category {
-                ElementCategory::Glazing => [0xB8 as f32 / 255.0, 0xD4 as f32 / 255.0, 0xE8 as f32 / 255.0, 0.62],
-                ElementCategory::DoorLeaf | ElementCategory::Roof => {
-                    blend3([0xC9 as f32 / 255.0, 0xA7 as f32 / 255.0, 0x7D as f32 / 255.0], el, 0.18, 1.0)
-                }
-                ElementCategory::Slab => blend3([0xE3 as f32 / 255.0, 0xDF as f32 / 255.0, 0xD6 as f32 / 255.0], el, 0.15, 1.0),
-                ElementCategory::Column => blend3([0xDC as f32 / 255.0, 0xD8 as f32 / 255.0, 0xCF as f32 / 255.0], el, 0.15, 1.0),
-                _ => blend3([0xEA as f32 / 255.0, 0xE7 as f32 / 255.0, 0xE0 as f32 / 255.0], el, 0.16, 1.0),
+                ElementCategory::Glazing => [
+                    0xB8 as f32 / 255.0,
+                    0xD4 as f32 / 255.0,
+                    0xE8 as f32 / 255.0,
+                    0.62,
+                ],
+                ElementCategory::DoorLeaf | ElementCategory::Roof => blend3(
+                    [
+                        0xC9 as f32 / 255.0,
+                        0xA7 as f32 / 255.0,
+                        0x7D as f32 / 255.0,
+                    ],
+                    el,
+                    0.18,
+                    1.0,
+                ),
+                ElementCategory::Slab => blend3(
+                    [
+                        0xE3 as f32 / 255.0,
+                        0xDF as f32 / 255.0,
+                        0xD6 as f32 / 255.0,
+                    ],
+                    el,
+                    0.15,
+                    1.0,
+                ),
+                ElementCategory::Column => blend3(
+                    [
+                        0xDC as f32 / 255.0,
+                        0xD8 as f32 / 255.0,
+                        0xCF as f32 / 255.0,
+                    ],
+                    el,
+                    0.15,
+                    1.0,
+                ),
+                _ => blend3(
+                    [
+                        0xEA as f32 / 255.0,
+                        0xE7 as f32 / 255.0,
+                        0xE0 as f32 / 255.0,
+                    ],
+                    el,
+                    0.16,
+                    1.0,
+                ),
             },
             NprStyle::InkWashAo => match category {
                 ElementCategory::Glazing => [0.68, 0.78, 0.85, 0.56],
@@ -212,8 +247,18 @@ impl StylePalette {
             },
             NprStyle::Blueprint => match category {
                 ElementCategory::Glazing => [0.16, 0.45, 0.68, 0.52],
-                ElementCategory::Roof => [0x15 as f32 / 255.0, 0x45 as f32 / 255.0, 0x6E as f32 / 255.0, 0.90],
-                _ => [0x12 as f32 / 255.0, 0x3C as f32 / 255.0, 0x61 as f32 / 255.0, 0.92],
+                ElementCategory::Roof => [
+                    0x15 as f32 / 255.0,
+                    0x45 as f32 / 255.0,
+                    0x6E as f32 / 255.0,
+                    0.90,
+                ],
+                _ => [
+                    0x12 as f32 / 255.0,
+                    0x3C as f32 / 255.0,
+                    0x61 as f32 / 255.0,
+                    0.92,
+                ],
             },
             NprStyle::ClayStudio => match category {
                 ElementCategory::Glazing => [0.64, 0.75, 0.84, 0.58],
@@ -244,7 +289,9 @@ fn blend3(base: [f32; 3], tint: [f32; 4], w: f32, alpha: f32) -> [f32; 4] {
 /// Deterministic fast integer hash noise in `[-1.0, 1.0]` for vellum paper grain.
 #[inline]
 pub fn paper_grain_signed(x: u32, y: u32) -> f32 {
-    let mut h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+    let mut h = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263));
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
     h ^= h >> 16;
     let u01 = (h & 0xFFFF) as f32 / 65535.0;

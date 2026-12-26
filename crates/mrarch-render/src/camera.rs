@@ -3,6 +3,7 @@
 
 use glam::{DMat3, DMat4, DVec4, Mat4, Vec3, Vec4};
 use mrarch_core::{BBox3d, CameraPreset, Vec2d, Vec3d};
+use serde::{Deserialize, Serialize};
 
 /// Sub-viewport rectangle inside a 64px-aligned canvas (in pixel coordinates, origin top-left).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,7 +21,7 @@ impl ContentViewport {
 }
 
 /// Interactive & preset architectural camera state in canonical `f64` millimeters.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CameraState {
     pub eye: Vec3d,
     pub target: Vec3d,
@@ -83,9 +84,12 @@ impl CameraState {
                     CameraPreset::IsometricNE => {
                         (Vec3d::new(1.0, 1.0, 0.80).normalize(), Vec3d::Z, true, 35.0)
                     }
-                    CameraPreset::IsometricSW => {
-                        (Vec3d::new(-1.0, -1.0, 0.80).normalize(), Vec3d::Z, true, 35.0)
-                    }
+                    CameraPreset::IsometricSW => (
+                        Vec3d::new(-1.0, -1.0, 0.80).normalize(),
+                        Vec3d::Z,
+                        true,
+                        35.0,
+                    ),
                     CameraPreset::TopPlan => (Vec3d::Z, Vec3d::Y, true, 35.0),
                     CameraPreset::SouthElevation => (Vec3d::NEG_Y, Vec3d::Z, true, 35.0),
                     CameraPreset::EastElevation => (Vec3d::X, Vec3d::Z, true, 35.0),
@@ -428,7 +432,7 @@ impl CameraFrame {
     /// Projects a clip-space point (assumed `w > eps`) to viewport pixel coordinates (origin top-left).
     #[inline]
     pub fn clip_to_viewport(&self, clip: DVec4, vp: ContentViewport) -> Option<ProjectedPoint> {
-        if !clip.w.is_finite() || clip.w <= 1e-6 {
+        if !clip.is_finite() || clip.w <= 1e-6 {
             return None;
         }
         let inv_w = 1.0 / clip.w;
@@ -438,6 +442,9 @@ impl CameraFrame {
         let sx = vp.x + (ndc_x * 0.5 + 0.5) * vp.width;
         let sy = vp.y + (0.5 - ndc_y * 0.5) * vp.height;
         let depth01 = ndc_z * 0.5 + 0.5;
+        if !sx.is_finite() || !sy.is_finite() || !depth01.is_finite() || !inv_w.is_finite() {
+            return None;
+        }
         Some(ProjectedPoint {
             screen: Vec2d::new(sx, sy),
             depth01,
@@ -463,6 +470,9 @@ pub fn clip_segment_near_plane_f64(
     mut b: DVec4,
     w_eps: f64,
 ) -> Option<(DVec4, DVec4)> {
+    if !a.is_finite() || !b.is_finite() || !w_eps.is_finite() {
+        return None;
+    }
     let eps = w_eps.max(1e-6);
     // Clip 1: w - eps >= 0
     let da = a.w - eps;
@@ -471,10 +481,10 @@ pub fn clip_segment_near_plane_f64(
         return None;
     }
     if da < 0.0 {
-        let t = da / (da - db);
+        let t = (da / (da - db)).clamp(0.0, 1.0);
         a = a.lerp(b, t);
     } else if db < 0.0 {
-        let t = da / (da - db);
+        let t = (da / (da - db)).clamp(0.0, 1.0);
         b = a.lerp(b, t);
     }
 
@@ -485,10 +495,10 @@ pub fn clip_segment_near_plane_f64(
         return None;
     }
     if za < 0.0 {
-        let t = za / (za - zb);
+        let t = (za / (za - zb)).clamp(0.0, 1.0);
         a = a.lerp(b, t);
     } else if zb < 0.0 {
-        let t = za / (za - zb);
+        let t = (za / (za - zb)).clamp(0.0, 1.0);
         b = a.lerp(b, t);
     }
 
@@ -505,51 +515,84 @@ pub fn clip_segment_near_plane_f32(a: Vec4, b: Vec4, w_eps: f32) -> Option<(Vec4
 }
 
 /// Clips a clip-space triangle against the near plane (`z + w >= 0` and `w >= eps`), returning 0, 1, or 2 triangles.
-pub fn clip_triangle_near_plane_f64(
-    tri: [DVec4; 3],
+pub fn clip_triangle_near_plane_f64(tri: [DVec4; 3], w_eps: f64) -> Vec<[DVec4; 3]> {
+    clip_triangle_near_plane_with_attr_f64([(tri[0], 0.0), (tri[1], 0.0), (tri[2], 0.0)], w_eps)
+        .into_iter()
+        .map(|[(a, _), (b, _), (c, _)]| [a, b, c])
+        .collect()
+}
+
+/// Clips a clip-space triangle carrying a per-vertex scalar attribute (e.g. world Z height)
+/// against the near plane (`w >= eps` and `z + w >= 0`), interpolating the attribute with the
+/// exact clip parameter so contact AO / shading never jumps across the near plane.
+pub fn clip_triangle_near_plane_with_attr_f64(
+    tri: [(DVec4, f64); 3],
     w_eps: f64,
-) -> Vec<[DVec4; 3]> {
+) -> Vec<[(DVec4, f64); 3]> {
+    if !w_eps.is_finite()
+        || !tri
+            .iter()
+            .all(|(p, attr)| p.is_finite() && attr.is_finite())
+    {
+        return Vec::new();
+    }
     let eps = w_eps.max(1e-6);
-    let poly = clip_poly_halfspace_dvec4(&tri, |p| p.w - eps);
+    let poly = clip_poly_halfspace_dvec4_attr(&tri, |p| p.w - eps);
     if poly.len() < 3 {
         return Vec::new();
     }
-    let poly = clip_poly_halfspace_dvec4(&poly, |p| p.z + p.w);
+    let poly = clip_poly_halfspace_dvec4_attr(&poly, |p| p.z + p.w);
     if poly.len() < 3 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(poly.len() - 2);
     for i in 1..(poly.len() - 1) {
-        out.push([poly[0], poly[i], poly[i + 1]]);
+        let a = poly[0];
+        let b = poly[i];
+        let c = poly[i + 1];
+        if a.0.is_finite()
+            && b.0.is_finite()
+            && c.0.is_finite()
+            && a.1.is_finite()
+            && b.1.is_finite()
+            && c.1.is_finite()
+        {
+            out.push([a, b, c]);
+        }
     }
     out
 }
 
-fn clip_poly_halfspace_dvec4(poly: &[DVec4], eval: impl Fn(DVec4) -> f64) -> Vec<DVec4> {
+fn clip_poly_halfspace_dvec4_attr(
+    poly: &[(DVec4, f64)],
+    eval: impl Fn(DVec4) -> f64,
+) -> Vec<(DVec4, f64)> {
     let mut out = Vec::with_capacity(poly.len() + 2);
     if poly.is_empty() {
         return out;
     }
     let n = poly.len();
     for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
+        let (a, za) = poly[i];
+        let (b, zb) = poly[(i + 1) % n];
         let da = eval(a);
         let db = eval(b);
         let a_in = da >= 0.0;
         let b_in = db >= 0.0;
         if a_in {
-            out.push(a);
+            out.push((a, za));
             if !b_in {
                 let denom = da - db;
                 if denom.abs() > 1e-12 {
-                    out.push(a.lerp(b, (da / denom).clamp(0.0, 1.0)));
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    out.push((a.lerp(b, t), za + (zb - za) * t));
                 }
             }
         } else if b_in {
             let denom = da - db;
             if denom.abs() > 1e-12 {
-                out.push(a.lerp(b, (da / denom).clamp(0.0, 1.0)));
+                let t = (da / denom).clamp(0.0, 1.0);
+                out.push((a.lerp(b, t), za + (zb - za) * t));
             }
         }
     }

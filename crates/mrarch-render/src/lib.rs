@@ -17,12 +17,11 @@ mod tests;
 
 pub use camera::{
     clip_segment_near_plane_f32, clip_segment_near_plane_f64, clip_triangle_near_plane_f64,
-    CameraFrame, CameraState, ContentViewport, ProjectedPoint,
+    clip_triangle_near_plane_with_attr_f64, CameraFrame, CameraState, ContentViewport,
+    ProjectedPoint,
 };
 pub use raster::{render_png, render_png_with_dims};
-pub use section::{
-    clip_bodies_for_render, ClippedEdge, ClippedScene, ClippedTriangle, PocheLoop,
-};
+pub use section::{clip_bodies_for_render, ClippedEdge, ClippedScene, ClippedTriangle, PocheLoop};
 pub use style::StylePalette;
 pub use svg::render_svg;
 
@@ -51,6 +50,10 @@ pub struct RenderOptions {
     pub height: u32,
     pub style: NprStyle,
     pub camera: CameraPreset,
+    /// Optional exact camera state (preserves orthographic `ortho_half_height`, `up_hint`,
+    /// and explicit near/far planes when exporting directly from an interactive viewport).
+    #[serde(default)]
+    pub camera_state: Option<CameraState>,
     pub section: SectionPlane,
     pub show_grid: bool,
     pub show_shadows: bool,
@@ -67,6 +70,7 @@ impl Default for RenderOptions {
             height: DEFAULT_LANDSCAPE_HEIGHT,
             style: NprStyle::TechnicalPen,
             camera: CameraPreset::IsometricNE,
+            camera_state: None,
             section: SectionPlane::default(),
             show_grid: true,
             show_shadows: true,

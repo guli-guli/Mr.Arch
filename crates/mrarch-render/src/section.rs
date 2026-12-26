@@ -73,29 +73,38 @@ pub fn clip_bodies_for_render(bodies: &[BodyMesh], section: &SectionPlane) -> Cl
 
     for body in bodies {
         let raw_tris = extract_render_triangles(body);
-        let mut body_cut_segments: Vec<(Vec3d, Vec3d)> = Vec::new();
+        let mut body_cut_segments: Vec<CutSegment> = Vec::new();
 
-        for (v0, v1, v2, face_n) in raw_tris {
+        for (v0, v1, v2, face_n, is_internal_contact) in raw_tris {
             if let Some(plane) = active_plane {
                 let (kept, cut_seg) = clip_triangle_against_plane([v0, v1, v2], face_n, &plane);
-                for tri in kept {
-                    expand_scene_bounds(&mut all_bbox, &mut min_z, &tri);
-                    if body.category != ElementCategory::Glazing {
-                        scene.shadow_triangles.push(tri);
+                if !is_internal_contact {
+                    for tri in kept {
+                        expand_scene_bounds(&mut all_bbox, &mut min_z, &tri);
+                        if body.category != ElementCategory::Glazing {
+                            scene.shadow_triangles.push(tri);
+                        }
+                        scene.triangles.push(ClippedTriangle {
+                            v: tri,
+                            normal: face_n,
+                            category: body.category,
+                            color_rgba: body.color_rgba,
+                            element_id: body.element_id,
+                            is_cap: false,
+                        });
                     }
-                    scene.triangles.push(ClippedTriangle {
-                        v: tri,
-                        normal: face_n,
-                        category: body.category,
-                        color_rgba: body.color_rgba,
-                        element_id: body.element_id,
-                        is_cap: false,
+                }
+                if let Some((a, b)) = cut_seg {
+                    body_cut_segments.push(CutSegment {
+                        a,
+                        b,
+                        is_contact: is_internal_contact,
                     });
                 }
-                if let Some(seg) = cut_seg {
-                    body_cut_segments.push(seg);
-                }
             } else {
+                if is_internal_contact {
+                    continue;
+                }
                 let tri = [v0, v1, v2];
                 expand_scene_bounds(&mut all_bbox, &mut min_z, &tri);
                 if body.category != ElementCategory::Glazing {
@@ -132,53 +141,38 @@ pub fn clip_bodies_for_render(bodies: &[BodyMesh], section: &SectionPlane) -> Cl
             }
         }
 
-        // Stitch oriented cut segments into watertight Poché caps & crisp SectionCut outlines
+        // Stitch oriented cut segments into watertight Poché caps & crisp SectionCut outlines.
+        // Contact faces participate in closing Poché loops (so mitered walls remain watertight)
+        // while being excluded from visible SectionCut seam lines.
         if let Some(plane) = active_plane {
             if !body_cut_segments.is_empty() {
                 let (closed_loops, open_chains) = stitch_oriented_segments(&body_cut_segments);
 
-                // Emit crisp SectionCut edges for every closed loop and open chain
+                let mut loop_polys: Vec<Vec<Vec3d>> = Vec::with_capacity(closed_loops.len());
                 for lp in &closed_loops {
-                    for i in 0..lp.len() {
-                        let a = lp[i];
-                        let b = lp[(i + 1) % lp.len()];
-                        if (b - a).length_squared() > 1e-4 {
-                            scene.edges.push(ClippedEdge {
-                                a,
-                                b,
-                                kind: EdgeKind::SectionCut,
-                                normal_a: Some(plane.normal),
-                                normal_b: None,
-                            });
-                        }
+                    emit_visible_cut_edges(lp, plane.normal, &mut scene.edges);
+                    let pts: Vec<Vec3d> = lp.iter().map(|s| s.a).collect();
+                    let simplified = simplify_closed_loop(&pts);
+                    if simplified.len() >= 3 {
+                        scene.poche_loops.push(PocheLoop {
+                            points: simplified.clone(),
+                            normal: plane.normal,
+                            category: body.category,
+                            element_id: body.element_id,
+                        });
+                        loop_polys.push(simplified);
                     }
-                    scene.poche_loops.push(PocheLoop {
-                        points: lp.clone(),
-                        normal: plane.normal,
-                        category: body.category,
-                        element_id: body.element_id,
-                    });
                 }
                 for chain in &open_chains {
-                    for pair in chain.windows(2) {
-                        if (pair[1] - pair[0]).length_squared() > 1e-4 {
-                            scene.edges.push(ClippedEdge {
-                                a: pair[0],
-                                b: pair[1],
-                                kind: EdgeKind::SectionCut,
-                                normal_a: Some(plane.normal),
-                                normal_b: None,
-                            });
-                        }
-                    }
+                    emit_visible_cut_edges(chain, plane.normal, &mut scene.edges);
                 }
 
                 // Triangulate closed loops into watertight Poché cap triangles (skip thin glass)
                 if body.is_closed_solid
                     && body.category != ElementCategory::Glazing
-                    && !closed_loops.is_empty()
+                    && !loop_polys.is_empty()
                 {
-                    let cap_tris = triangulate_poche_loops(&closed_loops, &plane);
+                    let cap_tris = triangulate_poche_loops(&loop_polys, &plane);
                     let poche_rgba = [
                         section.poche_rgb[0],
                         section.poche_rgb[1],
@@ -218,16 +212,30 @@ fn expand_scene_bounds(bbox: &mut Option<BBox3d>, min_z: &mut f64, tri: &[Vec3d;
     }
 }
 
-/// Extracts outward-wound triangles for a `BodyMesh`, skipping any `FacePolygon`
-/// flagged with `internal_contact == true`.
-fn extract_render_triangles(body: &BodyMesh) -> Vec<(Vec3d, Vec3d, Vec3d, Vec3d)> {
+#[derive(Debug, Clone, Copy)]
+struct CutSegment {
+    a: Vec3d,
+    b: Vec3d,
+    is_contact: bool,
+}
+
+/// Extracts outward-wound triangles for a `BodyMesh`, tagging whether each face is an
+/// `internal_contact` miter face (excluded from visible surfaces/shadows/outlines,
+/// yet retained for closing watertight section Poché caps).
+fn extract_render_triangles(body: &BodyMesh) -> Vec<(Vec3d, Vec3d, Vec3d, Vec3d, bool)> {
     if !body.faces.is_empty() {
         let mut out = Vec::with_capacity(body.triangles.len().max(body.faces.len() * 2));
         for face in &body.faces {
-            if face.internal_contact || face.outer_loop.len() < 3 {
+            if face.outer_loop.len() < 3 {
                 continue;
             }
+            let start_idx = out.len();
             triangulate_face_polygon(face, &mut out);
+            if face.internal_contact {
+                for item in &mut out[start_idx..] {
+                    item.4 = true;
+                }
+            }
         }
         return out;
     }
@@ -247,23 +255,23 @@ fn extract_render_triangles(body: &BodyMesh) -> Vec<(Vec3d, Vec3d, Vec3d, Vec3d)
             continue;
         }
         let n = cross / len;
-        out.push((v0, v1, v2, n));
+        out.push((v0, v1, v2, n, false));
     }
     out
 }
 
 /// Triangulates a planar `FacePolygon` (with optional holes) via `earcutr`, ensuring
 /// triangle winding matches `face.normal`.
-fn triangulate_face_polygon(face: &FacePolygon, out: &mut Vec<(Vec3d, Vec3d, Vec3d, Vec3d)>) {
+fn triangulate_face_polygon(face: &FacePolygon, out: &mut Vec<(Vec3d, Vec3d, Vec3d, Vec3d, bool)>) {
     let n = face.normal.normalize_or(Vec3d::Z);
     if face.holes.is_empty() && face.outer_loop.len() == 3 {
         let (a, b, c) = (face.outer_loop[0], face.outer_loop[1], face.outer_loop[2]);
         let tri_n = (b - a).cross(c - a);
         if tri_n.length_squared() > 1e-6 {
             if tri_n.dot(n) >= 0.0 {
-                out.push((a, b, c, n));
+                out.push((a, b, c, n, false));
             } else {
-                out.push((a, c, b, n));
+                out.push((a, c, b, n, false));
             }
         }
         return;
@@ -309,9 +317,9 @@ fn triangulate_face_polygon(face: &FacePolygon, out: &mut Vec<(Vec3d, Vec3d, Vec
             continue;
         }
         if tri_n.dot(n) >= 0.0 {
-            out.push((a, b, c, n));
+            out.push((a, b, c, n, false));
         } else {
-            out.push((a, c, b, n));
+            out.push((a, c, b, n, false));
         }
     }
 }
@@ -426,12 +434,69 @@ fn clip_edge_against_plane(edge: &FeatureEdge, plane: &Plane3d) -> Option<(Vec3d
     }
 }
 
-/// Stitches oriented cut segments `(a -> b)` into closed loops and residual open chains.
-fn stitch_oriented_segments(segments: &[(Vec3d, Vec3d)]) -> (Vec<Vec<Vec3d>>, Vec<Vec<Vec3d>>) {
-    let mut remaining: Vec<(Vec3d, Vec3d)> = segments
+/// Emits crisp `EdgeKind::SectionCut` edges for non-contact segments only,
+/// merging consecutive collinear segments along the same exterior wall face.
+fn emit_visible_cut_edges(
+    segs: &[CutSegment],
+    plane_normal: Vec3d,
+    out_edges: &mut Vec<ClippedEdge>,
+) {
+    let mut run_start: Option<Vec3d> = None;
+    let mut run_end: Vec3d = Vec3d::ZERO;
+
+    let flush = |start: &mut Option<Vec3d>, end: Vec3d, out: &mut Vec<ClippedEdge>| {
+        if let Some(a) = start.take() {
+            if (end - a).length_squared() > 1e-4 {
+                out.push(ClippedEdge {
+                    a,
+                    b: end,
+                    kind: EdgeKind::SectionCut,
+                    normal_a: Some(plane_normal),
+                    normal_b: None,
+                });
+            }
+        }
+    };
+
+    for &seg in segs {
+        if seg.is_contact || (seg.b - seg.a).length_squared() <= 1e-4 {
+            flush(&mut run_start, run_end, out_edges);
+            continue;
+        }
+        match run_start {
+            None => {
+                run_start = Some(seg.a);
+                run_end = seg.b;
+            }
+            Some(a) => {
+                let d_prev = run_end - a;
+                let d_next = seg.b - seg.a;
+                let connected = (seg.a - run_end).length() <= 0.1;
+                let collinear = connected
+                    && d_prev.length_squared() > 1e-4
+                    && d_prev.normalize().cross(d_next.normalize()).length() < 1e-4
+                    && d_prev.dot(d_next) > 0.0;
+                if collinear {
+                    run_end = seg.b;
+                } else {
+                    flush(&mut run_start, run_end, out_edges);
+                    run_start = Some(seg.a);
+                    run_end = seg.b;
+                }
+            }
+        }
+    }
+    flush(&mut run_start, run_end, out_edges);
+}
+
+/// Stitches oriented cut segments `(a -> b, is_contact)` into closed loops and residual open chains.
+fn stitch_oriented_segments(
+    segments: &[CutSegment],
+) -> (Vec<Vec<CutSegment>>, Vec<Vec<CutSegment>>) {
+    let mut remaining: Vec<CutSegment> = segments
         .iter()
         .copied()
-        .filter(|(a, b)| (*b - *a).length_squared() > 1e-4)
+        .filter(|s| (s.b - s.a).length_squared() > 1e-4)
         .collect();
     let mut closed_loops = Vec::new();
     let mut open_chains = Vec::new();
@@ -439,45 +504,43 @@ fn stitch_oriented_segments(segments: &[(Vec3d, Vec3d)]) -> (Vec<Vec<Vec3d>>, Ve
     const TIGHT_TOL: f64 = 0.05; // 0.05 mm
     const LOOSE_TOL: f64 = 1.0; // 1.0 mm fallback for minor numeric gaps
 
-    while let Some((start, end)) = remaining.pop() {
-        let mut chain = vec![start, end];
+    while let Some(first_seg) = remaining.pop() {
+        let mut chain = vec![first_seg];
 
         loop {
-            let cur_end = *chain.last().unwrap();
-            // Check if chain already closes back to start
-            if chain.len() >= 3 && (cur_end - chain[0]).length() <= TIGHT_TOL {
+            let cur_end = chain.last().unwrap().b;
+            let chain_start = chain[0].a;
+            if chain.len() >= 3 && (cur_end - chain_start).length() <= TIGHT_TOL {
                 break;
             }
-            // Find next segment starting at cur_end
             let next_idx = find_matching_segment(&remaining, cur_end, TIGHT_TOL)
                 .or_else(|| find_matching_segment(&remaining, cur_end, LOOSE_TOL));
             if let Some((idx, flip)) = next_idx {
-                let (sa, sb) = remaining.swap_remove(idx);
-                let next_pt = if flip { sa } else { sb };
-                if (next_pt - cur_end).length() > 1e-3 {
-                    chain.push(next_pt);
+                let mut seg = remaining.swap_remove(idx);
+                if flip {
+                    std::mem::swap(&mut seg.a, &mut seg.b);
+                }
+                if (seg.b - cur_end).length() > 1e-3 {
+                    seg.a = cur_end;
+                    chain.push(seg);
                 }
             } else {
                 break;
             }
         }
 
-        // Check closure
         if chain.len() >= 3 {
-            let first = chain[0];
-            let last = *chain.last().unwrap();
+            let first = chain[0].a;
+            let last = chain.last().unwrap().b;
             if (last - first).length() <= LOOSE_TOL {
-                if (last - first).length() <= LOOSE_TOL {
-                    chain.pop();
+                if let Some(tail) = chain.last_mut() {
+                    tail.b = first;
                 }
-                let simplified = simplify_closed_loop(&chain);
-                if simplified.len() >= 3 {
-                    closed_loops.push(simplified);
-                    continue;
-                }
+                closed_loops.push(chain);
+                continue;
             }
         }
-        if chain.len() >= 2 {
+        if !chain.is_empty() {
             open_chains.push(chain);
         }
     }
@@ -486,13 +549,13 @@ fn stitch_oriented_segments(segments: &[(Vec3d, Vec3d)]) -> (Vec<Vec<Vec3d>>, Ve
 }
 
 fn find_matching_segment(
-    remaining: &[(Vec3d, Vec3d)],
+    remaining: &[CutSegment],
     point: Vec3d,
     tol: f64,
 ) -> Option<(usize, bool)> {
     let mut best_directed: Option<(usize, f64)> = None;
-    for (i, &(a, _)) in remaining.iter().enumerate() {
-        let d = (a - point).length();
+    for (i, seg) in remaining.iter().enumerate() {
+        let d = (seg.a - point).length();
         if d <= tol && best_directed.is_none_or(|(_, bd)| d < bd) {
             best_directed = Some((i, d));
         }
@@ -502,8 +565,8 @@ fn find_matching_segment(
     }
     // Fallback: match reversed endpoint if an open shell had inconsistent winding
     let mut best_rev: Option<(usize, f64)> = None;
-    for (i, &(_, b)) in remaining.iter().enumerate() {
-        let d = (b - point).length();
+    for (i, seg) in remaining.iter().enumerate() {
+        let d = (seg.b - point).length();
         if d <= tol && best_rev.is_none_or(|(_, bd)| d < bd) {
             best_rev = Some((i, d));
         }
