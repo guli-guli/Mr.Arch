@@ -1,0 +1,432 @@
+use super::*;
+
+fn wall(id: u64, a: (f64, f64), b: (f64, f64)) -> BimElement {
+    BimElement::Wall {
+        id,
+        name: "Wall".into(),
+        story_id: 1,
+        layer: "Walls".into(),
+        start: a.into(),
+        end: b.into(),
+        thickness_mm: 200.,
+        height_mm: 3000.,
+        base_offset_mm: 0.,
+        justification: WallJustification::Center,
+        exterior_side_left: true,
+        material: String::new(),
+    }
+}
+fn opening(
+    id: u64,
+    opening_kind: OpeningKind,
+    offset_along_mm: f64,
+    sill_height_mm: f64,
+    height_mm: f64,
+) -> BimElement {
+    BimElement::Opening {
+        id,
+        name: "Opening".into(),
+        host_wall_id: 1,
+        opening_kind,
+        offset_along_mm,
+        width_mm: 1000.,
+        height_mm,
+        sill_height_mm,
+        swing_positive: true,
+    }
+}
+fn build(elements: Vec<BimElement>) -> Vec<BodyMesh> {
+    let mut doc = Document::default();
+    doc.apply_op(Op::Batch {
+        ops: elements
+            .into_iter()
+            .map(|element| Op::AddElement { element })
+            .collect(),
+    })
+    .unwrap();
+    let bodies = DocumentTessellator.try_tessellate_document(&doc).unwrap();
+    for m in &bodies {
+        assert_eq!(m.vertices.len(), m.normals.len());
+        let mut balance = Vec3d::ZERO;
+        let mut incidence = BTreeMap::new();
+        let key = |p: Vec3d| (p / EPS).round().to_array().map(|x| x as i64);
+        for tri in &m.triangles {
+            let [a, b, c] = tri.map(|i| m.vertices[i as usize]);
+            let n = (b - a).cross(c - a);
+            assert!(n.dot(m.normals[tri[0] as usize]) > 0.);
+            balance += n;
+            for (p, q) in pairs(&[key(a), key(b), key(c)]) {
+                let entry = incidence.entry((p.min(q), p.max(q))).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += if p < q { 1 } else { -1 };
+            }
+        }
+        for (edge, count) in incidence {
+            assert_eq!(count, (2, 0), "non-manifold edge {edge:?} on {}", m.name)
+        }
+        assert!(
+            balance.length() < 1e-4,
+            "{} has an open shell: {balance:?}",
+            m.name
+        );
+    }
+    bodies
+}
+fn approx(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-4, "{a} vs {b}")
+}
+fn cube() -> BodyMesh {
+    BodyMesh::from_box(
+        1,
+        "Cube",
+        ElementCategory::DirectSolid,
+        [255; 4],
+        Vec3d::ZERO,
+        Vec3d::splat(1000.),
+    )
+}
+#[test]
+fn miter_has_paired_hidden_contacts_and_no_double_volume() {
+    let ms = build(vec![
+        wall(1, (0., 0.), (4000., 0.)),
+        wall(2, (4000., 0.), (4000., 4000.)),
+    ]);
+    for m in &ms {
+        approx(m.volume_mm3(), 4000. * 200. * 3000.);
+        let f = m.faces.iter().find(|f| f.internal_contact).unwrap();
+        for p in &f.outer_loop {
+            approx(p.x + p.y, 4000.)
+        }
+    }
+    let hit = raycast_bodies(&ms, Vec3d::new(3500., 0., 10.), Vec3d::X).unwrap();
+    approx(hit.distance, 600.);
+}
+#[test]
+fn acute_and_short_wings_never_protrude() {
+    for end in [(4000., 100.), (0., 50.)] {
+        let m = build(vec![wall(1, (0., 0.), (4000., 0.)), wall(2, (0., 0.), end)]);
+        for b in m {
+            let bounds = b.bbox().unwrap();
+            assert!(bounds.min.x >= -100.001 && bounds.max.x <= 4100.001);
+            assert!(bounds.max.y <= 200.001);
+        }
+    }
+}
+#[test]
+fn t_junction_trims_branch_and_splits_the_host_face() {
+    let ms = build(vec![
+        wall(1, (0., 0.), (4000., 0.)),
+        wall(2, (2200., 3000.), (2200., 0.)),
+    ]);
+    for m in &ms {
+        assert_eq!(m.faces.iter().filter(|f| f.internal_contact).count(), 1);
+    }
+    approx(ms[1].bbox().unwrap().min.y, 100.);
+    approx(ms[1].volume_mm3(), 2900. * 200. * 3000.);
+}
+#[test]
+fn justification_does_not_shift_baseline_stations() {
+    for (j, lo) in [
+        (WallJustification::Left, 0.),
+        (WallJustification::Center, -100.),
+        (WallJustification::Right, -200.),
+    ] {
+        let mut w = wall(1, (0., 0.), (5000., 0.));
+        if let BimElement::Wall { justification, .. } = &mut w {
+            *justification = j;
+        }
+        let ms = build(vec![w, opening(2, OpeningKind::Window, 1700., 500., 1200.)]);
+        approx(ms[0].bbox().unwrap().min.y, lo);
+        assert_eq!(
+            ms[1].bbox().unwrap().center().truncate(),
+            Vec2d::new(1700., lo + 100.)
+        )
+    }
+}
+#[test]
+fn stacked_windows_full_height_door_and_open_arch() {
+    let ms = build(vec![
+        wall(1, (0., 0.), (6000., 0.)),
+        opening(2, OpeningKind::Window, 4500., 1800., 900.),
+        opening(3, OpeningKind::Door, 1000., 0., 3000.),
+        opening(4, OpeningKind::Archway, 2700., 0., 2200.),
+        opening(5, OpeningKind::Window, 4500., 300., 1100.),
+    ]);
+    assert_eq!(ms.len(), 4);
+    assert_eq!(ms[1].category, ElementCategory::DoorLeaf);
+    assert_eq!(ms[2].category, ElementCategory::Glazing);
+    approx(ms[0].volume_mm3(), (18. - 3. - 2.2 - 2.) * 1e6 * 200.);
+    for (x, z) in [(1000., 1.), (1000., 2999.), (4500., 2000.), (2700., 900.)] {
+        assert!(raycast_bodies(&ms[..1], Vec3d::new(x, -500., z), Vec3d::Y).is_none());
+    }
+    let sill = raycast_bodies(&ms[..1], Vec3d::new(4500., 0., 800.), Vec3d::NEG_Z).unwrap();
+    approx(sill.distance, 500.);
+    assert_eq!(sill.normal, Vec3d::Z);
+}
+#[test]
+fn overlapping_cuts_subtract_only_their_union() {
+    let ms = build(vec![
+        wall(1, (0., 0.), (4000., 0.)),
+        opening(2, OpeningKind::Archway, 1500., 0., 2500.),
+        opening(3, OpeningKind::Archway, 2000., 0., 2500.),
+    ]);
+    approx(ms[0].volume_mm3(), (12e6 - 1500. * 2500.) * 200.);
+}
+#[test]
+fn stepped_height_creates_contact_only_at_common_elevations() {
+    let mut w = wall(2, (4000., 0.), (4000., 3000.));
+    if let BimElement::Wall { height_mm, .. } = &mut w {
+        *height_mm = 1600.;
+    }
+    let m = build(vec![wall(1, (0., 0.), (4000., 0.)), w]);
+    for f in m[0].faces.iter().filter(|f| f.internal_contact) {
+        assert!(f.outer_loop.iter().all(|p| p.z <= 1600.))
+    }
+}
+#[test]
+fn concave_slab_two_holes_and_outward_rims() {
+    let mut outer_loop = Document::rect_loop(0., 0., 6000., 4000.);
+    outer_loop.splice(
+        2..3,
+        [
+            Vec2d::new(6000., 3000.),
+            Vec2d::new(5000., 3000.),
+            Vec2d::new(5000., 4000.),
+        ],
+    );
+    outer_loop.reverse();
+    let m = build(vec![BimElement::Slab {
+        id: 1,
+        name: "Plate".into(),
+        layer: String::new(),
+        story_id: 1,
+        outer_loop,
+        holes: vec![
+            Document::rect_loop(500., 500., 600., 700.),
+            Document::rect_loop(2200., 1200., 1500., 1000.),
+        ],
+        thickness_mm: 300.,
+        offset_mm: 100.,
+        material: String::new(),
+    }]);
+    approx(m[0].volume_mm3(), (23e6 - 420000. - 1.5e6) * 300.);
+    assert_eq!(m[0].faces[0].holes.len(), 2);
+    assert!(raycast_bodies(&m, Vec3d::new(700., 600., 300.), Vec3d::NEG_Z).is_none());
+    let hit = raycast_bodies(&m, Vec3d::new(700., 600., 0.), Vec3d::X).unwrap();
+    assert!(hit.normal.distance(Vec3d::NEG_X) < EPS);
+}
+#[test]
+fn circular_sides_share_radial_normals_rectangles_keep_creases() {
+    for circular in [false, true] {
+        let m = build(vec![BimElement::Column {
+            id: 1,
+            name: "Post".into(),
+            layer: String::new(),
+            story_id: 1,
+            center: Vec2d::ZERO,
+            width_mm: 300.,
+            depth_mm: 300.,
+            height_mm: 3200.,
+            circular,
+            material: String::new(),
+        }]);
+        if circular {
+            assert_eq!(m[0].faces.len(), 26);
+            assert_eq!(m[0].edges.len(), 48);
+            for (p, n) in m[0].vertices.iter().zip(&m[0].normals) {
+                if n.z == 0. {
+                    approx(n.truncate().dot(p.truncate()), 150.)
+                }
+            }
+        } else {
+            assert_eq!(m[0].edges.len(), 12);
+            approx(m[0].volume_mm3(), 300. * 300. * 3200.)
+        }
+    }
+}
+fn make_roof(roof_kind: RoofKind) -> BodyMesh {
+    build(vec![BimElement::Roof {
+        id: 1,
+        name: "Roof".into(),
+        story_id: 1,
+        layer: String::new(),
+        footprint: Document::rect_loop(0., 0., 6000., 4000.),
+        thickness_mm: 200.,
+        base_elevation_mm: 3000.,
+        roof_kind,
+        material: String::new(),
+    }])
+    .remove(0)
+}
+#[test]
+fn gable_ridge_both_axes_and_end_caps() {
+    for ridge_along_x in [true, false] {
+        let roof = make_roof(RoofKind::Gable {
+            pitch_deg: 45.,
+            ridge_along_x,
+            overhang_mm: 500.,
+        });
+        let rise = if ridge_along_x { 2500. } else { 3500. };
+        approx(roof.bbox().unwrap().max.z, 3200. + rise);
+        approx(roof.volume_mm3(), 7000. * 5000. * (200. + rise * 0.5));
+        assert!(roof
+            .faces
+            .iter()
+            .any(|f| f.normal.z.abs() < EPS && f.outer_loop.len() == 3))
+    }
+}
+#[test]
+fn shed_is_constant_thickness_and_flat_has_no_overhang() {
+    let roof = make_roof(RoofKind::Shed {
+        pitch_deg: 45.,
+        overhang_mm: 500.,
+    });
+    approx(roof.bbox().unwrap().max.z, 8200.);
+    approx(roof.volume_mm3(), 7000. * 5000. * 200.);
+    approx(make_roof(RoofKind::Flat).volume_mm3(), 6000. * 4000. * 200.);
+}
+#[test]
+fn stepped_stair_soffit_and_blondel() {
+    let stair = BimElement::Stair {
+        id: 1,
+        name: "Stair".into(),
+        layer: String::new(),
+        story_id: 1,
+        start: Vec2d::ZERO,
+        end: Vec2d::new(3000., 0.),
+        width_mm: 1200.,
+        total_rise_mm: 1650.,
+        riser_count: 10,
+        slab_thickness_mm: 150.,
+    };
+    let b = blondel_check(&stair).unwrap();
+    assert!(b.comfortable);
+    approx(b.two_r_plus_t_mm, 630.);
+    let m = build(vec![stair]);
+    assert_eq!(m[0].faces.iter().filter(|f| f.normal.z > 0.99).count(), 10);
+    assert!(m[0]
+        .faces
+        .iter()
+        .any(|f| f.normal.z < 0. && f.normal.x > 0.));
+    approx(m[0].volume_mm3(), 3000. * 1200. * (150. + 82.5));
+}
+#[test]
+fn push_pull_box_keeps_six_faces_and_removes_through_volume() {
+    for (d, expected) in [
+        (250., 1250.),
+        (-350., 650.),
+        (-999.9999999, 0.),
+        (-1200., 0.),
+    ] {
+        let m = push_pull_face(&cube(), 1, d).unwrap();
+        approx(m.volume_mm3(), expected * 1e6);
+        if expected == 0. {
+            assert!(m.faces.is_empty() && m.triangles.is_empty())
+        } else {
+            assert_eq!(m.faces.len(), 6);
+            assert_eq!(m.edges.len(), 12)
+        }
+    }
+    assert!(push_pull_face(&cube(), 80, 1.).is_err())
+}
+#[test]
+fn inset_push_punches_opposite_cap_without_a_bottom_face() {
+    let mut m = cube();
+    let ring: Vec<_> = Document::rect_loop(200., 200., 600., 600.)
+        .iter()
+        .map(|p| p.extend(1000.))
+        .collect();
+    m.faces[1].holes.push(ring.iter().rev().copied().collect());
+    face(&mut m, ring);
+    let cut = push_pull_face(&m, 6, -1000.).unwrap();
+    approx(cut.volume_mm3(), 640e6);
+    assert!(raycast_bodies(&[cut], Vec3d::new(300., 300., 2000.), Vec3d::NEG_Z).is_none())
+}
+#[test]
+fn offset_is_winding_independent_and_rejects_collapse() {
+    let mut p = Document::rect_loop(0., 0., 1000., 1000.);
+    for _ in 0..2 {
+        approx(
+            polygon_area_2d(&offset_polygon_2d(&p, 100.).unwrap()),
+            1200. * 1200.,
+        );
+        assert!(offset_polygon_2d(&p, -600.).is_err());
+        p.reverse()
+    }
+}
+#[test]
+fn raycast_has_physical_distance_and_face_id() {
+    let h = raycast_bodies(&[cube()], Vec3d::new(200., 200., 2000.), -Vec3d::Z * 8.).unwrap();
+    assert_eq!(
+        (h.element_id, h.face_id, h.distance, h.normal),
+        (1, 1, 1000., Vec3d::Z)
+    );
+    assert!(raycast_bodies(&[cube()], Vec3d::ZERO, Vec3d::ZERO).is_none())
+}
+#[test]
+fn snap_points_projections_grid_and_lock() {
+    for (p, k) in [
+        ((0., 0., 0.), SnapKind::Endpoint),
+        ((500., 0., 0.), SnapKind::Midpoint),
+        ((618., 0., 0.), SnapKind::GoldenSection),
+        ((500., 500., 500.), SnapKind::Center),
+        ((317., 1., 0.), SnapKind::Perpendicular),
+        ((1250., 1., 0.), SnapKind::Parallel),
+        ((1212., 340., 0.), SnapKind::Grid),
+    ] {
+        assert_eq!(infer_snap(p.into(), &[cube()], None, 100., 5.).kind, k)
+    }
+    let snap = infer_snap(Vec3d::ONE, &[], Some(Vec3d::Y), 0., 1.);
+    assert_eq!((snap.kind, snap.point), (SnapKind::AxisLock, Vec3d::Y));
+}
+#[test]
+fn direct_solid_is_passthrough_and_room_is_non_occluding() {
+    let solid = cube();
+    let meshes = build(vec![
+        BimElement::DirectSolid {
+            id: 1,
+            name: "Direct".into(),
+            story_id: 1,
+            layer: String::new(),
+            mesh: solid.clone(),
+        },
+        BimElement::Room {
+            id: 2,
+            name: "Room".into(),
+            story_id: 1,
+            category: String::new(),
+            boundary: Document::rect_loop(0., 0., 1000., 1000.),
+        },
+    ]);
+    assert_eq!(meshes, vec![solid]);
+}
+#[test]
+fn unrelated_stories_never_miter() {
+    let mut doc = Document::default();
+    let a = wall(1, (0., 0.), (4000., 0.));
+    let mut b = wall(2, (4000., 0.), (4000., 4000.));
+    if let BimElement::Wall { story_id, .. } = &mut b {
+        *story_id = 2
+    }
+    doc.apply_op(Op::Batch {
+        ops: vec![
+            Op::AddStory {
+                story: Story {
+                    id: 2,
+                    name: "Upper".into(),
+                    elevation_mm: 3000.,
+                    height_mm: 3000.,
+                },
+            },
+            Op::AddElement { element: a },
+            Op::AddElement { element: b },
+        ],
+    })
+    .unwrap();
+    let bodies = DocumentTessellator.tessellate_document(&doc);
+    assert!(bodies
+        .iter()
+        .flat_map(|m| &m.faces)
+        .all(|f| !f.internal_contact));
+    approx(bodies[1].bbox().unwrap().min.z, 3000.);
+}

@@ -1,0 +1,257 @@
+use super::*;
+use NodeKind::*;
+use PortValue as V;
+#[test]
+fn cycle_and_missing_nodes_are_explicit_errors() {
+    let mut graph = NodeGraph::new("Two");
+    let a = graph.add_node(NumberSlider);
+    let b = graph.add_node(NumberSlider);
+    graph.connect(a, b, "value").unwrap();
+    graph.connect(b, a, "value").unwrap();
+    assert!(matches!(graph.evaluate(), Err(GraphError::Cycle)));
+    graph.nodes.remove(&b);
+    assert!(matches!(graph.evaluate(), Err(GraphError::MissingNode(_))));
+}
+#[test]
+fn lacing_empty_inputs_are_absorbing() {
+    for mode in [
+        LacingMode::Shortest,
+        LacingMode::Longest,
+        LacingMode::CrossReference,
+    ] {
+        assert!(lace_inputs(
+            &[V::List(vec![]), V::Number(1.), V::List(vec![V::Int(7)])],
+            mode
+        )
+        .unwrap()
+        .is_empty())
+    }
+}
+#[test]
+fn lacing_repeats_last_and_orders_cartesian_rows() {
+    let l = [
+        V::List(vec![V::Int(1), V::Int(2)]),
+        V::Int(10),
+        V::List(vec![V::Int(3), V::Int(4), V::Int(5)]),
+    ];
+    assert_eq!(lace_inputs(&l, LacingMode::Shortest).unwrap().len(), 2);
+    assert_eq!(
+        lace_inputs(&l, LacingMode::Longest).unwrap()[2],
+        vec![V::Int(2), V::Int(10), V::Int(5)]
+    );
+    let rows = lace_inputs(&l, LacingMode::CrossReference).unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[3], vec![V::Int(2), V::Int(10), V::Int(3)]);
+}
+#[test]
+fn incremental_cache_recomputes_only_affected_branch() {
+    let mut graph = NodeGraph::new("Area");
+    let slider = graph.add_node(NumberSlider);
+    let rect = graph.add_node(Rect2D);
+    let area = graph.add_node(AreaMeasureNode);
+    graph.add_node(Grid2D);
+    graph.connect(slider, rect, "width").unwrap();
+    graph.connect(rect, area, "curve").unwrap();
+    graph.set_slider(slider, 1000.).unwrap();
+    assert_eq!(graph.evaluate().unwrap().stats.recomputed_nodes, 4);
+    assert_eq!(graph.evaluate().unwrap().stats.cached_nodes, 4);
+    graph.set_slider(slider, 2000.).unwrap();
+    let result = graph.evaluate().unwrap();
+    assert_eq!(
+        result.stats,
+        EvalStats {
+            cached_nodes: 1,
+            recomputed_nodes: 3,
+            total_nodes: 4
+        }
+    );
+    assert_eq!(result.outputs[&area], V::Number(0.6));
+}
+#[test]
+fn preset_is_clean_and_all_hosts_resolve_with_existing_document_ids() {
+    let g = preset_courtyard_pavilion_graph();
+    let mut d = Document::default();
+    d.next_element_id = 800;
+    let report = g.bake_to_document(&mut d).unwrap();
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.added_ids.len(), 28);
+    assert!((report.gross_floor_area_m2 - 143.14).abs() < 1e-8);
+    assert_eq!(
+        d.elements
+            .values()
+            .filter(|e| matches!(e, BimElement::Column { circular: true, .. }))
+            .count(),
+        12
+    );
+    assert_eq!(
+        d.elements
+            .values()
+            .filter(|e| matches!(
+                e,
+                BimElement::Roof {
+                    roof_kind: RoofKind::Gable { .. },
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    for e in d.elements.values() {
+        if let BimElement::Opening { host_wall_id, .. } = e {
+            assert!(matches!(
+                d.elements.get(host_wall_id),
+                Some(BimElement::Wall { .. })
+            ));
+        }
+    }
+}
+#[test]
+fn rebaking_preserves_ids_and_undo_redo_restores_manifest() {
+    let mut g = preset_courtyard_pavilion_graph();
+    let mut d = Document::default();
+    g.bake_to_document(&mut d).unwrap();
+    let manifest = d.bake_manifest.clone();
+    let report = g.bake_to_document(&mut d).unwrap();
+    assert_eq!(report.revision, 1);
+    assert!(report.modified_ids.is_empty());
+    g.set_slider(1, 3800.).unwrap();
+    let report = g.bake_to_document(&mut d).unwrap();
+    assert!(report.added_ids.is_empty());
+    assert_eq!(report.modified_ids.len(), 16);
+    assert_eq!(d.bake_manifest, manifest);
+    d.undo().unwrap();
+    d.undo().unwrap();
+    assert!(d.bake_manifest.entries.is_empty());
+    d.redo().unwrap();
+    assert_eq!(d.bake_manifest, manifest);
+}
+#[test]
+fn deleting_owned_rows_does_not_remove_other_graphs() {
+    let mut g = NodeGraph::new("Grid");
+    let id = g.add_node(ColumnGridNode);
+    let mut other = NodeGraph::new("Other");
+    other.add_node(WallNode);
+    let mut d = Document::default();
+    other.bake_to_document(&mut d).unwrap();
+    g.set_input(id, "nx", V::Int(4)).unwrap();
+    g.bake_to_document(&mut d).unwrap();
+    g.set_input(id, "nx", V::Int(0)).unwrap();
+    let r = g.bake_to_document(&mut d).unwrap();
+    assert_eq!(r.removed_ids.len(), 4);
+    assert_eq!(d.elements.len(), 1);
+    assert_eq!(d.bake_manifest.entries[0].graph_id, "Other")
+}
+#[test]
+fn validation_rolls_back_elements_and_manifest() {
+    let mut g = preset_courtyard_pavilion_graph();
+    let mut d = Document::default();
+    g.bake_to_document(&mut d).unwrap();
+    let snapshot = d.clone();
+    g.set_slider(1, -1.).unwrap();
+    assert!(g.bake_to_document(&mut d).is_err());
+    assert_eq!(d.elements, snapshot.elements);
+    assert_eq!(d.bake_manifest, snapshot.bake_manifest);
+    assert_eq!(d.revision, snapshot.revision)
+}
+#[test]
+fn json_round_trip_excludes_cache() {
+    let g = preset_courtyard_pavilion_graph();
+    let first = g.evaluate().unwrap();
+    let json = g.to_json().unwrap();
+    assert!(!json.contains("cache"));
+    let loaded = NodeGraph::from_json(&json).unwrap();
+    let second = loaded.evaluate().unwrap();
+    assert_eq!(first.outputs, second.outputs);
+    assert_eq!(second.stats.cached_nodes, 0)
+}
+#[test]
+fn concave_extrusion_is_a_bakeable_direct_solid() {
+    let mut g = NodeGraph::new("Solid");
+    let id = g.add_node(ExtrudeSolidNode);
+    let profile = vec![
+        (0., 0.),
+        (200., 0.),
+        (200., 100.),
+        (100., 100.),
+        (100., 200.),
+        (0., 200.),
+    ];
+    g.set_input(
+        id,
+        "curve",
+        V::Polyline(profile.into_iter().map(Vec2d::from).collect()),
+    )
+    .unwrap();
+    g.set_input(id, "height", V::Number(120.)).unwrap();
+    let mut d = Document::default();
+    g.bake_to_document(&mut d).unwrap();
+    let BimElement::DirectSolid { id, mesh, .. } = &d.elements[&1] else {
+        panic!()
+    };
+    assert_eq!(*id, mesh.element_id);
+    assert_eq!(mesh.faces.len(), 8);
+    assert!((mesh.volume_mm3() - 3600000.).abs() < 1e-6)
+}
+#[test]
+fn typed_inputs_and_lists_flow_into_columns() {
+    let mut graph = NodeGraph::new("Grid");
+    let point = graph.add_node(Point2D);
+    let array = graph.add_node(PolarArray);
+    let post = graph.add_node(ColumnGridNode);
+    graph.set_input(point, "x", V::Number(1200.)).unwrap();
+    graph.set_input(array, "count", V::Int(6)).unwrap();
+    graph.connect(point, array, "origin").unwrap();
+    graph.connect(array, post, "origin").unwrap();
+    let mut d = Document::default();
+    graph.bake_to_document(&mut d).unwrap();
+    assert_eq!(d.elements.len(), 6);
+    graph.set_input(point, "x", V::Bool(false)).unwrap();
+    assert!(matches!(graph.evaluate(), Err(GraphError::Input(_))));
+}
+#[test]
+fn story_repeater_creates_missing_levels_in_same_undo_step() {
+    let mut g = NodeGraph::new("Floors");
+    let wall = g.add_node(WallNode);
+    let repeat = g.add_node(StoryRepeaterNode);
+    g.connect(wall, repeat, "element").unwrap();
+    g.set_input(repeat, "count", V::Int(2)).unwrap();
+    let mut doc = Document::default();
+    assert_eq!(g.bake_to_document(&mut doc).unwrap().added_ids.len(), 3);
+    assert_eq!(doc.story_elevation(3), 6600.);
+    assert!(matches!(
+        doc.elements[&3],
+        BimElement::Wall { story_id: 3, .. }
+    ));
+    assert_eq!(g.bake_to_document(&mut doc).unwrap().revision, 1);
+    doc.undo().unwrap();
+    assert_eq!(doc.stories.len(), 1);
+    assert!(doc.elements.is_empty())
+}
+#[test]
+fn failed_bake_does_not_cascade_into_a_manual_opening() {
+    let mut g = NodeGraph::new("Walls");
+    let wall = g.add_node(WallNode);
+    let mut d = Document::default();
+    g.bake_to_document(&mut d).unwrap();
+    d.apply_op(Op::AddElement {
+        element: BimElement::Opening {
+            id: 2,
+            name: "Manual".into(),
+            host_wall_id: 1,
+            opening_kind: OpeningKind::Door,
+            offset_along_mm: 1500.,
+            width_mm: 900.,
+            height_mm: 2100.,
+            sill_height_mm: 0.,
+            swing_positive: true,
+        },
+    })
+    .unwrap();
+    g.nodes.remove(&wall);
+    assert!(matches!(
+        g.bake_to_document(&mut d),
+        Err(GraphError::Conflict(_))
+    ));
+    assert_eq!(d.elements.len(), 2);
+    assert_eq!(d.revision, 2)
+}
