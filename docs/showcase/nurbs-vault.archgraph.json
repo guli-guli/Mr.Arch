@@ -1,0 +1,200 @@
+{
+  "graph_id": "mist-water-court-vault",
+  "name": "Water Court · Timber Vault",
+  "nodes": {
+    "1": {
+      "kind": "NumberSlider",
+      "inputs": {
+        "value": {
+          "Number": 3300.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "2": {
+      "kind": "NumberSlider",
+      "inputs": {
+        "value": {
+          "Number": 1050.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "3": {
+      "kind": "Rect2D",
+      "inputs": {
+        "depth": {
+          "Number": 10200.0
+        },
+        "origin": {
+          "Vec2": [
+            -650.0,
+            -600.0
+          ]
+        },
+        "width": {
+          "Number": 15300.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "4": {
+      "kind": "Rect2D",
+      "inputs": {
+        "depth": {
+          "Number": 3800.0
+        },
+        "origin": {
+          "Vec2": [
+            4500.0,
+            2600.0
+          ]
+        },
+        "width": {
+          "Number": 5000.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "5": {
+      "kind": "SlabNode",
+      "inputs": {
+        "material": {
+          "Text": "Honed limestone"
+        },
+        "name": {
+          "Text": "Water court terrace"
+        },
+        "thickness": {
+          "Number": 280.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "6": {
+      "kind": "ColumnGridNode",
+      "inputs": {
+        "circular": {
+          "Bool": true
+        },
+        "dx": {
+          "Number": 3150.0
+        },
+        "dy": {
+          "Number": 8700.0
+        },
+        "material": {
+          "Text": "Western red cedar"
+        },
+        "name": {
+          "Text": "Cedar"
+        },
+        "nx": {
+          "Int": 5
+        },
+        "ny": {
+          "Int": 2
+        },
+        "origin": {
+          "Vec2": [
+            700.0,
+            150.0
+          ]
+        },
+        "width": {
+          "Number": 300.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "7": {
+      "kind": "NurbsVaultRoofNode",
+      "inputs": {
+        "depth": {
+          "Number": 9000.0
+        },
+        "material": {
+          "Text": "Laminated cedar"
+        },
+        "name": {
+          "Text": "Water court vault"
+        },
+        "rise": {
+          "Number": 1800.0
+        },
+        "thickness": {
+          "Number": 150.0
+        },
+        "width": {
+          "Number": 14000.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "8": {
+      "kind": "RoomNode",
+      "inputs": {
+        "curve": {
+          "Polyline": [
+            [
+              450.0,
+              550.0
+            ],
+            [
+              4100.0,
+              550.0
+            ],
+            [
+              4100.0,
+              8450.0
+            ],
+            [
+              450.0,
+              8450.0
+            ]
+          ]
+        },
+        "name": {
+          "Text": "Tea gallery"
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    }
+  },
+  "edges": [
+    {
+      "from": 3,
+      "to": 5,
+      "input": "curve"
+    },
+    {
+      "from": 4,
+      "to": 5,
+      "input": "holes"
+    },
+    {
+      "from": 1,
+      "to": 6,
+      "input": "height"
+    },
+    {
+      "from": 1,
+      "to": 7,
+      "input": "base"
+    },
+    {
+      "from": 2,
+      "to": 7,
+      "input": "crown"
+    }
+  ],
+  "baked": {}
+}

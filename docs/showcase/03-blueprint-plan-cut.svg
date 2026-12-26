@@ -3695,6 +3695,8 @@
     <line x1="886.89" y1="223.46" x2="886.89" y2="307.34" stroke="#FFD166" stroke-width="2.50"/>
     <line x1="886.89" y1="307.34" x2="888.30" y2="307.34" stroke="#FFD166" stroke-width="2.50"/>
   </g>
+  <g id="isocurves" fill="none" stroke-linecap="round" opacity="0.54" clip-path="url(#content-clip)">
+  </g>
   <g id="creases" fill="none" stroke-linecap="round" clip-path="url(#content-clip)">
   </g>
   <g id="silhouettes" fill="none" stroke-linecap="round" clip-path="url(#content-clip)">

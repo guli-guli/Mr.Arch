@@ -578,8 +578,13 @@ impl ProjectState {
         })();
 
         if let Err(err) = res {
-            let _ = file.set_len(prev_len);
-            let _ = file.sync_data();
+            // Drop the append-only handle first: on Windows, SetEndOfFile fails with
+            // ERROR_ACCESS_DENIED on FILE_APPEND_DATA handles without FILE_WRITE_DATA.
+            drop(file);
+            if let Ok(trunc_file) = OpenOptions::new().write(true).open(log_path) {
+                let _ = trunc_file.set_len(prev_len);
+                let _ = trunc_file.sync_data();
+            }
             return Err(TeamworkError::Io(err));
         }
         Ok(())
@@ -669,6 +674,7 @@ impl ProjectState {
         let ptr_path = Self::commit_pointer_path(&dir);
 
         let mut generation = 0u64;
+        let mut committed_rev: Option<u64> = None;
         let (mut doc, mut reservations) = if ptr_path.is_file() {
             let ptr_bytes = fs::read(&ptr_path)?;
             let ptr: CommitPointer = serde_json::from_slice(&ptr_bytes).map_err(|e| {
@@ -678,6 +684,7 @@ impl ProjectState {
                 ))
             })?;
             generation = ptr.generation;
+            committed_rev = Some(ptr.revision);
             let gen_snap = dir.join(&ptr.snapshot_file);
             let chosen_snap = if gen_snap.is_file() {
                 gen_snap
@@ -714,7 +721,23 @@ impl ProjectState {
         };
 
         let log_path = Self::changelog_path(&dir);
-        let (changelog, truncated_tail) = Self::read_and_recover_changelog(&log_path)?;
+        let (mut changelog, mut truncated_tail) = Self::read_and_recover_changelog(&log_path)?;
+
+        // When `.teamwork-commit.json` exists, it is the authoritative commit boundary:
+        // prune any uncommitted staged WAL entries past `ptr.revision`.
+        if let Some(max_rev) = committed_rev {
+            if changelog.iter().any(|e| e.revision > max_rev) {
+                changelog.retain(|e| e.revision <= max_rev);
+                let mut rewritten = Vec::new();
+                for entry in &changelog {
+                    let mut line = serde_json::to_vec(entry)?;
+                    line.push(b'\n');
+                    rewritten.extend_from_slice(&line);
+                }
+                write_atomic_bytes(&log_path, &rewritten)?;
+                truncated_tail = true;
+            }
+        }
 
         if let Some(first) = changelog.first() {
             let last = changelog.last().unwrap();

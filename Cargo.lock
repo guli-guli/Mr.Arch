@@ -1639,6 +1639,7 @@ dependencies = [
  "mrarch-graph",
  "mrarch-kernel",
  "mrarch-render",
+ "mrarch-server",
  "rfd",
  "serde",
  "serde_json",
@@ -1652,8 +1653,10 @@ dependencies = [
  "mrarch-core",
  "mrarch-dwg",
  "mrarch-graph",
+ "mrarch-ifc",
  "mrarch-kernel",
  "mrarch-render",
+ "mrarch-server",
  "serde_json",
 ]
 

@@ -815,5 +815,7 @@
   "next_element_id": 30,
   "next_story_id": 2,
   "revision": 2,
-  "writer_nonce": 1
+  "writer_nonce": 1,
+  "reservations": {},
+  "teamwork_project_id": null
 }
