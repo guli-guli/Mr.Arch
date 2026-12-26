@@ -14,6 +14,7 @@ impl PortValue {
             Self::Number(x) => x.is_finite(),
             Self::Vec2(p) => p.is_finite(),
             Self::Vec3(p) => p.is_finite(),
+            Self::NurbsCurve(c) => nurbs_data::valid_curve(c),
             Self::Polyline(p) => p.iter().all(|q| q.is_finite()),
             Self::List(l) => l.iter().all(Self::finite),
             Self::Element(e) => finite_element(e),
@@ -136,12 +137,6 @@ fn finite_element(e: &BimElement) -> bool {
         }
         Room { boundary, .. } => boundary.iter().all(|p| p.is_finite()),
         DirectSolid { mesh, .. } => finite_mesh(mesh),
-        NurbsSurface { surface, .. } => {
-            surface.thickness_mm.is_finite()
-                && surface.control_grid.iter().flatten().all(|p| p.is_finite())
-                && surface.weight_grid.iter().flatten().all(|w| w.is_finite())
-                && surface.knots_u.iter().all(|k| k.is_finite())
-                && surface.knots_v.iter().all(|k| k.is_finite())
-        }
+        NurbsSurface { surface, .. } => nurbs_data::valid_surface(surface),
     }
 }

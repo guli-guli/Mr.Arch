@@ -15,6 +15,15 @@ const LAYERS: [(&str, f64, i32); 12] = [
     ("A-ANNO-DIMS", 0.18, 3),
     ("A-ANNO-ROOM", 0.13, 7),
 ];
+const SHEET_LAYERS: [(&str, f64, i32); 7] = [
+    ("A-SECTION", 0.18, 7),
+    ("A-MARK", 0.30, 7),
+    ("A-BUBBLE", 0.20, 7),
+    ("A-NOTE", 0.18, 7),
+    ("A-ISO", 0.13, 7),
+    ("A-FRAME", 0.25, 7),
+    ("A-TITLE", 0.25, 7),
+];
 fn escape(s: &str) -> String {
     let mut text = String::new();
     for c in s.encode_utf16() {
@@ -33,6 +42,7 @@ fn escape(s: &str) -> String {
 struct Dxf {
     out: String,
     next: u64,
+    paper: bool,
 }
 impl Dxf {
     fn pair(&mut self, k: i32, v: impl std::fmt::Display) {
@@ -91,7 +101,9 @@ impl Dxf {
         self.pair(100, "AcDbEntity");
         self.pair(
             8,
-            if LAYERS.iter().any(|(name, ..)| *name == layer) {
+            if LAYERS.iter().any(|(name, ..)| *name == layer)
+                || self.paper && SHEET_LAYERS.iter().any(|(name, ..)| *name == layer)
+            {
                 layer
             } else {
                 "0"
@@ -108,9 +120,13 @@ impl Dxf {
 /// R2000 ASCII. Model space is world-aligned at elevation zero, in millimeters.
 /// The returned string is LF-delimited, including a final newline after EOF.
 pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
+    write_drawing(drawing, None)
+}
+pub(super) fn write_drawing(drawing: &PlanDrawing2D, paper: Option<(f64, f64)>) -> String {
     let mut w = Dxf {
         out: String::new(),
         next: 0x31,
+        paper: paper.is_some(),
     };
     w.section("CLASSES");
     w.pair(0, "ENDSEC");
@@ -121,6 +137,15 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
         w.pair(3, name);
         w.pair(72, 65);
         if name == "DASHED" {
+            if paper.is_some() {
+                w.pair(73, 4);
+                w.pair(40, 7.6);
+                for dash in [5., -1., 0.6, -1.] {
+                    w.pair(49, dash);
+                    w.pair(74, 0)
+                }
+                continue;
+            }
             w.pair(73, 2);
             w.pair(40, 300.);
             for dash in [200., -100.] {
@@ -133,13 +158,18 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
         }
     }
     w.pair(0, "ENDTAB");
-    let table = w.table("LAYER", LAYERS.len());
-    for (layer, weight, color) in LAYERS {
+    let extra = if paper.is_some() {
+        &SHEET_LAYERS[..]
+    } else {
+        &[]
+    };
+    let table = w.table("LAYER", LAYERS.len() + extra.len());
+    for &(layer, weight, color) in LAYERS.iter().chain(extra) {
         w.symbol("LAYER", table, "AcDbLayerTableRecord", layer);
         w.pair(62, color);
         w.pair(
             6,
-            if layer == "A-GRID" {
+            if layer == "A-GRID" || layer == "A-SECTION" {
                 "DASHED"
             } else {
                 "CONTINUOUS"
@@ -197,11 +227,45 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
     let mut extents: Option<(Vec2d, Vec2d)> = None;
     let mut add =
         |p: Vec2d| extents = Some(extents.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
-    for line in &drawing.polylines {
-        let mut p = line.points.as_slice();
-        if p.len() > 2 && p.first() == p.last() {
-            p = &p[..p.len() - 1]
+    if paper.is_some() {
+        for group in sheet::cut_groups(drawing) {
+            w.entity("HATCH", model, &group[0].layer, "AcDbHatch");
+            w.point(10, Vec2d::ZERO);
+            w.pair(210, 0);
+            w.pair(220, 0);
+            w.pair(230, 1);
+            w.pair(2, "SOLID");
+            w.pair(70, 1);
+            w.pair(71, 0);
+            w.pair(91, group.len());
+            for (i, line) in group.into_iter().enumerate() {
+                let p = sheet::ring(line);
+                w.pair(92, if i == 0 { 3 } else { 2 });
+                w.pair(72, 0);
+                w.pair(73, 1);
+                w.pair(93, p.len());
+                for v in p {
+                    w.pair(10, v.x);
+                    w.pair(20, v.y)
+                }
+                w.pair(97, 0);
+            }
+            w.pair(75, 0);
+            w.pair(76, 1);
+            w.pair(98, 0);
         }
+    }
+    let strokes = if paper.is_some() {
+        sheet::strokes(drawing)
+    } else {
+        drawing
+            .polylines
+            .iter()
+            .map(std::borrow::Cow::Borrowed)
+            .collect()
+    };
+    for line in strokes {
+        let p = sheet::ring(&line);
         if p.len() < 2 || p.iter().any(|p| !p.is_finite()) {
             continue;
         }
@@ -228,25 +292,27 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
         }
     }
     for a in &drawing.arcs {
-        if !a.center.is_finite()
-            || ![a.radius, a.start_deg, a.end_deg]
-                .iter()
-                .all(|x| x.is_finite())
-            || a.radius <= 0.
-        {
+        let Some(sweep) = sheet::sweep(a) else {
             continue;
-        }
-        w.entity("ARC", model, &a.layer, "AcDbCircle");
+        };
+        w.entity(
+            if sweep == 360. { "CIRCLE" } else { "ARC" },
+            model,
+            &a.layer,
+            "AcDbCircle",
+        );
         w.point(10, a.center);
         w.pair(40, a.radius);
-        w.pair(100, "AcDbArc");
-        w.pair(50, a.start_deg);
-        w.pair(51, a.end_deg);
+        if sweep != 360. {
+            w.pair(100, "AcDbArc");
+            w.pair(50, a.start_deg);
+            w.pair(51, a.end_deg);
+        }
         add(a.center - Vec2d::splat(a.radius));
         add(a.center + Vec2d::splat(a.radius));
     }
     for c in &drawing.circles {
-        if !c.center.is_finite() || !c.radius.is_finite() || c.radius <= 0. {
+        if !sheet::valid_circle(c.center, c.radius) {
             continue;
         }
         w.entity("CIRCLE", model, &c.layer, "AcDbCircle");
@@ -256,11 +322,7 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
         add(c.center + Vec2d::splat(c.radius));
     }
     for t in &drawing.texts {
-        if !t.position.is_finite()
-            || !t.rotation_deg.is_finite()
-            || !t.height.is_finite()
-            || t.height <= 0.
-        {
+        if !sheet::valid_text(t) {
             continue;
         }
         w.entity("TEXT", model, &t.layer, "AcDbText");
@@ -298,6 +360,7 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
     let mut header = Dxf {
         out: String::new(),
         next: 0,
+        paper: paper.is_some(),
     };
     header.section("HEADER");
     header.pair(9, "$ACADVER");
@@ -310,6 +373,15 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
     header.pair(70, 4);
     header.pair(9, "$MEASUREMENT");
     header.pair(70, 1);
+    if let Some((width, height)) = paper {
+        extents = Some((Vec2d::ZERO, Vec2d::new(width, height)));
+        header.pair(9, "$LIMMIN");
+        header.pair(10, 0);
+        header.pair(20, 0);
+        header.pair(9, "$LIMMAX");
+        header.pair(10, width);
+        header.pair(20, height);
+    }
     if let Some((lo, hi)) = extents {
         header.pair(9, "$EXTMIN");
         header.point(10, lo);

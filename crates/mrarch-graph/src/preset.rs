@@ -125,3 +125,83 @@ pub fn preset_courtyard_pavilion_graph() -> NodeGraph {
     g.connect(tea, room, "curve").unwrap();
     g
 }
+
+/// A 14 m timber canopy with a lifted crown over a recessed water court.
+/// The eave slider drives the bearing height and both cedar colonnades.
+pub fn preset_nurbs_vault_pavilion_graph() -> NodeGraph {
+    let mut g = NodeGraph::new("Water Court · Timber Vault");
+    g.graph_id = "mist-water-court-vault".into();
+    let eave = node(&mut g, NumberSlider, vec![("value", N(3300.))]);
+    let crown = node(&mut g, NumberSlider, vec![("value", N(1050.))]);
+    let deck = node(
+        &mut g,
+        Rect2D,
+        vec![
+            ("origin", P(Vec2d::new(-650., -600.))),
+            ("width", N(15300.)),
+            ("depth", N(10200.)),
+        ],
+    );
+    let pool = node(
+        &mut g,
+        Rect2D,
+        vec![
+            ("origin", P(Vec2d::new(4500., 2600.))),
+            ("width", N(5000.)),
+            ("depth", N(3800.)),
+        ],
+    );
+    let terrace = node(
+        &mut g,
+        SlabNode,
+        vec![
+            ("name", T("Water court terrace".into())),
+            ("material", T("Honed limestone".into())),
+            ("thickness", N(280.)),
+        ],
+    );
+    g.connect(deck, terrace, "curve").unwrap();
+    g.connect(pool, terrace, "holes").unwrap();
+    let grid = node(
+        &mut g,
+        ColumnGridNode,
+        vec![
+            ("origin", P(Vec2d::new(700., 150.))),
+            ("nx", I(5)),
+            ("ny", I(2)),
+            ("dx", N(3150.)),
+            ("dy", N(8700.)),
+            ("width", N(300.)),
+            ("circular", PortValue::Bool(true)),
+            ("name", T("Cedar".into())),
+            ("material", T("Western red cedar".into())),
+        ],
+    );
+    let shell = node(
+        &mut g,
+        NurbsVaultRoofNode,
+        vec![
+            ("width", N(14000.)),
+            ("depth", N(9000.)),
+            ("rise", N(1800.)),
+            ("thickness", N(150.)),
+            ("material", T("Laminated cedar".into())),
+            ("name", T("Water court vault".into())),
+        ],
+    );
+    g.connect(eave, grid, "height").unwrap();
+    g.connect(eave, shell, "base").unwrap();
+    g.connect(crown, shell, "crown").unwrap();
+    node(
+        &mut g,
+        RoomNode,
+        vec![
+            ("name", T("Tea gallery".into())),
+            (
+                "curve",
+                PortValue::Polyline(Document::rect_loop(450., 550., 3650., 7900.)),
+            ),
+        ],
+    );
+    g
+}

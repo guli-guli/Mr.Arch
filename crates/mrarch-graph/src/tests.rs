@@ -492,3 +492,112 @@ fn repeated_direct_element_keeps_explicit_spacing_and_validates_nested_mesh() {
     assert_eq!(*story_id, 2);
     assert_eq!(mesh.bbox().unwrap().min.z, 5100.);
 }
+
+#[test]
+fn vault_bakes_without_warnings_and_updates_in_place() {
+    let mut g = preset_nurbs_vault_pavilion_graph();
+    let mut doc = Document::default();
+    let report = g.bake_to_document(&mut doc).unwrap();
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.added_ids.len(), 13);
+    let (&id, BimElement::NurbsSurface { surface, .. }) = doc
+        .elements
+        .iter()
+        .find(|(_, e)| matches!(e, BimElement::NurbsSurface { .. }))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(surface.is_valid_shape() && surface.thickness_mm > 0.);
+    assert!(surface.weight_grid.iter().flatten().any(|w| *w < 1.));
+    assert!(surface.control_grid[2][6].z > surface.control_grid[2][0].z);
+    assert!(g.bake_to_document(&mut doc).unwrap().added_ids.is_empty());
+    g.set_slider(2, 1300.).unwrap();
+    assert_eq!(g.bake_to_document(&mut doc).unwrap().modified_ids, vec![id]);
+}
+#[test]
+fn circle_list_laces_into_loft_and_roundtrips() {
+    let mut g = NodeGraph::new("rings");
+    let c = g.add_node(NodeKind::NurbsCircleNode);
+    g.set_input(
+        c,
+        "center",
+        PortValue::List(vec![
+            PortValue::Vec3(Vec3d::ZERO),
+            PortValue::Vec3(Vec3d::Z * 3000.),
+        ]),
+    )
+    .unwrap();
+    let loft = g.add_node(NodeKind::NurbsLoftNode);
+    g.connect(c, loft, "curves").unwrap();
+    let g = NodeGraph::from_json(&g.to_json().unwrap()).unwrap();
+    let mut doc = Document::default();
+    assert_eq!(g.bake_to_document(&mut doc).unwrap().added_ids.len(), 1);
+    assert!(
+        matches!(&doc.elements[&1],BimElement::NurbsSurface{surface,..} if surface.control_grid.len()==9)
+    );
+}
+#[test]
+fn arc_and_interpolation_are_curve_values() {
+    let mut g = NodeGraph::new("profiles");
+    let arc = g.add_node(NodeKind::NurbsArcNode);
+    let curve = g.add_node(NodeKind::NurbsInterpCrvNode);
+    g.set_input(
+        curve,
+        "points",
+        PortValue::List(
+            [Vec3d::X, Vec3d::ZERO, Vec3d::Y]
+                .map(PortValue::Vec3)
+                .to_vec(),
+        ),
+    )
+    .unwrap();
+    let ev = g.evaluate().unwrap();
+    for (id, degree) in [(arc, 2), (curve, 3)] {
+        assert!(matches!(&ev.outputs[&id],PortValue::NurbsCurve(c) if c.degree==degree))
+    }
+    g.set_input(arc, "radius", PortValue::Number(-2.)).unwrap();
+    assert!(g.evaluate().is_err());
+}
+
+#[test]
+fn vault_drag_crosses_initial_value_and_remains_one_undo_step() {
+    let mut g = preset_nurbs_vault_pavilion_graph();
+    let mut doc = Document::default();
+    g.bake_to_document(&mut doc).unwrap();
+    let initial = doc.elements.clone();
+    for e in initial.values() {
+        if let BimElement::Column {
+            center, width_mm, ..
+        } = e
+        {
+            assert!(center.y >= width_mm / 2. && center.y + width_mm / 2. <= 9000.);
+        }
+    }
+    g.set_slider(1, 3500.).unwrap();
+    g.bake_to_document(&mut doc).unwrap();
+    for h in [3600., 3300., 3400.] {
+        g.set_slider(1, h).unwrap();
+        let rev = doc.revision;
+        g.amend_bake_to_document(&mut doc, rev).unwrap();
+        assert_eq!(doc.elements == initial, h == 3300.);
+    }
+    let final_state = doc.elements.clone();
+    doc.undo().unwrap();
+    assert_eq!(doc.elements, initial);
+    doc.redo().unwrap();
+    assert_eq!(doc.elements, final_state);
+}
+
+#[test]
+fn empty_nurbs_aggregates_absorb_inputs() {
+    let mut g = NodeGraph::new("empty");
+    let c = g.add_node(NurbsInterpCrvNode);
+    g.set_input(c, "points", V::List(vec![])).unwrap();
+    let loft = g.add_node(NurbsLoftNode);
+    g.connect(c, loft, "curves").unwrap();
+    let result = g.evaluate().unwrap();
+    for id in [c, loft] {
+        assert_eq!(result.outputs[&id], V::List(vec![]));
+    }
+}

@@ -26,9 +26,13 @@ use std::{
     path::Path,
 };
 mod nodes;
+// Keep the DAG independent of the tessellator and its triangulation dependency.
+// These pure core-data constructors are compiled by both workspace crates.
+#[path = "../../mrarch-kernel/src/nurbs_data.rs"]
+mod nurbs_data;
 mod preset;
 mod validation;
-pub use preset::preset_courtyard_pavilion_graph;
+pub use preset::{preset_courtyard_pavilion_graph, preset_nurbs_vault_pavilion_graph};
 
 pub type NodeId = u64;
 pub type Inputs = BTreeMap<String, PortValue>;
@@ -42,6 +46,7 @@ pub enum PortValue {
     Vec2(Vec2d),
     Vec3(Vec3d),
     Polyline(Vec<Vec2d>),
+    NurbsCurve(NurbsCurveData),
     Element(BimElement),
     Mesh(BodyMesh),
     List(Vec<PortValue>),
@@ -74,6 +79,16 @@ pub enum NodeKind {
     StoryRepeaterNode,
     AreaMeasureNode,
     RoomNode,
+    /// center, normal, radius -> NurbsCurve
+    NurbsCircleNode,
+    /// center, normal, start_dir, radius, sweep_rad -> NurbsCurve
+    NurbsArcNode,
+    /// points (list of Vec3) -> NurbsCurve
+    NurbsInterpCrvNode,
+    /// curves (list of NurbsCurve), thickness -> BIM surface
+    NurbsLoftNode,
+    /// origin, width, depth, base, rise, crown, thickness -> timber shell
+    NurbsVaultRoofNode,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
@@ -585,12 +600,10 @@ impl NodeGraph {
         }
         stale.sort_by_key(|e| !matches!(e, BimElement::Opening { .. }));
         ops.extend(stale.into_iter().map(|e| Op::RemoveElement { id: e.id() }));
-        let report = if ops.is_empty() {
-            if amend_base.is_some() {
-                doc.undo()?
-            } else {
-                doc.build_report(vec![], vec![], vec![])
-            }
+        // An empty amendment still replaces the drag transaction. Undoing
+        // here would pop its base snapshot and invalidate the next tick.
+        let report = if ops.is_empty() && amend_base.is_none() {
+            doc.build_report(vec![], vec![], vec![])
         } else {
             let op = Op::Batch { ops };
             let result = if amend_base.is_some() {

@@ -658,3 +658,390 @@ fn concave_gable_has_two_disconnected_north_slopes_and_one_south_slope() {
     }]);
     assert_eq!(m[0].faces.iter().filter(|f| f.normal.z > EPS).count(), 3);
 }
+
+mod nurbs_checks {
+    use super::*;
+    use std::f64::consts::{PI, TAU};
+    fn circle() -> NurbsCurve3d {
+        NurbsCurve3d::circle(Vec3d::ZERO, Vec3d::Z, 2500.).unwrap()
+    }
+    fn line(z: f64) -> NurbsCurve3d {
+        NurbsCurve3d::line(Vec3d::Z * z, Vec3d::X * 2000. + Vec3d::Z * z).unwrap()
+    }
+    #[test]
+    fn tilted_circle_is_exact() {
+        let o = Vec3d::new(174., -802., 1100.);
+        let n = Vec3d::new(1., 2., 3.).normalize();
+        let c = NurbsCurve3d::circle(o, n, 6000.).unwrap();
+        assert_eq!(c.data().control_points.len(), 9);
+        assert_eq!(c.data().degree, 2);
+        for i in 0..=10000 {
+            let p = c.eval(i as f64 / 10000.) - o;
+            assert!((p.length() - 6000.).abs() < 1e-11);
+            assert!(p.dot(n).abs() < 1e-11);
+        }
+    }
+    #[test]
+    fn clamped_endpoints_and_invalid_inputs() {
+        let c = line(5.);
+        assert_eq!(c.eval(-1.), c.eval(0.));
+        assert_eq!(c.eval(3.), c.eval(1.));
+        let mut d = c.into_data();
+        d.weights[1] = 0.;
+        assert!(NurbsCurve3d::new(d.clone()).is_err());
+        d.weights[1] = 1.;
+        d.knots[2] = -1.;
+        assert!(NurbsCurve3d::new(d).is_err());
+        assert!(NurbsCurve3d::arc_3pt(Vec3d::ZERO, Vec3d::X, Vec3d::X * 2.).is_err());
+    }
+    #[test]
+    fn rational_derivatives_match_differences() {
+        let c = circle();
+        let h = 1e-6;
+        for u in [0.031, 0.324, 0.547, 0.812] {
+            assert!(
+                c.deriv1(u)
+                    .distance((c.eval(u + h) - c.eval(u - h)) / (2. * h))
+                    < 1e-5
+            );
+            assert!(
+                c.deriv2(u)
+                    .distance((c.deriv1(u + h) - c.deriv1(u - h)) / (2. * h))
+                    < 1e-4
+            );
+            assert!((c.tangent(u).length() - 1.).abs() < 1e-12);
+            assert!((c.curvature(u) - 1. / 2500.).abs() < 1e-14);
+        }
+    }
+    #[test]
+    fn length_integrates_over_spans() {
+        assert!((circle().arc_length(-1., 2.) - 2500. * TAU).abs() < 1e-9);
+        assert!((circle().arc_length(0.75, 0.25) - 2500. * PI).abs() < 1e-9);
+    }
+    #[test]
+    fn boehm_repeated_insertion_preserves_locus() {
+        let c = circle();
+        let b = c.insert_knot(0.33).unwrap().insert_knot(0.33).unwrap();
+        assert!(b.insert_knot(0.33).is_err());
+        for i in 0..=300 {
+            let t = i as f64 / 300.;
+            assert!(b.eval(t).distance(c.eval(t)) < 1e-10)
+        }
+    }
+    #[test]
+    fn closest_point_checks_multiple_spans_and_endpoints() {
+        let (u, p, d) = circle().closest_point(Vec3d::new(-1800., -2400., 0.));
+        assert!((0.5..0.75).contains(&u));
+        assert!(p.distance(Vec3d::new(-1500., -2000., 0.)) < 1e-8);
+        assert!((d - 500.).abs() < 1e-9);
+        assert_eq!(line(0.).closest_point(Vec3d::NEG_X).0, 0.);
+    }
+    #[test]
+    fn plane_crossing_seam_and_tangent() {
+        let c = circle();
+        assert_eq!(c.intersect_plane(&Plane3d::vertical_y_at(0.)).len(), 2);
+        let n = Vec3d::new(3., 4., 0.).normalize();
+        let hits = c.intersect_plane(&Plane3d::new(n * 2500., n).unwrap());
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.distance(n * 2500.) < 1e-6);
+    }
+    #[test]
+    fn adaptive_segments_respect_sagitta() {
+        let c = circle();
+        let pts = c.tessellate_adaptive(0.5);
+        assert!(pts.len() > c.tessellate_adaptive(5.).len());
+        for pair in pts.windows(2) {
+            assert!(2500. - pair[0].midpoint(pair[1]).length() <= 0.5)
+        }
+    }
+    #[test]
+    fn three_point_major_arc_and_ellipse() {
+        let c = NurbsCurve3d::arc_3pt(Vec3d::X, Vec3d::NEG_X, Vec3d::Y).unwrap();
+        assert!((c.arc_length(0., 1.) - 1.5 * PI).abs() < 1e-10);
+        assert!(c.eval(1.).distance(Vec3d::Y) < 1e-10);
+        let e = NurbsCurve3d::ellipse(Vec3d::ZERO, Vec3d::X * 4., Vec3d::Y * 2.).unwrap();
+        let p = e.eval(0.61);
+        assert!((p.x.powi(2) / 16. + p.y.powi(2) / 4. - 1.).abs() < 1e-12)
+    }
+    #[test]
+    fn natural_cubic_interpolates_every_station() {
+        let pts = [Vec3d::ZERO, Vec3d::X, Vec3d::Y, Vec3d::Z, Vec3d::ONE];
+        let c = NurbsCurve3d::cubic_interpolate(pts).unwrap();
+        for (i, p) in pts.iter().enumerate() {
+            assert!(c.eval(i as f64 / 4.).distance(*p) < 1e-12)
+        }
+        assert!(c.deriv2(0.).length() < 1e-10)
+    }
+    #[test]
+    fn loft_passes_through_middle_section() {
+        let s = NurbsSurface3d::loft([line(0.), line(120.), line(500.)], 0.).unwrap();
+        assert!(s.eval(0.25, 0.5).distance(Vec3d::new(500., 0., 120.)) < 1e-10);
+        assert!(s.normal(0.7, 0.6).distance(Vec3d::NEG_Y) < 1e-10);
+    }
+    #[test]
+    fn sweep_preserves_rational_isocurves() {
+        let rail = NurbsCurve3d::line(Vec3d::Z, Vec3d::Z * 1001.).unwrap();
+        let s = NurbsSurface3d::sweep1(&rail, &circle(), 0.).unwrap();
+        let (u, v) = (0.31, 0.58);
+        let p = s.eval(u, v);
+        assert!(s.extract_isocurve_u(u).eval(v).distance(p) < 1e-10);
+        assert!(s.extract_isocurve_v(v).eval(u).distance(p) < 1e-10);
+        assert!(s.normal(u, v).distance(circle().eval(u).normalize()) < 1e-12);
+        assert!((s.partials(u, v).1.z - 1000.).abs() < 1e-10);
+    }
+    #[test]
+    fn revolve_has_analytical_normals_and_no_seam_rim() {
+        let p = NurbsCurve3d::line(Vec3d::X * 5. + Vec3d::Z * 8., Vec3d::X * 5.).unwrap();
+        let s = NurbsSurface3d::revolve(&p, Vec3d::ZERO, Vec3d::Z, TAU, 1.).unwrap();
+        assert!(s.normal(0.4, 0.25).distance(Vec3d::Y) < 1e-10);
+        let m = s.to_body_mesh(1, "rim", [255; 4], 3, 8).unwrap();
+        assert!((m.volume_mm3() - 88. * PI).abs() < 1.);
+        let mut seam = false;
+        for e in &m.edges {
+            assert_ne!(e.kind, EdgeKind::Boundary);
+            if (e.a.z - e.b.z).abs() < 1e-7 {
+                continue;
+            }
+            if e.kind == EdgeKind::SharpCrease {
+                let (a, b) = (e.normal_a.unwrap(), e.normal_b.unwrap());
+                assert!(a.dot(b) > 0.85);
+                if e.a.x > 4.99 && e.a.y.abs() < 1e-8 {
+                    assert!(a.y * b.y < 0.);
+                    seam = true;
+                }
+            }
+        }
+        assert!(seam);
+        assert!(m.edges.iter().any(|e| e.kind == EdgeKind::Isocurve
+            && e.a.x == 5.
+            && e.b.x == 5.
+            && e.normal_a.unwrap().x < -0.99));
+    }
+    #[test]
+    fn open_surface_is_not_a_solid() {
+        let s = NurbsSurface3d::extrude(&line(0.), Vec3d::Y * 500., 0.).unwrap();
+        let m = s.to_body_mesh(1, "skin", [255; 4], 2, 2).unwrap();
+        assert!(!m.is_closed_solid);
+        assert!(m.normals.iter().all(|n| *n == Vec3d::Z));
+        assert!(m.edges.iter().any(|e| e.kind == EdgeKind::Isocurve));
+    }
+    #[test]
+    fn document_shell_is_watertight_with_rims() {
+        let s = NurbsSurface3d::extrude(&line(0.), Vec3d::Y * 500., 100.).unwrap();
+        let bodies = build(vec![BimElement::NurbsSurface {
+            id: 1,
+            name: "deck".into(),
+            layer: "Roofs".into(),
+            story_id: 1,
+            material: "Cedar".into(),
+            surface: s.into_data(),
+        }]);
+        let m = &bodies[0];
+        assert!((m.volume_mm3() - 1e8).abs() < 1e-4);
+        assert!(m.is_closed_solid && m.edges.iter().any(|e| e.kind == EdgeKind::SharpCrease));
+    }
+    #[test]
+    fn nonuniform_knot_domain_survives_refinement() {
+        let c = NurbsCurve3d::new(NurbsCurveData {
+            degree: 2,
+            control_points: vec![Vec3d::ZERO, Vec3d::X, Vec3d::Y, Vec3d::ONE],
+            weights: vec![1., 0.8, 1.3, 1.],
+            knots: vec![2., 2., 2., 3., 7., 7., 7.],
+        })
+        .unwrap();
+        let inserted = c.insert_knot(3.).unwrap().insert_knot(5.4).unwrap();
+        assert_eq!(c.domain(), (2., 7.));
+        for i in 0..=100 {
+            let t = 2. + i as f64 / 20.;
+            assert!(inserted.eval(t).distance(c.eval(t)) < 1e-12);
+            assert!(inserted.deriv1(t).distance(c.deriv1(t)) < 1e-12);
+        }
+        let (u, q, _) = c.closest_point(c.eval(3.8));
+        assert!((u - 3.8).abs() < 1e-9 && q.distance(c.eval(3.8)) < 1e-9);
+    }
+    #[test]
+    fn surface_refines_inflection_even_with_midpoint_on_chord() {
+        let c = NurbsCurve3d::new(NurbsCurveData {
+            degree: 3,
+            control_points: vec![
+                Vec3d::ZERO,
+                Vec3d::new(1., 0., 2.),
+                Vec3d::new(2., 0., -2.),
+                Vec3d::X * 3.,
+            ],
+            weights: vec![1.; 4],
+            knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        })
+        .unwrap();
+        let s = NurbsSurface3d::extrude(&c, Vec3d::Y, 0.).unwrap();
+        let m = s.to_body_mesh(1, "S", [255; 4], 1, 1).unwrap();
+        assert!(m.vertices.iter().any(|v| v.z > 0.5));
+        assert!(m.vertices.iter().any(|v| v.z < -0.5));
+    }
+    #[test]
+    fn reject_extreme_homogeneous_inputs_before_evaluation() {
+        let mut c = NurbsCurveData {
+            degree: 2,
+            control_points: vec![Vec3d::ZERO, Vec3d::X, Vec3d::Y],
+            weights: vec![1.; 3],
+            knots: vec![-1.5e308, -1.5e308, -0.5e308, 0.5e308, 1.5e308, 1.5e308],
+        };
+        assert!(NurbsCurve3d::new(c.clone()).is_err());
+        c.knots = nurbs_data::bezier_knots(2, 1);
+        for w in [1e-13, f64::MAX] {
+            c.weights.fill(w);
+            assert!(NurbsCurve3d::new(c.clone()).is_err());
+        }
+        c.weights.fill(1.);
+        c.control_points[1].x = 1e16;
+        assert!(NurbsCurve3d::new(c).is_err());
+        assert!(nurbs_data::interpolate(&[Vec3d::splat(f64::NAN); 2]).is_err());
+        let mut tiny = line(0.).into_data();
+        tiny.knots = vec![-1e-305, 0., 1e10, 1e10];
+        assert_eq!(NurbsCurve3d::new(tiny).unwrap().eval(5e9), Vec3d::X * 1000.);
+        let mut s = NurbsSurface3d::extrude(&circle(), Vec3d::Z, 0.)
+            .unwrap()
+            .into_data();
+        s.knots_v = vec![-1e308, 0., 1., 1e308];
+        assert!(NurbsSurface3d::new(s).is_err());
+    }
+    #[test]
+    fn loft_rejects_coincident_profiles_and_preserves_positive_sections() {
+        assert!(NurbsSurface3d::loft([circle(), circle()], 0.).is_err());
+        let profiles: Vec<_> = [10., 0.1, 10., 10.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let mut c = line(i as f64).into_data();
+                c.weights[0] = w;
+                NurbsCurve3d::new(c).unwrap()
+            })
+            .collect();
+        let s = NurbsSurface3d::loft(&profiles, 0.).unwrap();
+        assert!(s.data().weight_grid.iter().flatten().all(|w| *w > 0.));
+        for (i, c) in profiles.iter().enumerate() {
+            assert!(s.eval(0.3, i as f64 / 3.).distance(c.eval(0.3)) < 1e-9);
+        }
+    }
+    #[test]
+    fn plane_intersection_resolves_flat_inflections_and_distant_tangencies() {
+        for shift in [-1.9e-10, 1.9e-10] {
+            let c = NurbsCurve3d::new(NurbsCurveData {
+                degree: 3,
+                control_points: [-10000., 10000., -10000., 10000.]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, z)| Vec3d::new(i as f64 * 10000. / 3., 0., z + shift))
+                    .collect(),
+                weights: vec![1.; 4],
+                knots: nurbs_data::bezier_knots(3, 1),
+            })
+            .unwrap();
+            let hits = c.intersect_plane(&Plane3d::horizontal_at(0.));
+            assert_eq!(hits.len(), 1);
+            assert!((hits[0].0 - (1. - (shift / 10000.).cbrt()) * 0.5).abs() < 1e-6);
+        }
+        // This shallow extremum is inside eps but above roundoff: both
+        // sides still have a genuine crossing.
+        let shallow = NurbsCurve3d::new(NurbsCurveData {
+            degree: 2,
+            control_points: [-1., 1., -1.]
+                .into_iter()
+                .enumerate()
+                .map(|(i, z)| Vec3d::new(i as f64, 0., z + 1.9e-14))
+                .collect(),
+            weights: vec![1.; 3],
+            knots: nurbs_data::bezier_knots(2, 1),
+        })
+        .unwrap();
+        let hits = shallow.intersect_plane(&Plane3d::horizontal_at(0.));
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].0 < 0.5 && hits[1].0 > 0.5);
+        let o = Vec3d::X * 1e6;
+        let c = NurbsCurve3d::circle(o, Vec3d::Z, 2500.).unwrap();
+        let n = Vec3d::new(1., 2., 0.).normalize();
+        let hits = c.intersect_plane(&Plane3d::new(o + n * 2500., n).unwrap());
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.distance(o + n * 2500.) < 1e-6);
+        assert!(c
+            .intersect_plane(&Plane3d {
+                origin: o,
+                normal: Vec3d::ZERO
+            })
+            .is_empty());
+        let l = NurbsCurve3d::polyline([Vec3d::Z * 10000., Vec3d::Z * 1e-11, Vec3d::NEG_Z * 0.01])
+            .unwrap();
+        assert_eq!(l.intersect_plane(&Plane3d::horizontal_at(0.)).len(), 1);
+    }
+    #[test]
+    fn poles_form_nondegenerate_fans_on_disks_cones_domes_and_spheres() {
+        let c = circle().into_data();
+        let disk = NurbsSurface3d::new(NurbsSurfaceData {
+            degree_u: 2,
+            degree_v: 1,
+            knots_u: c.knots,
+            knots_v: vec![0., 0., 1., 1.],
+            control_grid: c
+                .control_points
+                .iter()
+                .map(|p| vec![*p, Vec3d::ZERO])
+                .collect(),
+            weight_grid: c.weights.iter().map(|w| vec![*w, *w]).collect(),
+            thickness_mm: 0.,
+        })
+        .unwrap();
+        let mut surfaces = vec![disk];
+        for profile in [
+            NurbsCurve3d::line(Vec3d::X * 3000., Vec3d::Z * 3000.).unwrap(),
+            NurbsCurve3d::arc_center_sweep(Vec3d::ZERO, Vec3d::NEG_Y, Vec3d::X, 3000., PI / 2.)
+                .unwrap(),
+            NurbsCurve3d::arc_center_sweep(Vec3d::ZERO, Vec3d::NEG_Y, Vec3d::NEG_Z, 3000., PI)
+                .unwrap(),
+        ] {
+            surfaces
+                .push(NurbsSurface3d::revolve(&profile, Vec3d::ZERO, Vec3d::Z, TAU, 150.).unwrap());
+        }
+        for s in surfaces {
+            let m = s.to_body_mesh(1, "fan", [255; 4], 4, 8).unwrap();
+            assert!(!m.triangles.is_empty());
+            assert!(m.normals.iter().all(|n| (n.length() - 1.).abs() < 1e-9));
+            assert_eq!(m.triangles.len(), m.faces.len());
+            for t in &m.triangles {
+                let [a, b, c] = t.map(|i| m.vertices[i as usize]);
+                assert!((b - a).cross(c - a).length() > 1e-6);
+            }
+            assert_eq!(
+                m.edges.iter().any(|e| e.kind == EdgeKind::Boundary),
+                !m.is_closed_solid
+            );
+        }
+    }
+    #[test]
+    fn shell_corners_have_two_rim_normals_and_isocurves_on_both_skins() {
+        for n in [15, 16] {
+            let s = NurbsSurface3d::extrude(&line(0.), Vec3d::Y * 500., 100.).unwrap();
+            let m = s.to_body_mesh(1, "deck", [255; 4], n, n).unwrap();
+            let vertical: Vec<_> = m
+                .edges
+                .iter()
+                .filter(|e| (e.b.z - e.a.z).abs() > 1.)
+                .collect();
+            assert_eq!(vertical.len(), 4);
+            for e in vertical {
+                let (a, b) = (e.normal_a.unwrap(), e.normal_b.unwrap());
+                assert!(a.z.abs() + b.z.abs() + a.dot(b).abs() < 1e-9);
+            }
+            for z in [0., 100.] {
+                let lines: Vec<_> = m
+                    .edges
+                    .iter()
+                    .filter(|e| e.kind == EdgeKind::Isocurve && (e.a.z - z).abs() < 1e-8)
+                    .collect();
+                assert_eq!(lines.len(), 14 * n);
+                assert!(lines
+                    .iter()
+                    .all(|e| (e.normal_a.unwrap().z > 0.) == (z > 0.)));
+            }
+        }
+    }
+}

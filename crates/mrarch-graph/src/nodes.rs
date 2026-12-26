@@ -27,6 +27,14 @@ impl Args {
             _ => Err(GraphError::Input(k.into())),
         }
     }
+    fn vector(&self, k: &str, default: Vec3d) -> Result<Vec3d> {
+        match self.0.get(k) {
+            Some(V::Vec3(p)) => Ok(*p),
+            Some(V::Vec2(p)) => Ok(p.extend(0.)),
+            None => Ok(default),
+            _ => Err(GraphError::Input(k.into())),
+        }
+    }
     fn flag(&self, k: &str, default: bool) -> Result<bool> {
         match self.0.get(k) {
             Some(V::Bool(p)) => Ok(*p),
@@ -101,12 +109,15 @@ pub(super) fn evaluate(
     mut inputs: Inputs,
     stories: &BTreeMap<StoryId, Story>,
 ) -> Result<V> {
-    if kind == Polygon2D && matches!(inputs.get("points"),Some(V::List(l)) if l.is_empty()) {
+    let empty = |port: &str| matches!(inputs.get(port), Some(V::List(l)) if l.is_empty());
+    if (matches!(kind, Polygon2D | NurbsInterpCrvNode) && empty("points"))
+        || (kind == NurbsLoftNode && empty("curves"))
+    {
         return Ok(V::List(vec![]));
     }
     // Aggregate ports consume the collection itself. All other ports lace.
     let mut aggregate = Inputs::new();
-    for k in ["holes", "points"] {
+    for k in ["holes", "points", "curves"] {
         if let Some(v) = inputs.remove(k) {
             aggregate.insert(k.into(), v);
         }
@@ -169,7 +180,7 @@ fn compute(kind: NodeKind, a: Args, stories: &BTreeMap<StoryId, Story>) -> Resul
     let width_mm = a.num("width", 300.)?;
     let material = a.text(
         "material",
-        if kind == ColumnGridNode {
+        if matches!(kind, ColumnGridNode | NurbsVaultRoofNode | NurbsLoftNode) {
             "Timber"
         } else {
             "Stone"
@@ -177,6 +188,68 @@ fn compute(kind: NodeKind, a: Args, stories: &BTreeMap<StoryId, Story>) -> Resul
     )?;
     let count = a.count("count", 1)?;
     Ok(match kind {
+        NurbsCircleNode | NurbsArcNode => {
+            let (start, sweep) = if kind == NurbsCircleNode {
+                (None, TAU)
+            } else {
+                (
+                    Some(a.vector("start_dir", Vec3d::X)?),
+                    a.num("sweep_rad", a.num("sweep_deg", 90.)?.to_radians())?,
+                )
+            };
+            V::NurbsCurve(
+                nurbs_data::arc(
+                    a.vector("center", origin.extend(0.))?,
+                    a.vector("normal", Vec3d::Z)?,
+                    start,
+                    a.num("radius", 1000.)?,
+                    sweep,
+                )
+                .map_err(input_error)?,
+            )
+        }
+        NurbsInterpCrvNode => {
+            let Some(V::List(items)) = a.0.get("points") else {
+                return Err(input_error("points"));
+            };
+            let pts = items
+                .iter()
+                .map(|v| match v {
+                    V::Vec3(p) => Ok(*p),
+                    V::Vec2(p) => Ok(p.extend(0.)),
+                    _ => Err(input_error("points")),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            V::NurbsCurve(nurbs_data::interpolate(&pts).map_err(input_error)?)
+        }
+        NurbsLoftNode | NurbsVaultRoofNode => {
+            let sections = if kind == NurbsVaultRoofNode {
+                vault_sections(&a, origin)?
+            } else {
+                let Some(V::List(items)) = a.0.get("curves") else {
+                    return Err(input_error("curves"));
+                };
+                items
+                    .iter()
+                    .map(|v| {
+                        if let V::NurbsCurve(c) = v {
+                            Ok(c.clone())
+                        } else {
+                            Err(input_error("curves"))
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let surface = nurbs_data::loft(&sections, thickness_mm).map_err(input_error)?;
+            V::Element(BimElement::NurbsSurface {
+                id: 0,
+                name,
+                story_id,
+                layer: "Roofs".into(),
+                surface,
+                material,
+            })
+        }
         NumberSlider => V::Number(a.num("value", 0.)?),
         Point2D => V::Vec2(Vec2d::new(a.num("x", 0.)?, a.num("y", 0.)?)),
         Rect2D => V::Polyline(Document::rect_loop(
@@ -464,6 +537,11 @@ fn compute(kind: NodeKind, a: Args, stories: &BTreeMap<StoryId, Story>) -> Resul
                     BimElement::Roof {
                         base_elevation_mm, ..
                     } => *base_elevation_mm += dz,
+                    BimElement::NurbsSurface { surface, .. } => {
+                        for p in surface.control_grid.iter_mut().flatten() {
+                            p.z += dz
+                        }
+                    }
                     BimElement::DirectSolid { mesh, .. } => {
                         for p in &mut mesh.vertices {
                             p.z += dz;
@@ -588,4 +666,46 @@ fn extrude(name: String, p: &[Vec2d], z: f64, h: f64) -> Result<BodyMesh> {
         }
     }
     Ok(m)
+}
+
+fn input_error(msg: &str) -> GraphError {
+    GraphError::Input(msg.into())
+}
+
+// Half ellipses run north to south, so U cross V points upward. The
+// changing rise leaves both eaves level while lifting the central ridge.
+fn vault_sections(a: &Args, origin: Vec2d) -> Result<Vec<NurbsCurveData>> {
+    let length = a.num("width", 14000.)?;
+    let half = a.num("depth", 9000.)? / 2.;
+    let base = a.num("base", 3300.)?;
+    let rise = a.num("rise", 1800.)?;
+    let crown = a.num("crown", 900.)?;
+    if half <= 0. || length <= 0. || rise <= 0. || rise + crown <= 0. {
+        return Err(input_error("vault dimensions"));
+    }
+    // Two rational quadratic spans, trimmed short of vertical to open
+    // the eaves and keep the offset skin above the column heads.
+    let arc = nurbs_data::arc(
+        Vec3d::ZERO,
+        Vec3d::X,
+        Some(Vec3d::Y + Vec3d::Z * 0.75),
+        1.,
+        2. * (4_f64 / 3.).atan(),
+    )
+    .map_err(input_error)?;
+    Ok((0..=4)
+        .map(|i| {
+            let t = i as f64 / 4.;
+            let h = rise + crown * (std::f64::consts::PI * t).sin();
+            let mut c = arc.clone();
+            for p in &mut c.control_points {
+                *p = Vec3d::new(
+                    origin.x + t * length,
+                    origin.y + half * (1. + p.y / 0.8),
+                    base + h * (p.z - 0.6) / 0.4,
+                );
+            }
+            c
+        })
+        .collect())
 }
