@@ -179,6 +179,17 @@ fn stepped_height_creates_contact_only_at_common_elevations() {
         *height_mm = 1600.;
     }
     let m = build(vec![wall(1, (0., 0.), (4000., 0.)), w]);
+    let step: f64 = m
+        .iter()
+        .flat_map(|m| &m.edges)
+        .filter(|e| {
+            [e.a, e.b]
+                .iter()
+                .all(|p| (p.z - 1600.).abs() < EPS && (p.x - 4000.).abs() < EPS)
+        })
+        .map(|e| e.a.distance(e.b))
+        .sum();
+    approx(step, 200.);
     for f in m[0].faces.iter().filter(|f| f.internal_contact) {
         assert!(f.outer_loop.iter().all(|p| p.z <= 1600.))
     }
@@ -232,7 +243,27 @@ fn circular_sides_share_radial_normals_rectangles_keep_creases() {
         }]);
         if circular {
             assert_eq!(m[0].faces.len(), 26);
-            assert_eq!(m[0].edges.len(), 48);
+            let shafts: Vec<_> = m[0]
+                .edges
+                .iter()
+                .filter(|e| (e.a.z - e.b.z).abs() > EPS)
+                .collect();
+            assert_eq!(shafts.len(), 24);
+            for e in &shafts {
+                approx(
+                    e.normal_a.unwrap().dot(e.normal_b.unwrap()),
+                    15_f64.to_radians().cos(),
+                );
+            }
+            for v in [Vec3d::X, Vec3d::Y, Vec3d::new(1., 2., 0.)] {
+                assert_eq!(
+                    shafts
+                        .iter()
+                        .filter(|e| e.normal_a.unwrap().dot(v) * e.normal_b.unwrap().dot(v) <= 0.)
+                        .count(),
+                    2
+                );
+            }
             for (p, n) in m[0].vertices.iter().zip(&m[0].normals) {
                 if n.z == 0. {
                     approx(n.truncate().dot(p.truncate()), 150.)
@@ -266,6 +297,7 @@ fn gable_ridge_both_axes_and_end_caps() {
             ridge_along_x,
             overhang_mm: 500.,
         });
+        assert_eq!(roof.faces.iter().filter(|f| f.normal.z > EPS).count(), 2);
         let rise = if ridge_along_x { 2500. } else { 3500. };
         approx(roof.bbox().unwrap().max.z, 3200. + rise);
         approx(roof.volume_mm3(), 7000. * 5000. * (200. + rise * 0.5));
@@ -429,4 +461,200 @@ fn unrelated_stories_never_miter() {
         .flat_map(|m| &m.faces)
         .all(|f| !f.internal_contact));
     approx(bodies[1].bbox().unwrap().min.z, 3000.);
+}
+
+#[test]
+fn justified_outer_corner_and_single_silhouette_owner() {
+    for (j, sign) in [
+        (WallJustification::Right, 1.),
+        (WallJustification::Left, -1.),
+    ] {
+        let mut walls = vec![
+            wall(1, (0., 0.), (4000., 0.)),
+            wall(2, (4000., 0.), (4000., 4000. * sign)),
+        ];
+        for w in &mut walls {
+            if let BimElement::Wall { justification, .. } = w {
+                *justification = j
+            }
+        }
+        let ms = build(walls);
+        approx(
+            ms.iter().map(BodyMesh::volume_mm3).sum(),
+            (8000. * 200. + 200. * 200.) * 3000.,
+        );
+        assert!(ms
+            .iter()
+            .all(|m| m.faces.iter().any(|f| f.internal_contact)));
+        let corner = Vec2d::new(4200., -200. * sign);
+        let edges: Vec<_> = ms
+            .iter()
+            .flat_map(|m| &m.edges)
+            .filter(|e| {
+                e.a.truncate().distance(corner) < EPS && e.b.truncate().distance(corner) < EPS
+            })
+            .collect();
+        assert_eq!(edges.len(), 1);
+        approx(
+            edges[0].normal_a.unwrap().dot(edges[0].normal_b.unwrap()),
+            0.,
+        );
+    }
+}
+#[test]
+fn acute_butt_never_leaves_a_far_side_sliver() {
+    for width in [200., 300.] {
+        let mut branch = wall(2, (0., 0.), (4001., 100.));
+        if let BimElement::Wall { thickness_mm, .. } = &mut branch {
+            *thickness_mm = width
+        }
+        let ms = build(vec![wall(1, (0., 0.), (4000., 0.)), branch]);
+        approx(ms[1].bbox().unwrap().min.y, 100.);
+        assert!(ms[1].faces.iter().any(|f| f.internal_contact));
+    }
+}
+#[test]
+fn split_host_junction_is_invariant_to_all_id_permutations() {
+    for [a, b, c] in [
+        [1, 2, 3],
+        [1, 3, 2],
+        [2, 1, 3],
+        [2, 3, 1],
+        [3, 1, 2],
+        [3, 2, 1],
+    ] {
+        let ms = build(vec![
+            wall(a, (0., 0.), (3000., 0.)),
+            wall(b, (3000., 0.), (6000., 0.)),
+            wall(c, (3000., 0.), (3000., 3000.)),
+        ]);
+        for m in ms {
+            approx(
+                m.volume_mm3(),
+                (if m.element_id == c { 2900. } else { 3000. }) * 200. * 3000.,
+            );
+            assert!(m.edges.iter().all(|e| e.normal_b.is_some()));
+        }
+    }
+}
+#[test]
+fn stepped_tee_retains_exposed_crease() {
+    let mut branch = wall(2, (2000., 0.), (2000., 3000.));
+    if let BimElement::Wall { height_mm, .. } = &mut branch {
+        *height_mm = 1600.
+    }
+    let ms = build(vec![wall(1, (0., 0.), (4000., 0.)), branch]);
+    let spans: Vec<_> = ms
+        .iter()
+        .flat_map(|m| &m.edges)
+        .filter(|e| {
+            [e.a, e.b]
+                .iter()
+                .all(|p| (p.z - 1600.).abs() < EPS && (p.y - 100.).abs() < EPS)
+        })
+        .collect();
+    assert_eq!(spans.len(), 1);
+    approx(spans[0].a.distance(spans[0].b), 200.);
+    assert_eq!(spans[0].kind, EdgeKind::SharpCrease);
+    assert_eq!(spans[0].normal_b, Some(Vec3d::Z));
+}
+#[test]
+fn push_edge_sharing_half_cap_trims_the_three_outer_sides() {
+    let mut m = cube();
+    let half = |y| {
+        Document::rect_loop(0., y, 1000., 500.)
+            .into_iter()
+            .map(|p| p.extend(1000.))
+            .collect()
+    };
+    m.faces[1].outer_loop = half(0.);
+    face(&mut m, half(500.));
+    for d in [-400., 200., -1000.] {
+        let stepped = push_pull_face(&m, 1, d).unwrap();
+        approx(stepped.volume_mm3(), 1e9 + d * 500000.);
+        assert!(stepped.edges.iter().all(|e| e.normal_b.is_some()));
+        if d < 0. {
+            assert!(
+                raycast_bodies(&[stepped], Vec3d::new(500., -10., 900.), Vec3d::Y)
+                    .unwrap()
+                    .distance
+                    >= 510. - EPS
+            );
+        }
+    }
+}
+#[test]
+fn snaps_use_drawing_anchor_edge_extension_and_geometric_centroid() {
+    let base = Vec3d::new(6000., 4000., 0.);
+    for lock in [None, Some(Vec3d::X)] {
+        let snap = infer_snap_with_anchor(
+            Vec3d::new(9000., 4015., 0.),
+            Some(base),
+            &[cube()],
+            lock,
+            0.,
+            20.,
+        );
+        assert_eq!(snap.point, Vec3d::new(9000., 4000., 0.));
+    }
+    let snap = infer_snap(Vec3d::new(1250., 1001., 1000.), &[cube()], None, 0., 2.);
+    assert_eq!(snap.point, Vec3d::new(1250., 1000., 1000.));
+    let mut m = cube();
+    m.faces[1].outer_loop.insert(1, Vec3d::new(100., 0., 1000.));
+    let center = Vec3d::new(500., 500., 1000.);
+    let snap = infer_snap(center, &[m], None, 0., 1.);
+    assert_eq!((snap.kind, snap.point), (SnapKind::Center, center));
+}
+
+#[test]
+fn elliptical_column_uses_both_diameters() {
+    let m = build(vec![BimElement::Column {
+        id: 1,
+        name: "Ellipse".into(),
+        layer: String::new(),
+        story_id: 1,
+        center: Vec2d::ZERO,
+        width_mm: 400.,
+        depth_mm: 200.,
+        height_mm: 3000.,
+        circular: true,
+        material: String::new(),
+    }]);
+    let b = m[0].bbox().unwrap();
+    approx(b.max.x - b.min.x, 400.);
+    approx(b.max.y - b.min.y, 200.);
+    assert!(m[0].normals.iter().all(|n| n.is_normalized()));
+}
+
+#[test]
+fn concave_gable_has_two_disconnected_north_slopes_and_one_south_slope() {
+    let footprint = vec![
+        (0., 0.),
+        (5000., 0.),
+        (5000., 5000.),
+        (4000., 5000.),
+        (4000., 1000.),
+        (1000., 1000.),
+        (1000., 5000.),
+        (0., 5000.),
+    ]
+    .into_iter()
+    .map(Vec2d::from)
+    .collect();
+    let m = build(vec![BimElement::Roof {
+        id: 1,
+        name: "Gable".into(),
+        story_id: 1,
+        layer: String::new(),
+        footprint,
+        thickness_mm: 200.,
+        base_elevation_mm: 3000.,
+        material: String::new(),
+        roof_kind: RoofKind::Gable {
+            ridge_along_x: true,
+            pitch_deg: 25.,
+            overhang_mm: 0.,
+        },
+    }]);
+    assert_eq!(m[0].faces.iter().filter(|f| f.normal.z > EPS).count(), 3);
 }

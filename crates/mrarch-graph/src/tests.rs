@@ -255,3 +255,240 @@ fn failed_bake_does_not_cascade_into_a_manual_opening() {
     assert_eq!(d.elements.len(), 2);
     assert_eq!(d.revision, 2)
 }
+
+#[test]
+fn non_finite_inputs_are_rejected_before_storage() {
+    let mut g = NodeGraph::new("finite");
+    let n = g.add_node(NumberSlider);
+    g.set_slider(n, 42.).unwrap();
+    let before = g.to_json().unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(g.set_slider(n, bad).is_err());
+        for value in [
+            V::Number(bad),
+            V::Vec3(Vec3d::splat(bad)),
+            V::Polyline(vec![Vec2d::splat(bad)]),
+            V::List(vec![V::Vec2(Vec2d::splat(bad))]),
+        ] {
+            assert!(g.set_input(n, "value", value).is_err());
+        }
+    }
+    assert_eq!(g.to_json().unwrap(), before);
+    g.nodes
+        .get_mut(&n)
+        .unwrap()
+        .inputs
+        .insert("value".into(), V::Number(f64::NAN));
+    assert!(g.evaluate().is_err() && g.to_json().is_err());
+}
+
+#[test]
+fn polygon_points_absorb_empty_grid_and_require_three_vertices() {
+    let mut g = NodeGraph::new("polygon");
+    let grid = g.add_node(Grid2D);
+    let poly = g.add_node(Polygon2D);
+    g.connect(grid, poly, "points").unwrap();
+    g.set_input(grid, "nx", V::Int(0)).unwrap();
+    for mode in [
+        LacingMode::Shortest,
+        LacingMode::Longest,
+        LacingMode::CrossReference,
+    ] {
+        g.nodes.get_mut(&poly).unwrap().lacing = mode;
+        assert_eq!(g.evaluate().unwrap().outputs[&poly], V::List(vec![]));
+    }
+    for nx in [1, 2] {
+        g.set_input(grid, "nx", V::Int(nx)).unwrap();
+        assert!(g.evaluate().is_err());
+    }
+}
+
+#[test]
+fn closed_profiles_extrude_and_offset_without_inversion_or_extra_creases() {
+    let mut g = NodeGraph::new("profile");
+    let off = g.add_node(OffsetCurve);
+    let solid = g.add_node(ExtrudeSolidNode);
+    let mut ring = Document::rect_loop(0., 0., 1000., 1000.);
+    ring.insert(1, Vec2d::new(500., 0.));
+    ring.push(ring[0]);
+    for n in [off, solid] {
+        g.set_input(n, "curve", V::Polyline(ring.clone())).unwrap();
+    }
+    g.set_input(off, "delta", V::Number(100.)).unwrap();
+    let out = g.evaluate().unwrap();
+    let V::Polyline(p) = &out.outputs[&off] else {
+        panic!()
+    };
+    assert_eq!(polygon_area_2d(p), 1440000.);
+    let V::Mesh(m) = &out.outputs[&solid] else {
+        panic!()
+    };
+    assert!(m.normals.iter().all(|n| n.is_finite()));
+    assert_eq!(m.edges.iter().filter(|e| e.a.z != e.b.z).count(), 4);
+    for delta in [-500., -600.] {
+        g.set_input(off, "delta", V::Number(delta)).unwrap();
+        assert!(g.evaluate().is_err());
+    }
+    let crossing = vec![(0., 0.), (300., 200.), (0., 200.), (200., 0.)]
+        .into_iter()
+        .map(Vec2d::from)
+        .collect();
+    g.set_input(off, "curve", V::Polyline(crossing)).unwrap();
+    g.set_input(off, "delta", V::Number(0.)).unwrap();
+    assert!(g.evaluate().is_err());
+}
+
+#[test]
+fn mesh_wires_use_cached_revisions_and_story_elevations() {
+    let mut g = NodeGraph::new("repeat");
+    let rect = g.add_node(Rect2D);
+    let solid = g.add_node(ExtrudeSolidNode);
+    let roof = g.add_node(RoofNode);
+    for source in [solid, roof] {
+        let repeat = g.add_node(StoryRepeaterNode);
+        g.connect(rect, source, "curve").unwrap();
+        g.connect(source, repeat, "element").unwrap();
+        g.set_input(repeat, "count", V::Int(2)).unwrap();
+    }
+    let slider = g.add_node(NumberSlider);
+    g.evaluate().unwrap();
+    g.set_slider(slider, 3.).unwrap();
+    assert_eq!(g.evaluate().unwrap().stats.recomputed_nodes, 1);
+    g.set_input(rect, "width", V::Number(600.)).unwrap();
+    assert_eq!(g.evaluate().unwrap().stats.recomputed_nodes, 5);
+    let mut doc = Document::default();
+    doc.stories.get_mut(&1).unwrap().height_mm = 4200.;
+    doc.stories.insert(
+        2,
+        Story {
+            id: 2,
+            name: "2F".into(),
+            elevation_mm: 4200.,
+            height_mm: 3700.,
+        },
+    );
+    g.bake_to_document(&mut doc).unwrap();
+    assert_eq!(doc.elements.len(), 6);
+    for e in doc.elements.values() {
+        match e {
+            BimElement::DirectSolid {
+                mesh, id, story_id, ..
+            } => {
+                let base = doc.story_elevation(*story_id);
+                assert_eq!(*id, mesh.element_id);
+                assert_eq!(mesh.bbox().unwrap().min.z, base);
+                assert!(mesh
+                    .faces
+                    .iter()
+                    .flat_map(|f| &f.outer_loop)
+                    .all(|p| p.z >= base));
+                assert!(mesh.edges.iter().all(|e| e.a.z >= base && e.b.z >= base));
+            }
+            BimElement::Roof {
+                story_id,
+                base_elevation_mm,
+                ..
+            } => assert_eq!(*base_elevation_mm, 3200. + doc.story_elevation(*story_id)),
+            _ => panic!(),
+        }
+    }
+    assert_eq!(doc.story_elevation(3), 7900.);
+}
+
+#[test]
+fn deleted_and_reassigned_manifest_ids_are_not_reused_or_removed() {
+    let mut g = NodeGraph::new("grid");
+    let n = g.add_node(ColumnGridNode);
+    g.set_input(n, "nx", V::Int(4)).unwrap();
+    let mut d = Document::default();
+    g.bake_to_document(&mut d).unwrap();
+    d.apply_op(Op::RemoveElement { id: 4 }).unwrap();
+    let rev = d.revision;
+    g.set_input(n, "nx", V::Int(3)).unwrap();
+    assert_eq!(g.bake_to_document(&mut d).unwrap().revision, rev);
+    assert_eq!(d.bake_manifest.entries.len(), 3);
+    d.undo().unwrap();
+    assert!(d.elements.contains_key(&4));
+    let mut manual = d.elements[&2].clone();
+    if let BimElement::Column { center, .. } = &mut manual {
+        center.x += 123.;
+    }
+    d.apply_op(Op::RemoveElement { id: 2 }).unwrap();
+    d.apply_op(Op::AddElement {
+        element: manual.clone(),
+    })
+    .unwrap();
+    let mut g = NodeGraph::from_json(&g.to_json().unwrap()).unwrap();
+    let report = g.bake_to_document(&mut d).unwrap();
+    assert_eq!(report.added_ids, vec![5]);
+    assert_eq!(d.elements[&2], manual);
+    d.apply_op(Op::RemoveElement { id: 5 }).unwrap();
+    assert_eq!(g.bake_to_document(&mut d).unwrap().added_ids, vec![6]);
+    g.set_input(n, "nx", V::Int(0)).unwrap();
+    g.bake_to_document(&mut d).unwrap();
+    assert_eq!(d.elements[&2], manual);
+}
+
+#[test]
+fn slider_drag_amends_one_transaction_and_rejects_stale_revision() {
+    let mut g = NodeGraph::new("drag");
+    let n = g.add_node(WallNode);
+    let mut doc = Document::default();
+    g.bake_to_document(&mut doc).unwrap();
+    for height in [3500., 3900.] {
+        g.set_input(n, "height", V::Number(height)).unwrap();
+        let rev = doc.revision;
+        g.amend_bake_to_document(&mut doc, rev).unwrap();
+        assert!(matches!(doc.elements[&1],BimElement::Wall{height_mm,..} if height_mm==height));
+    }
+    assert!(g.amend_bake_to_document(&mut doc, 1).is_err());
+    doc.undo().unwrap();
+    assert!(doc.elements.is_empty() && doc.bake_manifest.entries.is_empty());
+}
+
+#[test]
+fn persisted_bake_evidence_allows_parametric_updates_after_reload() {
+    let g = preset_courtyard_pavilion_graph();
+    let mut doc = Document::default();
+    g.bake_to_document(&mut doc).unwrap();
+    let mut graph = NodeGraph::from_json(&g.to_json().unwrap()).unwrap();
+    let mut doc: Document = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+    graph.set_slider(1, 3500.).unwrap();
+    let delta = graph.bake_to_document(&mut doc).unwrap();
+    assert!(delta.added_ids.is_empty());
+    assert_eq!(delta.modified_ids.len(), 16);
+}
+
+#[test]
+fn repeated_direct_element_keeps_explicit_spacing_and_validates_nested_mesh() {
+    let mut g = NodeGraph::new("copies");
+    let n = g.add_node(StoryRepeaterNode);
+    let mut mesh = BodyMesh::from_box(
+        8,
+        "Solid",
+        ElementCategory::DirectSolid,
+        [255; 4],
+        Vec3d::ZERO,
+        Vec3d::splat(200.),
+    );
+    let value = |mesh| {
+        V::Element(BimElement::DirectSolid {
+            id: 8,
+            name: "Solid".into(),
+            story_id: 1,
+            layer: "Solids".into(),
+            mesh,
+        })
+    };
+    g.set_input(n, "element", value(mesh.clone())).unwrap();
+    g.set_input(n, "spacing", V::Number(5100.)).unwrap();
+    mesh.edges[0].normal_a = Some(Vec3d::splat(f64::INFINITY));
+    assert!(g.set_input(n, "element", value(mesh)).is_err());
+    let mut d = Document::default();
+    g.bake_to_document(&mut d).unwrap();
+    let BimElement::DirectSolid { story_id, mesh, .. } = &d.elements[&1] else {
+        panic!()
+    };
+    assert_eq!(*story_id, 2);
+    assert_eq!(mesh.bbox().unwrap().min.z, 5100.);
+}

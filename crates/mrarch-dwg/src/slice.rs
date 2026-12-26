@@ -66,9 +66,12 @@ fn subtract(ranges: &mut Vec<(f64, f64)>, (s, t): (f64, f64)) {
 }
 /// Clip the projected edge against every foreground triangle in screen XY
 /// and in depth. A plane crossing is an interval boundary, never a midpoint guess.
-fn visible(a: Vec3d, b: Vec3d, triangles: &[Tri]) -> Vec<Segment> {
+fn visible(a: Vec3d, b: Vec3d, triangles: &[Tri], floor: f64) -> Vec<Segment> {
     let mut span = (0., 1.);
-    if a.truncate().distance(b.truncate()) < EPS || !clip(&mut span, -a.z, -b.z) {
+    if a.truncate().distance(b.truncate()) < EPS
+        || !clip(&mut span, -a.z, -b.z)
+        || !clip(&mut span, a.z - floor, b.z - floor)
+    {
         return vec![];
     }
     let mut parts = vec![span];
@@ -262,14 +265,19 @@ fn outside_caps((a, b): Segment, caps: &[Vec<Segment>]) -> Vec<Segment> {
 }
 
 fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> PlanDrawing2D {
-    let n = plane.normal;
+    let n = plane.normal.try_normalize().unwrap_or(Vec3d::Z);
+    let story = doc
+        .stories
+        .values()
+        .filter(|s| plan && s.elevation_mm <= plane.origin.z)
+        .max_by(|a, b| a.elevation_mm.total_cmp(&b.elevation_mm));
     let u = if plan {
         Vec3d::X
     } else {
         Vec3d::Z.cross(n).try_normalize().unwrap_or(Vec3d::X)
     };
     let v = n.cross(u);
-    let view = |p: Vec3d| Vec3d::new(p.dot(u), p.dot(v), plane.signed_distance(p));
+    let view = |p: Vec3d| Vec3d::new(p.dot(u), p.dot(v), (p - plane.origin).dot(n));
     let mut drawing = PlanDrawing2D::default();
     let mut triangles = vec![];
     let mut seen = vec![];
@@ -280,6 +288,29 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
         if m.category == ElementCategory::Room {
             continue;
         }
+        // Keep the active floor slab down to its own soffit, while clipping
+        // walls, stairs and other projections at the finished floor.
+        let floor = story.map_or(f64::NEG_INFINITY, |s| {
+            let offset = match doc.elements.get(&m.element_id) {
+                Some(BimElement::Slab {
+                    story_id,
+                    offset_mm,
+                    thickness_mm,
+                    ..
+                }) if *story_id == s.id => (offset_mm - thickness_mm).min(0.),
+                _ => 0.,
+            };
+            s.elevation_mm + offset - plane.origin.z
+        });
+        if plan
+            && m.category != ElementCategory::Slab
+            && floor < -EPS
+            && m.vertices
+                .iter()
+                .all(|p| p.z - plane.origin.z <= floor + EPS)
+        {
+            continue;
+        }
         let mut cut = vec![];
         let mut flat = vec![];
         let mut contacts = vec![];
@@ -287,15 +318,25 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
             let mut hits = vec![];
             for (a, b) in f.outer_loop.iter().zip(f.outer_loop.iter().cycle().skip(1)) {
                 let (a, b) = (view(*a), view(*b));
-                if a.z.abs() < EPS {
-                    hits.push(a.truncate())
-                }
-                if a.z * b.z < 0. {
-                    hits.push(a.lerp(b, a.z / (a.z - b.z)).truncate())
+                let hit = if a.z.abs() <= EPS {
+                    a.truncate()
+                } else if (a.z > EPS && b.z < -EPS) || (b.z > EPS && a.z < -EPS) {
+                    a.lerp(b, a.z / (a.z - b.z)).truncate()
+                } else {
+                    continue;
+                };
+                if !hits.iter().any(|p: &Vec2d| p.distance(hit) <= EPS) {
+                    hits.push(hit);
                 }
             }
-            if hits.len() >= 2 {
-                contacts.push((hits[0], hits[1]));
+            // Split vertices can occur in either order along the contact.
+            if let Some((a, b)) = hits
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &a)| hits[i + 1..].iter().map(move |&b| (a, b)))
+                .max_by(|(a, b), (c, d)| a.distance_squared(*b).total_cmp(&c.distance_squared(*d)))
+            {
+                contacts.push((a, b));
             }
         }
         for &indices in &m.triangles {
@@ -305,7 +346,7 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
                 continue;
             };
             let tri = [a, b, c];
-            if tri.iter().all(|p| p.z > EPS) {
+            if tri.iter().all(|p| p.z > EPS) || tri.iter().all(|p| p.z < floor - EPS) {
                 continue;
             }
             triangles.push(tri);
@@ -321,7 +362,7 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
         {
             continue;
         }
-        projected.push(m);
+        projected.push((m, floor));
         let mut lines = vec![];
         let mut cap = vec![];
         for (p, closed) in stitch(cut, flat) {
@@ -359,10 +400,22 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
         // Opening symbols take precedence over coincident physical sills.
         seen.extend(drawing.lines.iter().map(|l| (l.a, l.b)));
     }
-    for m in projected {
+    for (m, floor) in projected {
         let mut segments = vec![];
         for e in &m.edges {
-            for s in visible(view(e.a), view(e.b), &triangles) {
+            if m.category == ElementCategory::Column && (e.b.z - e.a.z).abs() > EPS {
+                if let (Some(a), Some(b)) = (e.normal_a, e.normal_b) {
+                    let smooth = a.dot(b) > 0.94
+                        || matches!(
+                            doc.elements.get(&m.element_id),
+                            Some(BimElement::Column { circular: true, .. })
+                        );
+                    if smooth && a.dot(n) * b.dot(n) > 0. {
+                        continue;
+                    }
+                }
+            }
+            for s in visible(view(e.a), view(e.b), &triangles, floor) {
                 for segment in outside_caps(s, &caps) {
                     let parts = remove_coincident(segment, &seen);
                     seen.extend(&parts);
@@ -396,6 +449,34 @@ pub fn slice_vertical_section(
     plane: &Plane3d,
 ) -> PlanDrawing2D {
     slice(doc, bodies, plane, false)
+}
+
+/// Choose a point strictly inside the widest horizontal interval of a
+/// vertex-free band. Even-odd pairing avoids the void of a U-shaped room.
+fn room_anchor(boundary: &[Vec2d]) -> Option<Vec2d> {
+    let mut ys: Vec<_> = boundary.iter().map(|p| p.y).collect();
+    ys.sort_by(f64::total_cmp);
+    ys.dedup();
+    let mut best = None;
+    let mut score = 0.;
+    for band in ys.windows(2) {
+        let y = (band[0] + band[1]) * 0.5;
+        let mut xs: Vec<_> = boundary
+            .iter()
+            .zip(boundary.iter().cycle().skip(1))
+            .filter(|(a, b)| (a.y > y) != (b.y > y))
+            .map(|(a, b)| a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
+            .collect();
+        xs.sort_by(f64::total_cmp);
+        for &[a, b] in xs.as_chunks::<2>().0 {
+            let area = (b - a) * (band[1] - band[0]);
+            if area > score {
+                score = area;
+                best = Some(Vec2d::new((a + b) * 0.5, y));
+            }
+        }
+    }
+    best
 }
 
 fn symbols(d: &mut PlanDrawing2D, doc: &Document, z: f64) -> Vec<Vec2d> {
@@ -467,9 +548,13 @@ fn symbols(d: &mut PlanDrawing2D, doc: &Document, z: f64) -> Vec<Vec2d> {
                 boundary,
                 ..
             } if !boundary.is_empty() => {
-                let base = doc.story_elevation(*story_id);
-                if z >= base && z < base + doc.stories[story_id].height_mm {
-                    let p = boundary.iter().sum::<Vec2d>() / boundary.len() as f64;
+                let Some(story) = doc.stories.get(story_id) else {
+                    continue;
+                };
+                if z >= story.elevation_mm && z < story.elevation_mm + story.height_mm {
+                    let Some(p) = room_anchor(boundary) else {
+                        continue;
+                    };
                     d.text(
                         p,
                         format!("{name}  {:.2} m²", polygon_area_2d(boundary) * 1e-6),

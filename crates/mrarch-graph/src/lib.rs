@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
 mod nodes;
 mod preset;
+mod validation;
 pub use preset::preset_courtyard_pavilion_graph;
 
 pub type NodeId = u64;
@@ -105,6 +105,41 @@ pub struct Evaluation {
     pub outputs: BTreeMap<NodeId, PortValue>,
     pub stats: EvalStats,
 }
+#[derive(Debug, Clone)]
+struct CachedNode {
+    kind: NodeKind,
+    mode: LacingMode,
+    literals: Inputs,
+    wires: Vec<(String, NodeId, u64)>,
+    stories: Option<BTreeMap<StoryId, Story>>,
+    revision: u64,
+    output: PortValue,
+}
+#[derive(Debug, Clone, Default)]
+struct Cache {
+    serial: u64,
+    nodes: BTreeMap<NodeId, CachedNode>,
+    // Revision and IDs removed by the tip transaction, for slider amendment.
+    tip: Option<(u64, BTreeSet<ElementId>)>,
+    previous: BTreeMap<ElementId, BTreeSet<u64>>,
+}
+
+fn story_at(stories: &BTreeMap<StoryId, Story>, id: StoryId) -> Result<Story> {
+    if let Some(s) = stories.get(&id) {
+        return Ok(s.clone());
+    }
+    let (&below, s) = stories
+        .range(..id)
+        .next_back()
+        .ok_or(CoreError::StoryNotFound(id))?;
+    Ok(Story {
+        id,
+        name: format!("{id}F"),
+        height_mm: s.height_mm,
+        elevation_mm: s.elevation_mm + s.height_mm * f64::from(id - below),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeGraph {
     pub graph_id: String,
@@ -112,7 +147,11 @@ pub struct NodeGraph {
     pub nodes: BTreeMap<NodeId, Node>,
     pub edges: Vec<Edge>,
     #[serde(skip)]
-    cache: RefCell<BTreeMap<NodeId, (u64, PortValue)>>,
+    cache: RefCell<Cache>,
+    // The core manifest records IDs only. Retain evidence of the last
+    // successful bake across graph reloads to detect reassigned IDs.
+    #[serde(default)]
+    baked: RefCell<BTreeMap<ElementId, u64>>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum GraphError {
@@ -194,6 +233,7 @@ impl NodeGraph {
             nodes: BTreeMap::new(),
             edges: vec![],
             cache: RefCell::default(),
+            baked: RefCell::default(),
         }
     }
     pub fn add_node(&mut self, kind: NodeKind) -> NodeId {
@@ -210,6 +250,7 @@ impl NodeGraph {
         id
     }
     pub fn set_input(&mut self, id: NodeId, port: &str, value: PortValue) -> Result<()> {
+        value.validate(port)?;
         self.nodes
             .get_mut(&id)
             .ok_or(GraphError::MissingNode(id))?
@@ -272,44 +313,90 @@ impl NodeGraph {
         Ok(order)
     }
     pub fn evaluate(&self) -> Result<Evaluation> {
+        self.evaluate_with_stories(&BTreeMap::new())
+    }
+    fn evaluate_with_stories(&self, stories: &BTreeMap<StoryId, Story>) -> Result<Evaluation> {
         let mut outputs = BTreeMap::<NodeId, PortValue>::new();
         let mut stats = EvalStats {
             total_nodes: self.nodes.len(),
             ..Default::default()
         };
         let mut cache = self.cache.borrow_mut();
-        cache.retain(|id, _| self.nodes.contains_key(id));
+        cache.nodes.retain(|id, _| self.nodes.contains_key(id));
         let mut incoming = BTreeMap::new();
         for e in &self.edges {
             incoming.entry(e.to).or_insert_with(Vec::new).push(e);
         }
         for id in self.topological_sort()? {
             let node = &self.nodes[&id];
-            let mut values = node.inputs.clone();
-            for e in incoming.get(&id).into_iter().flatten() {
-                values.insert(e.input.clone(), outputs[&e.from].clone());
-            }
-            let mut h = DefaultHasher::new();
-            serde_json::to_vec(&(node.kind, node.lacing, &values))?.hash(&mut h);
-            let hash = h.finish();
-            let result = if let Some((_, out)) = cache.get(&id).filter(|c| c.0 == hash) {
+            let wires: Vec<_> = incoming
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .map(|e| (e.input.clone(), e.from, cache.nodes[&e.from].revision))
+                .collect();
+            let context = (node.kind == NodeKind::StoryRepeaterNode).then_some(stories);
+            let previous = cache.nodes.get(&id);
+            if let Some(hit) = previous.filter(|c| {
+                c.kind == node.kind
+                    && c.mode == node.lacing
+                    && c.wires == wires
+                    && c.literals == node.inputs
+                    && c.stories.as_ref() == context
+            }) {
                 stats.cached_nodes += 1;
-                out.clone()
+                outputs.insert(id, hit.output.clone());
+                continue;
+            }
+            // Resolve (and clone) wired values only on a miss. Public literal
+            // edits are checked by value even if they bypass set_input.
+            for (port, v) in &node.inputs {
+                v.validate(port)?;
+            }
+            let mut values = node.inputs.clone();
+            for (port, from, _) in &wires {
+                values.insert(port.clone(), outputs[from].clone());
+            }
+            let output = nodes::evaluate(id, node.kind, node.lacing, values, stories)?;
+            output.validate("output")?;
+            let revision = if let Some(old) = previous.filter(|c| c.output == output) {
+                old.revision
             } else {
-                let out = nodes::evaluate(id, node.kind, node.lacing, values)?;
-                cache.insert(id, (hash, out.clone()));
-                stats.recomputed_nodes += 1;
-                out
+                cache.serial += 1;
+                cache.serial
             };
-            outputs.insert(id, result);
+            cache.nodes.insert(
+                id,
+                CachedNode {
+                    kind: node.kind,
+                    mode: node.lacing,
+                    literals: node.inputs.clone(),
+                    wires,
+                    stories: context.cloned(),
+                    revision,
+                    output: output.clone(),
+                },
+            );
+            outputs.insert(id, output);
+            stats.recomputed_nodes += 1;
         }
         Ok(Evaluation { outputs, stats })
     }
+    fn validate_inputs(&self) -> Result<()> {
+        for node in self.nodes.values() {
+            for (port, value) in &node.inputs {
+                value.validate(port)?;
+            }
+        }
+        Ok(())
+    }
     pub fn to_json(&self) -> Result<String> {
+        self.validate_inputs()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
     pub fn from_json(s: &str) -> Result<Self> {
         let g: Self = serde_json::from_str(s)?;
+        g.validate_inputs()?;
         g.topological_sort()?;
         Ok(g)
     }
@@ -323,23 +410,78 @@ impl NodeGraph {
     /// Diff by stable node and output ordinal. Resolve hosts before applying a
     /// single transaction so undo and redo include the ownership manifest.
     pub fn bake_to_document(&self, doc: &mut Document) -> Result<DeltaReport> {
+        self.bake(doc, None)
+    }
+
+    /// Replace the most recent bake during a slider drag. The revision must
+    /// still identify this graph's last successful transaction.
+    pub fn amend_bake_to_document(
+        &self,
+        doc: &mut Document,
+        expected_revision: u64,
+    ) -> Result<DeltaReport> {
+        if doc.revision != expected_revision {
+            return Err(CoreError::RevisionConflict {
+                expected: expected_revision,
+                actual: doc.revision,
+            }
+            .into());
+        }
+        if self.cache.borrow().tip.as_ref().map(|t| t.0) != Some(expected_revision) {
+            return Err(GraphError::Conflict("tip is not this graph's bake".into()));
+        }
+        // amend_last_op replays from the pre-drag snapshot. Diff against that
+        // snapshot, while keeping the IDs allocated during the drag.
+        let mut base = doc.clone();
+        base.undo()?;
+        self.bake(doc, Some(&base))
+    }
+
+    fn bake(&self, doc: &mut Document, amend_base: Option<&Document>) -> Result<DeltaReport> {
+        let base = amend_base.unwrap_or(doc);
         let mut generated = vec![];
         let mut entries = vec![];
         let mut lookup = BTreeMap::new();
-        let mut next = doc
-            .next_element_id
-            .max(1)
-            .max(doc.elements.keys().next_back().copied().unwrap_or(0) + 1);
-        let owned: BTreeMap<_, _> = doc
-            .bake_manifest
-            .entries
-            .iter()
-            .filter(|e| e.graph_id == self.graph_id)
-            .map(|e| ((e.node_id, e.output_slot), e.element_id))
-            .collect();
-        let mut stories = doc.stories.clone();
+        let mut next = doc.next_element_id.max(1).max(
+            doc.elements
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(GraphError::RowLimit)?,
+        );
+        let mut owned = BTreeMap::new();
+        let mut verified = BTreeSet::new();
+        let mut claimed = BTreeSet::new();
+        for entry in &doc.bake_manifest.entries {
+            let id = entry.element_id;
+            next = next.max(id.checked_add(1).ok_or(GraphError::RowLimit)?);
+            if !claimed.insert(id) {
+                return Err(GraphError::Conflict(format!("multiple claims on {id}")));
+            }
+            if entry.graph_id != self.graph_id {
+                continue;
+            }
+            let Some(current) = doc.elements.get(&id) else {
+                continue;
+            };
+            let fingerprint = fingerprint(current)?;
+            if self.baked.borrow().get(&id) == Some(&fingerprint)
+                || self
+                    .cache
+                    .borrow()
+                    .previous
+                    .get(&id)
+                    .is_some_and(|set| set.contains(&fingerprint))
+            {
+                verified.insert(id);
+            }
+            owned.insert((entry.node_id, entry.output_slot), id);
+        }
+        let mut stories = base.stories.clone();
         let mut ops = vec![];
-        for (node_id, value) in self.evaluate()?.outputs {
+        for (node_id, value) in self.evaluate_with_stories(&doc.stories)?.outputs {
             if !self.nodes[&node_id].bake {
                 continue;
             }
@@ -353,60 +495,55 @@ impl NodeGraph {
                         | BimElement::Stair { story_id, .. }
                         | BimElement::Column { story_id, .. }
                         | BimElement::Roof { story_id, .. }
+                        | BimElement::DirectSolid { story_id, .. }
                         | BimElement::Room { story_id, .. } => *story_id,
                         _ => return Err(GraphError::Input("story-based element required".into())),
                     };
                     if !stories.contains_key(&sid) {
-                        let (_, below) = stories
-                            .range(..sid)
-                            .next_back()
-                            .ok_or(CoreError::StoryNotFound(sid))?;
-                        let height_mm = below.height_mm;
-                        let elevation_mm =
-                            below.elevation_mm + height_mm * f64::from(sid - below.id);
-                        let story = Story {
-                            id: sid,
-                            name: format!("{sid}F"),
-                            height_mm,
-                            elevation_mm,
-                        };
+                        let story = story_at(&stories, sid)?;
                         stories.insert(sid, story.clone());
                         ops.push(Op::AddStory { story });
                     }
                 }
-                let element_id = owned
-                    .get(&(node_id, output_slot))
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let id = next;
-                        next += 1;
-                        id
-                    });
-                entries.push(BakeEntry {
-                    graph_id: self.graph_id.clone(),
-                    node_id,
-                    output_slot,
-                    element_id,
-                });
-                lookup.insert(e.id(), element_id);
-                generated.push(e);
+                generated.push((node_id, output_slot, e));
             }
         }
-        generated.sort_by_key(|e| matches!(e, BimElement::Opening { .. }));
+        generated.sort_by_key(|(_, _, e)| matches!(e, BimElement::Opening { .. }));
+        let mut fingerprints = BTreeMap::new();
         let mut used = BTreeSet::new();
         let mut replaced_walls = BTreeSet::new();
-        for mut e in generated {
-            let id = lookup[&e.id()];
-            if !used.insert(id) {
-                return Err(GraphError::Conflict(format!("duplicate id {id}")));
-            }
-            assign_id(&mut e, id);
+        for (node_id, output_slot, mut e) in generated {
+            let source_id = e.id();
             if let BimElement::Opening { host_wall_id, .. } = &mut e {
                 *host_wall_id = *lookup
                     .get(host_wall_id)
                     .ok_or_else(|| GraphError::Conflict("opening host was not baked".into()))?;
             }
-            match doc.elements.get(&id) {
+            let old = owned.get(&(node_id, output_slot)).copied();
+            // A freshly constructed graph can adopt an exact match. Without
+            // proof of ownership, leave a different occupant untouched.
+            let id = if let Some(id) = old.filter(|id| {
+                assign_id(&mut e, *id);
+                verified.contains(id) || doc.elements[id] == e
+            }) {
+                id
+            } else {
+                let id = next;
+                next = next.checked_add(1).ok_or(GraphError::RowLimit)?;
+                assign_id(&mut e, id);
+                id
+            };
+            if !used.insert(id) || lookup.insert(source_id, id).is_some() {
+                return Err(GraphError::Conflict(format!("duplicate id {id}")));
+            }
+            entries.push(BakeEntry {
+                graph_id: self.graph_id.clone(),
+                node_id,
+                output_slot,
+                element_id: id,
+            });
+            fingerprints.insert(id, fingerprint(&e)?);
+            match base.elements.get(&id) {
                 Some(old) if *old == e => continue,
                 Some(old) => {
                     if matches!(old, BimElement::Wall { .. })
@@ -419,13 +556,18 @@ impl NodeGraph {
                 None => ops.push(Op::AddElement { element: e }),
             }
         }
-        let removed: BTreeSet<_> = owned
-            .values()
-            .filter(|id| !used.contains(id))
+        if amend_base.is_some() {
+            if let Some((_, removed)) = &self.cache.borrow().tip {
+                verified.extend(removed);
+            }
+        }
+        let removed: BTreeSet<_> = verified
+            .difference(&used)
             .copied()
+            .filter(|id| base.elements.contains_key(id))
             .collect();
         let mut stale = vec![];
-        for (&id, e) in &doc.elements {
+        for (&id, e) in &base.elements {
             if let BimElement::Opening { host_wall_id, .. } = e {
                 if (removed.contains(host_wall_id) || replaced_walls.contains(host_wall_id))
                     && !used.contains(&id)
@@ -442,16 +584,60 @@ impl NodeGraph {
         }
         stale.sort_by_key(|e| !matches!(e, BimElement::Opening { .. }));
         ops.extend(stale.into_iter().map(|e| Op::RemoveElement { id: e.id() }));
-        if ops.is_empty() && removed.is_empty() {
-            return Ok(doc.build_report(vec![], vec![], vec![]));
+        let report = if ops.is_empty() {
+            if amend_base.is_some() {
+                doc.undo()?
+            } else {
+                doc.build_report(vec![], vec![], vec![])
+            }
+        } else {
+            let op = Op::Batch { ops };
+            let result = if amend_base.is_some() {
+                doc.amend_last_op(doc.revision, op)?
+            } else {
+                doc.apply_op(op)?
+            };
+            self.cache.borrow_mut().tip = Some((doc.revision, removed));
+            result
+        };
+        let mut cache = self.cache.borrow_mut();
+        let previous = self.baked.replace(fingerprints);
+        let current = self.baked.borrow();
+        for (id, old) in previous {
+            if current.get(&id) != Some(&old) {
+                let history = cache.previous.entry(id).or_default();
+                if history.len() >= 200 {
+                    history.clear();
+                }
+                history.insert(old);
+            }
         }
-        let report = doc.apply_op(Op::Batch { ops })?;
+        entries.sort_by_key(|e| (e.node_id, e.output_slot));
         doc.bake_manifest
             .entries
             .retain(|e| e.graph_id != self.graph_id);
         doc.bake_manifest.entries.extend(entries);
         Ok(report)
     }
+}
+// Stable FNV-1a over the serialized element. Only bake needs an ownership
+// fingerprint. Evaluation uses in-memory revisions and never serializes meshes.
+fn fingerprint(element: &BimElement) -> Result<u64> {
+    struct Digest(u64);
+    impl std::io::Write for Digest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for &byte in bytes {
+                self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut digest = Digest(0xcbf29ce484222325);
+    serde_json::to_writer(&mut digest, element)?;
+    Ok(digest.0)
 }
 fn collect(value: PortValue, out: &mut Vec<BimElement>) {
     match value {

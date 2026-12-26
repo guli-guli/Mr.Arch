@@ -84,8 +84,17 @@ fn run(cmd: &mut Command) -> io::Result<()> {
     }
 }
 /// Use isolated folders (ODA converts entire directories), verify the binary
-/// signature, then publish without overwriting an existing drawing.
+/// signature, then atomically replace the destination on its own filesystem.
 pub fn try_convert_dxf_to_dwg(dxf_path: &Path, dwg_path: &Path) -> DwgConversionResult {
+    if dxf_path == dwg_path
+        || (dxf_path.exists()
+            && dwg_path.exists()
+            && fs::canonicalize(dxf_path).ok() == fs::canonicalize(dwg_path).ok())
+    {
+        return DwgConversionResult::Failed {
+            message: "source and destination must differ".into(),
+        };
+    }
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let suffix = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = dwg_path
@@ -142,7 +151,7 @@ pub fn try_convert_dxf_to_dwg(dxf_path: &Path, dwg_path: &Path) -> DwgConversion
                 let mut signature = [0; 6];
                 fs::File::open(&path)?.read_exact(&mut signature)?;
                 if &signature == b"AC1015" {
-                    fs::hard_link(path, dwg_path)?;
+                    fs::rename(path, dwg_path)?;
                     return Ok(DwgConversionResult::Converted {
                         converter: tool.into(),
                     });

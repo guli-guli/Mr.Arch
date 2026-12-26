@@ -334,3 +334,196 @@ fn cut_material_masks_partial_projection_on_both_sides() {
         )
     }
 }
+
+#[test]
+fn missing_story_is_skipped_and_concave_room_tag_stays_inside() {
+    let mut d = example();
+    if let BimElement::Room {
+        story_id, boundary, ..
+    } = d.elements.get_mut(&2).unwrap()
+    {
+        *story_id = 99;
+        *boundary = vec![
+            (0., 0.),
+            (5000., 0.),
+            (5000., 5000.),
+            (4000., 5000.),
+            (4000., 1000.),
+            (1000., 1000.),
+            (1000., 5000.),
+            (0., 5000.),
+        ]
+        .into_iter()
+        .map(Vec2d::from)
+        .collect();
+    }
+    let tags = |doc: &Document| {
+        slice_horizontal_plan(doc, &[], 1200.)
+            .texts
+            .into_iter()
+            .find(|t| t.layer == "A-ANNO-ROOM")
+    };
+    assert!(tags(&d).is_none());
+    if let BimElement::Room { story_id, .. } = d.elements.get_mut(&2).unwrap() {
+        *story_id = 1;
+    }
+    let p = tags(&d).unwrap().position;
+    assert!(p.x < 1000. || p.x > 4000. || p.y < 1000.);
+    assert!(p.min_element() > 0. && p.max_element() < 5000.);
+}
+#[test]
+fn scaled_section_normal_and_smooth_column_project_only_two_shafts() {
+    let doc = Document::default();
+    let plane = Plane3d::vertical_y_at(2100.);
+    let scaled = Plane3d {
+        normal: plane.normal * 7.,
+        ..plane
+    };
+    assert_eq!(
+        slice_vertical_section(&doc, &[block()], &plane),
+        slice_vertical_section(&doc, &[block()], &scaled)
+    );
+    let mut m = block();
+    m.category = ElementCategory::Column;
+    m.triangles.clear();
+    m.edges.clear();
+    for i in 0..24 {
+        let t = std::f64::consts::TAU / 24.;
+        let angle = f64::from(i) * t;
+        let p = Vec2d::from_angle(angle) * 150. + Vec2d::new(0., 3600.);
+        m.edges.push(FeatureEdge {
+            a: p.extend(0.),
+            b: p.extend(3000.),
+            normal_a: Some(Vec2d::from_angle(angle - t / 2.).extend(0.)),
+            normal_b: Some(Vec2d::from_angle(angle + t / 2.).extend(0.)),
+            kind: EdgeKind::SharpCrease,
+        });
+    }
+    let view = slice_vertical_section(&doc, &[m], &scaled);
+    assert_eq!(view.polylines.len(), 2);
+    assert!(view
+        .polylines
+        .iter()
+        .flat_map(|p| &p.points)
+        .all(|p| (p.x.abs() - 150.).abs() < 1e-6));
+}
+#[test]
+fn split_near_plane_contact_removes_entire_seam() {
+    let mut m = block();
+    m.edges.clear();
+    let face = &mut m.faces[2];
+    face.internal_contact = true;
+    face.outer_loop = vec![
+        Vec3d::new(6000., 2000., 1100. + 1e-7),
+        Vec3d::new(7500., 2000., 1100. - 1e-7),
+        Vec3d::new(12000., 2000., 1100.),
+        Vec3d::new(12000., 2000., 3100.),
+        Vec3d::new(6000., 2000., 3100.),
+    ];
+    let d = slice_horizontal_plan(&Document::default(), &[m], 1100.);
+    assert_eq!(d.polylines.len(), 1);
+    assert!(!d.polylines[0].closed);
+    assert_eq!(d.polylines[0].points.len(), 4);
+    assert!(d.polylines[0]
+        .points
+        .windows(2)
+        .all(|w| w.iter().any(|p| p.y > 2000.)));
+}
+#[test]
+fn upper_plan_bounds_projections_but_keeps_its_floor_slab() {
+    let mut d = example();
+    d.stories.insert(
+        2,
+        Story {
+            id: 2,
+            name: "2F".into(),
+            elevation_mm: 3300.,
+            height_mm: 3300.,
+        },
+    );
+    if let BimElement::Slab { story_id, .. } = d.elements.get_mut(&5).unwrap() {
+        *story_id = 2;
+    }
+    let floor = BodyMesh::from_box(
+        5,
+        "floor",
+        ElementCategory::Slab,
+        [255; 4],
+        Vec3d::new(0., 0., 3100.),
+        Vec3d::new(5000., 5000., 3300.),
+    );
+    let view = slice_horizontal_plan(&d, &[block(), floor], 4500.);
+    assert_eq!(view.polylines.len(), 1);
+    assert_eq!(view.polylines[0].element_id, 5);
+}
+
+#[test]
+fn directional_ratios_follow_exterior_normals_and_union_windows() {
+    let mut d = example();
+    let mut duplicate = d.elements[&7].clone();
+    if let BimElement::Opening { id, .. } = &mut duplicate {
+        *id = 9;
+    }
+    d.elements.insert(9, duplicate);
+    for (left, dir) in [(true, "N"), (false, "S")] {
+        if let BimElement::Wall {
+            exterior_side_left, ..
+        } = d.elements.get_mut(&1).unwrap()
+        {
+            *exterior_side_left = left;
+        }
+        let schedule = generate_bim_schedule(&d);
+        assert_eq!(schedule.wwr_by_direction[dir], 2. / 18.);
+        assert!(schedule.to_csv().contains(&format!("WWR {dir},")));
+    }
+}
+#[test]
+fn group_dictionary_has_root_reference_and_font_metadata() {
+    let raw = export_dxf_r2000(&PlanDrawing2D::default());
+    let objects = raw.split_once("2\nOBJECTS\n").unwrap().1;
+    let root = objects
+        .split_once("0\nDICTIONARY\n5\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let child = objects
+        .split_once("3\nACAD_GROUP\n350\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert!(objects.contains(&format!(
+        "0\nDICTIONARY\n5\n{child}\n330\n{root}\n100\nAcDbDictionary"
+    )));
+    assert!(raw.contains("1001\nACAD\n1000\nNoto Sans SC"));
+}
+#[test]
+fn conversion_preserves_old_file_on_error_and_replaces_on_success() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("mrarch-convert-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("plan.dxf");
+    let target = dir.join("plan.dwg");
+    fs::write(&target, b"previous drawing").unwrap();
+    assert!(matches!(
+        try_convert_dxf_to_dwg(&source, &target),
+        DwgConversionResult::Failed { .. }
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"previous drawing");
+    fs::write(
+        &source,
+        export_dxf_r2000(&slice_horizontal_plan(&example(), &[block()], 1150.)),
+    )
+    .unwrap();
+    let result = try_convert_dxf_to_dwg(&source, &target);
+    let output = fs::read(&target).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    match result {
+        DwgConversionResult::Converted { .. } => assert!(output.starts_with(b"AC1015")),
+        DwgConversionResult::Unavailable => assert_eq!(output, b"previous drawing"),
+        DwgConversionResult::Failed { message } => panic!("{message}"),
+    }
+}

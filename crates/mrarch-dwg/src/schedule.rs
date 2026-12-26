@@ -23,6 +23,9 @@ pub struct BimSchedule {
     pub glazing_area_m2: f64,
     /// Window glazing divided by gross facade area, in [0,1] for valid models.
     pub wwr: f64,
+    /// Gross-area-weighted ratios by nearest cardinal exterior normal (+Y north).
+    #[serde(default)]
+    pub wwr_by_direction: BTreeMap<String, f64>,
     pub element_counts: BTreeMap<String, usize>,
     pub rooms: Vec<RoomArea>,
     pub stair_checks: Vec<StairCheck>,
@@ -42,6 +45,9 @@ impl BimSchedule {
             ("WWR", self.wwr, "ratio"),
         ] {
             writeln!(s, "{name},,,{value:.6},{unit},").unwrap();
+        }
+        for (direction, ratio) in &self.wwr_by_direction {
+            writeln!(s, "WWR {direction},,,{ratio:.6},ratio,").unwrap();
         }
         for (kind, count) in &self.element_counts {
             writeln!(s, "Count,,{kind},{count},elements,").unwrap();
@@ -95,6 +101,8 @@ pub fn generate_bim_schedule(doc: &Document) -> BimSchedule {
         ..Default::default()
     };
     let mut cuts = BTreeMap::new();
+    let mut facades: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+    let mut directions = BTreeMap::new();
     for (&id, e) in &doc.elements {
         *s.element_counts
             .entry(format!("{:?}", e.category()))
@@ -104,8 +112,26 @@ pub fn generate_bim_schedule(doc: &Document) -> BimSchedule {
                 start,
                 end,
                 height_mm,
+                exterior_side_left,
                 ..
-            } => s.gross_wall_area_m2 += start.distance(*end) * height_mm * 1e-6,
+            } => {
+                let normal = (*end - *start).perp() * if *exterior_side_left { 1. } else { -1. };
+                let direction = if normal.x.abs() > normal.y.abs() {
+                    if normal.x > 0. {
+                        "E"
+                    } else {
+                        "W"
+                    }
+                } else if normal.y > 0. {
+                    "N"
+                } else {
+                    "S"
+                };
+                directions.insert(id, direction);
+                let gross = start.distance(*end) * height_mm * 1e-6;
+                facades.entry(direction).or_default().0 += gross;
+                s.gross_wall_area_m2 += gross;
+            }
             BimElement::Room { name, boundary, .. } => {
                 let area_m2 = polygon_area_2d(boundary) * 1e-6;
                 s.net_room_area_m2 += area_m2;
@@ -168,11 +194,18 @@ pub fn generate_bim_schedule(doc: &Document) -> BimSchedule {
         }
     }
     s.net_wall_area_m2 = s.gross_wall_area_m2;
-    for ((_, windows), rects) in cuts {
+    for ((host, windows), rects) in cuts {
         if windows {
-            s.glazing_area_m2 += area(&rects)
+            let glazing = area(&rects);
+            facades.entry(directions[&host]).or_default().1 += glazing;
+            s.glazing_area_m2 += glazing
         } else {
             s.net_wall_area_m2 -= area(&rects)
+        }
+    }
+    for (direction, (gross, glazed)) in facades {
+        if gross > 0. {
+            s.wwr_by_direction.insert(direction.into(), glazed / gross);
         }
     }
     s.net_wall_area_m2 = s.net_wall_area_m2.max(0.);

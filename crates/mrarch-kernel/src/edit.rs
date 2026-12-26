@@ -94,55 +94,57 @@ pub fn push_pull_face(
         })
         .max_by(|a, b| a.1.total_cmp(&b.1));
     let delta = n * opposite.map_or(distance_mm, |(_, d)| d);
-    let shared = |p: Vec3d| loops(f).flatten().any(|v| v.distance(p) < EPS);
-    let inset = mesh.faces.iter().any(|g| {
-        g.id != face_id && g.normal.dot(n) > 1. - EPS && loops(g).flatten().any(|p| shared(*p))
-    });
-    let mut extra = vec![];
-    for ring in loops(f) {
-        for (a, b) in pairs(ring) {
-            let side = mesh.faces.iter().find(|g| {
-                g.normal.dot(n).abs() < EPS
-                    && loops(g)
-                        .any(|r| pairs(r).any(|(p, q)| a.distance(q) < EPS && b.distance(p) < EPS))
-            });
-            if side.is_none() || inset {
-                extra.push((a, b))
+    // A split cap can meet a portion of a longer exterior edge. Insert
+    // matching vertices first, then move only the shared intervals.
+    conform(&mut m);
+    let selected = m.faces.iter().find(|g| g.id == face_id).unwrap().clone();
+    let mut extra: Vec<_> = loops(&selected).flat_map(|r| pairs(r)).collect();
+    for g in &mut m.faces {
+        if g.id == face_id {
+            for p in g.outer_loop.iter_mut().chain(g.holes.iter_mut().flatten()) {
+                *p += delta;
             }
-        }
-    }
-    if !inset {
-        for g in &mut m.faces {
-            if g.id != face_id && g.normal.dot(n).abs() > EPS {
-                continue;
-            }
-            for r in std::iter::once(&mut g.outer_loop).chain(&mut g.holes) {
-                for p in r.iter_mut() {
-                    if shared(*p) {
-                        *p += delta
+        } else if g.normal.dot(n).abs() < EPS {
+            for ring in std::iter::once(&mut g.outer_loop).chain(&mut g.holes) {
+                let mut updated = vec![];
+                for (p, q) in pairs(ring) {
+                    updated.push(p);
+                    if let Some(i) = extra
+                        .iter()
+                        .position(|(a, b)| a.distance(q) < EPS && b.distance(p) < EPS)
+                    {
+                        extra.swap_remove(i);
+                        updated.extend([p + delta, q + delta]);
                     }
                 }
-                r.dedup_by(|a, b| a.distance(*b) < EPS);
-                if r.len() > 1 && r[0].distance(*r.last().unwrap()) < EPS {
-                    r.pop();
+                if updated.len() != ring.len() {
+                    simplify_loop(&mut updated);
+                    *ring = updated;
                 }
             }
-        }
-    } else if let Some(g) = m.faces.iter_mut().find(|g| g.id == face_id) {
-        for p in g.outer_loop.iter_mut().chain(g.holes.iter_mut().flatten()) {
-            *p += delta;
         }
     }
     if let Some((id, _)) = opposite {
-        let g = m.faces.iter_mut().find(|g| g.id == id).unwrap();
-        let ring: Vec<_> = f.outer_loop.iter().map(|p| *p + delta).collect();
-        if g.outer_loop
+        // A cut touching the rim is a notch, not a hole sharing an edge.
+        conform(&mut m);
+        let cut = m
+            .faces
             .iter()
-            .all(|p| ring.iter().any(|q| p.distance(*q) < EPS))
-        {
-            g.outer_loop.clear();
-        } else {
-            g.holes.push(ring)
+            .find(|g| g.id == face_id)
+            .unwrap()
+            .outer_loop
+            .clone();
+        let g = m.faces.iter_mut().find(|g| g.id == id).unwrap();
+        let boundaries = merge_loops(&[std::mem::take(&mut g.outer_loop), cut])?;
+        for ring in boundaries {
+            if normal(&ring).dot(g.normal) > 0. {
+                if !g.outer_loop.is_empty() {
+                    return Err(Geometry("cut splits opposite face"));
+                }
+                g.outer_loop = ring;
+            } else {
+                g.holes.push(ring);
+            }
         }
         m.faces
             .retain(|g| g.id != face_id && normal(&g.outer_loop) != Vec3d::ZERO);
@@ -153,6 +155,7 @@ pub fn push_pull_face(
     for (i, g) in m.faces.iter_mut().enumerate() {
         g.id = i;
     }
+    conform(&mut m);
     rebuild(&mut m)?;
     Ok(m)
 }
@@ -234,7 +237,7 @@ pub struct SnapResult {
     pub element_id: Option<ElementId>,
 }
 
-/// Axis locks and parallel guide lines use world zero as the inference anchor.
+/// Use infer_snap_with_anchor for an axis through the current drawing point.
 /// Feature points take priority over continuous edge projections.
 pub fn infer_snap(
     cursor: Vec3d,
@@ -243,11 +246,23 @@ pub fn infer_snap(
     grid_mm: f64,
     tolerance_mm: f64,
 ) -> SnapResult {
+    infer_snap_with_anchor(cursor, None, bodies, axis_lock, grid_mm, tolerance_mm)
+}
+
+pub fn infer_snap_with_anchor(
+    cursor: Vec3d,
+    anchor: Option<Vec3d>,
+    bodies: &[BodyMesh],
+    axis_lock: Option<Vec3d>,
+    grid_mm: f64,
+    tolerance_mm: f64,
+) -> SnapResult {
     use SnapKind as K;
+    let project = |base: Vec3d, u: Vec3d| base + u * (cursor - base).dot(u);
     if let Some(u) = axis_lock.and_then(|d| d.try_normalize()) {
         return SnapResult {
             kind: K::AxisLock,
-            point: u * cursor.dot(u),
+            point: project(anchor.unwrap_or(Vec3d::ZERO), u),
             element_id: None,
         };
     }
@@ -280,8 +295,12 @@ pub fn infer_snap(
                 let s = (cursor - e.a).dot(u);
                 if (0.0..=e.a.distance(e.b)).contains(&s) {
                     candidate(e.a + u * s, K::Perpendicular, 1)
+                } else {
+                    candidate(e.a + u * s, K::Parallel, 2);
                 }
-                candidate(u * cursor.dot(u), K::Parallel, 2);
+                if let Some(base) = anchor {
+                    candidate(project(base, u), K::Parallel, 2);
+                }
             }
         }
         if let Some(bb) = body.bbox() {
@@ -289,7 +308,19 @@ pub fn infer_snap(
         }
         for f in &body.faces {
             if !f.internal_contact && !f.outer_loop.is_empty() {
-                let center = f.outer_loop.iter().sum::<Vec3d>() / f.outer_loop.len() as f64;
+                let o = f.outer_loop[0];
+                let mut moment = Vec3d::ZERO;
+                let mut area = 0.;
+                for (a, b) in loops(f).flat_map(|r| pairs(r)) {
+                    let (a, b) = (a - o, b - o);
+                    let weight = a.cross(b).dot(f.normal);
+                    moment += (a + b) * weight;
+                    area += weight;
+                }
+                if area.abs() < EPS {
+                    continue;
+                }
+                let center = o + moment / (3. * area);
                 if contains(f, center) {
                     candidate(center, K::Center, 0)
                 }

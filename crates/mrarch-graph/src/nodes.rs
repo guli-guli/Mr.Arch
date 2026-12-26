@@ -43,13 +43,67 @@ impl Args {
     }
     fn curve(&self) -> Result<&[Vec2d]> {
         match self.0.get("curve") {
-            Some(V::Polyline(p)) if p.len() >= 3 && p.iter().all(|p| p.is_finite()) => Ok(p),
+            Some(V::Polyline(p)) => profile(p),
             _ => Err(GraphError::Input("curve".into())),
         }
     }
 }
 
-pub(super) fn evaluate(id: u64, kind: NodeKind, mode: LacingMode, mut inputs: Inputs) -> Result<V> {
+const EPS: f64 = 1e-6;
+fn profile(mut p: &[Vec2d]) -> Result<&[Vec2d]> {
+    while p.len() > 1 && p[0].distance(p[p.len() - 1]) < EPS {
+        p = &p[..p.len() - 1];
+    }
+    let area = polygon_area_2d(p);
+    if p.len() < 3
+        || !area.is_finite()
+        || area < EPS
+        || p.iter()
+            .enumerate()
+            .any(|(i, a)| !a.is_finite() || a.distance(p[(i + 1) % p.len()]) < EPS)
+    {
+        return Err(GraphError::Input("degenerate profile".into()));
+    }
+    Ok(p)
+}
+
+// Reject non-adjacent edge crossings, including pinched or overlapping offsets.
+fn simple(p: &[Vec2d]) -> Result<()> {
+    let n = p.len();
+    let mut edges: Vec<_> = (0..n).map(|i| (i, p[i], p[(i + 1) % n])).collect();
+    edges.sort_by(|(_, a, b), (_, c, d)| a.x.min(b.x).total_cmp(&c.x.min(d.x)));
+    for (index, &(i, a, b)) in edges.iter().enumerate() {
+        for &(j, c, d) in &edges[index + 1..] {
+            if c.x.min(d.x) > a.x.max(b.x) {
+                break;
+            }
+            if i.abs_diff(j) == 1 || i.abs_diff(j) == n - 1 {
+                continue;
+            }
+            if a.max(b).cmplt(c.min(d)).any() || c.max(d).cmplt(a.min(b)).any() {
+                continue;
+            }
+            let straddles = |a: Vec2d, b: Vec2d, c: Vec2d, d: Vec2d| {
+                (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) <= 0.
+            };
+            if straddles(a, b, c, d) && straddles(c, d, a, b) {
+                return Err(GraphError::Input("self-intersecting profile".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn evaluate(
+    id: u64,
+    kind: NodeKind,
+    mode: LacingMode,
+    mut inputs: Inputs,
+    stories: &BTreeMap<StoryId, Story>,
+) -> Result<V> {
+    if kind == Polygon2D && matches!(inputs.get("points"),Some(V::List(l)) if l.is_empty()) {
+        return Ok(V::List(vec![]));
+    }
     // Aggregate ports consume the collection itself. All other ports lace.
     let mut aggregate = Inputs::new();
     for k in ["holes", "points"] {
@@ -69,7 +123,7 @@ pub(super) fn evaluate(id: u64, kind: NodeKind, mode: LacingMode, mut inputs: In
                 .chain(aggregate.clone())
                 .collect(),
         );
-        let value = compute(kind, args)?;
+        let value = compute(kind, args, stories)?;
         match value {
             V::List(items) => out.extend(items),
             v => out.push(v),
@@ -106,7 +160,7 @@ pub(super) fn evaluate(id: u64, kind: NodeKind, mode: LacingMode, mut inputs: In
         Ok(V::List(out))
     }
 }
-fn compute(kind: NodeKind, a: Args) -> Result<V> {
+fn compute(kind: NodeKind, a: Args, stories: &BTreeMap<StoryId, Story>) -> Result<V> {
     let origin = a.point("origin", Vec2d::ZERO)?;
     let name = a.text("name", &format!("{kind:?}"))?;
     let story_id = a.count("story", 1)? as u32;
@@ -132,19 +186,18 @@ fn compute(kind: NodeKind, a: Args) -> Result<V> {
             a.num("depth", 300.)?,
         )),
         Polygon2D => {
-            if let Some(V::List(items)) = a.0.get("points") {
-                V::Polyline(
-                    items
-                        .iter()
-                        .map(|v| {
-                            if let V::Vec2(p) = v {
-                                Ok(*p)
-                            } else {
-                                Err(GraphError::Input("points".into()))
-                            }
-                        })
-                        .collect::<Result<_>>()?,
-                )
+            if let Some(value) = a.0.get("points") {
+                let V::List(items) = value else {
+                    return Err(GraphError::Input("points".into()));
+                };
+                let points = items
+                    .iter()
+                    .map(|v| match v {
+                        V::Vec2(p) if p.is_finite() => Ok(*p),
+                        _ => Err(GraphError::Input("points".into())),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                V::Polyline(profile(&points)?.to_vec())
             } else {
                 let n = a.count("sides", 6)?;
                 if n < 3 {
@@ -211,17 +264,33 @@ fn compute(kind: NodeKind, a: Args) -> Result<V> {
         OffsetCurve => {
             let pts = a.curve()?;
             let n = pts.len();
-            let distance = a.num("delta", 0.)? * mrarch_core::units::signed_area_2d(pts).signum();
+            simple(pts)?;
+            let area = mrarch_core::units::signed_area_2d(pts);
+            let distance = a.num("delta", 0.)? * area.signum();
             let mut result = vec![];
             for i in 0..n {
-                let u = (pts[i] - pts[(i + n - 1) % n]).normalize();
-                let v = (pts[(i + 1) % n] - pts[i]).normalize();
+                let u = (pts[i] - pts[(i + n - 1) % n])
+                    .try_normalize()
+                    .ok_or_else(|| GraphError::Input("offset edge".into()))?;
+                let v = (pts[(i + 1) % n] - pts[i])
+                    .try_normalize()
+                    .ok_or_else(|| GraphError::Input("offset edge".into()))?;
                 let m = (u + v).perp() / (1. + u.dot(v));
                 if !m.is_finite() {
                     return Err(GraphError::Input("invalid offset edge".into()));
                 }
                 result.push(pts[i] - distance * m.clamp_length_max(2.5))
             }
+            if profile(&result)?.len() != n
+                || area * mrarch_core::units::signed_area_2d(&result) <= 0.
+                || (0..n).any(|i| {
+                    let j = (i + 1) % n;
+                    (result[j] - result[i]).dot(pts[j] - pts[i]) <= 0.
+                })
+            {
+                return Err(GraphError::Input("offset collapsed".into()));
+            }
+            simple(&result)?;
             V::Polyline(result)
         }
         WallNode => V::Element(BimElement::Wall {
@@ -350,8 +419,16 @@ fn compute(kind: NodeKind, a: Args) -> Result<V> {
         }),
         ExtrudeSolidNode => V::Mesh(extrude(name, a.curve()?, a.num("base", 0.)?, height_mm)?),
         StoryRepeaterNode => {
-            let Some(V::Element(e)) = a.0.get("element") else {
-                return Err(GraphError::Input("element".into()));
+            let e = match a.0.get("element") {
+                Some(V::Element(e)) => e.clone(),
+                Some(V::Mesh(mesh)) => BimElement::DirectSolid {
+                    id: mesh.element_id,
+                    name: mesh.name.clone(),
+                    story_id: 1,
+                    layer: "Solids".into(),
+                    mesh: mesh.clone(),
+                },
+                _ => return Err(GraphError::Input("element".into())),
             };
             let mut items = vec![];
             for i in 0..count {
@@ -362,7 +439,8 @@ fn compute(kind: NodeKind, a: Args) -> Result<V> {
                     | BimElement::Stair { story_id, .. }
                     | BimElement::Wall { story_id, .. }
                     | BimElement::Room { story_id, .. } => story_id,
-                    BimElement::Roof { story_id, .. } => story_id,
+                    BimElement::Roof { story_id, .. }
+                    | BimElement::DirectSolid { story_id, .. } => story_id,
                     _ => return Err(GraphError::Input("expected story-based element".into())),
                 };
                 let first = if a.0.contains_key("story") {
@@ -374,13 +452,32 @@ fn compute(kind: NodeKind, a: Args) -> Result<V> {
                     .checked_add(i as u32)
                     .filter(|s| *s < u32::MAX)
                     .ok_or(GraphError::RowLimit)?;
-                let levels = f64::from(target) - f64::from(*story);
+                let dz = if a.0.contains_key("spacing") || stories.is_empty() {
+                    (f64::from(target) - f64::from(*story)) * a.num("spacing", 3300.)?
+                } else {
+                    story_at(stories, target)?.elevation_mm
+                        - story_at(stories, *story)?.elevation_mm
+                };
                 *story = target;
-                if let BimElement::Roof {
-                    base_elevation_mm, ..
-                } = &mut item
-                {
-                    *base_elevation_mm += levels * a.num("spacing", 3300.)?;
+                match &mut item {
+                    BimElement::Roof {
+                        base_elevation_mm, ..
+                    } => *base_elevation_mm += dz,
+                    BimElement::DirectSolid { mesh, .. } => {
+                        for p in &mut mesh.vertices {
+                            p.z += dz;
+                        }
+                        for f in &mut mesh.faces {
+                            for p in f.outer_loop.iter_mut().chain(f.holes.iter_mut().flatten()) {
+                                p.z += dz;
+                            }
+                        }
+                        for edge in &mut mesh.edges {
+                            edge.a.z += dz;
+                            edge.b.z += dz;
+                        }
+                    }
+                    _ => {}
                 }
                 items.push(V::Element(item))
             }
@@ -393,7 +490,8 @@ fn compute(kind: NodeKind, a: Args) -> Result<V> {
 // Ear clipping for simple, potentially concave graph curves. No kernel
 // dependency is needed to return a complete editable preview mesh.
 fn extrude(name: String, p: &[Vec2d], z: f64, h: f64) -> Result<BodyMesh> {
-    if h <= 0. || polygon_area_2d(p) < 1e-8 {
+    simple(p)?;
+    if h <= 0. || !(z + h).is_finite() || z + h <= z {
         return Err(GraphError::Input("extrusion".into()));
     }
     let mut ring = p.to_vec();
@@ -476,6 +574,9 @@ fn extrude(name: String, p: &[Vec2d], z: f64, h: f64) -> Result<BodyMesh> {
             (s, r, Vec3d::Z),
             (p, s, side((i + n - 1) % n)),
         ] {
+            if side(i).dot(other) > 1. - 1e-10 {
+                continue;
+            }
             m.edges.push(FeatureEdge {
                 a,
                 b,

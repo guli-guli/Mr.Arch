@@ -188,6 +188,7 @@ fn rebuild(m: &mut BodyMesh) -> Result<(), KernelError> {
             .filter(|e| {
                 !(m.category == ElementCategory::Wall
                     && e.normal_b.is_none()
+                    && e.normal_a.is_some_and(|n| n.z.abs() > 1. - EPS)
                     && (e.a.z - e.b.z).abs() < EPS)
             })
             .filter(|e| !matches!((e.normal_a,e.normal_b),(Some(a),Some(b)) if a.dot(b)>1.-1e-10)),
@@ -266,6 +267,59 @@ pub fn blondel_check(stair: &BimElement) -> Option<BlondelCheck> {
     })
 }
 
+// Cancel paired half-edges, then trace each connected planar boundary.
+fn merge_loops(rings: &[Vec<Vec3d>]) -> Result<Vec<Vec<Vec3d>>, KernelError> {
+    let mut edges: Vec<(Vec3d, Vec3d)> = vec![];
+    for (a, b) in rings.iter().flat_map(|ring| pairs(ring)) {
+        if a.distance(b) < EPS {
+            continue;
+        }
+        if let Some(i) = edges
+            .iter()
+            .position(|(c, d)| a.distance(*d) < EPS && b.distance(*c) < EPS)
+        {
+            edges.swap_remove(i);
+        } else {
+            edges.push((a, b));
+        }
+    }
+    let mut result = vec![];
+    while let Some((start, mut end)) = edges.pop() {
+        let mut ring = vec![start];
+        while end.distance(start) > EPS {
+            ring.push(end);
+            let i = edges
+                .iter()
+                .position(|(a, _)| a.distance(end) < EPS)
+                .ok_or(Geometry("open planar boundary"))?;
+            end = edges.swap_remove(i).1;
+        }
+        simplify_loop(&mut ring);
+        if ring.len() >= 3 {
+            result.push(ring);
+        }
+    }
+    Ok(result)
+}
+
+fn simplify_loop(r: &mut Vec<Vec3d>) {
+    let mut i = 0;
+    while r.len() >= 3 && i < r.len() {
+        let prev = r[(i + r.len() - 1) % r.len()];
+        let next = r[(i + 1) % r.len()];
+        let (a, b) = (r[i] - prev, next - r[i]);
+        if a.length() < EPS
+            || b.length() < EPS
+            || a.cross(b).length() < EPS * a.length().max(b.length())
+        {
+            r.remove(i);
+            i = i.saturating_sub(1);
+        } else {
+            i += 1
+        }
+    }
+}
+
 fn roof(
     m: &mut BodyMesh,
     p: &[Vec2d],
@@ -324,15 +378,21 @@ fn roof(
         // Triangulate the footprint first, then split each triangle so that
         // concave footprints can have disconnected roof slopes.
         let xy: Vec<_> = outline.iter().flat_map(|p| p.to_array()).collect();
+        let mut slopes = [vec![], vec![]];
         for tri in earcutr::earcut(&xy, &[], 2)
             .map_err(|_| Geometry("invalid roof"))?
             .as_chunks::<3>()
             .0
         {
             let poly = oriented(&tri.iter().map(|&i| outline[i]).collect::<Vec<_>>(), true);
-            for sign in [-1., 1.] {
+            for (pieces, sign) in slopes.iter_mut().zip([-1., 1.]) {
                 let clipped = walls::clip(&poly, axis * mid, axis * sign);
-                face(m, clipped.into_iter().map(top).collect());
+                pieces.push(clipped.into_iter().map(top).collect());
+            }
+        }
+        for pieces in slopes {
+            for boundary in merge_loops(&pieces)? {
+                face(m, boundary);
             }
         }
         for (a, b) in pairs(&rim) {
@@ -417,17 +477,21 @@ pub fn tessellate_element(doc: &Document, e: &BimElement) -> Result<Vec<BodyMesh
             let ring = (0..24)
                 .map(|i| {
                     *center
-                        + Vec2d::from_angle(f64::from(i) * std::f64::consts::TAU / 24.) * w * 0.5
+                        + Vec2d::from_angle(f64::from(i) * std::f64::consts::TAU / 24.)
+                            * Vec2d::new(w, d)
+                            * 0.5
                 })
                 .collect();
             prism(&mut m, &[ring], |p| p.extend(z), Vec3d::Z * *height_mm);
             rebuild(&mut m)?;
             for (n, p) in m.normals.iter_mut().zip(&m.vertices) {
                 if n.z.abs() < EPS {
-                    *n = (p.truncate() - *center).normalize().extend(0.)
+                    *n = ((p.truncate() - *center) / Vec2d::new(w * w, d * d))
+                        .normalize()
+                        .extend(0.)
                 }
             }
-            m.edges.retain(|edge| (edge.b.z - edge.a.z).abs() < EPS);
+            // Keep the facet normals on vertical silhouette candidates.
             return Ok(vec![m]);
         }
         BimElement::Roof {

@@ -148,6 +148,11 @@ impl<'a> Run<'a> {
         self.q
             .map(|q| self.point(if end { self.len } else { 0. }, q))
     }
+    fn footprint(&self) -> Cell {
+        let [a, b] = self.ends(false);
+        let [c, d] = self.ends(true);
+        vec![a, c, d, b]
+    }
     fn cells(&self, walls: &[Run], z: f64) -> Vec<Cell> {
         if z <= self.z || z >= self.top {
             return vec![];
@@ -160,10 +165,42 @@ impl<'a> Run<'a> {
                 continue;
             }
             let dir = if i == 0 { self.u } else { -self.u };
-            for w in walls {
-                if w.el.id() == self.el.id() || !w.incident(p) || !w.filled(p, z) {
-                    continue;
+            let mut incident: Vec<_> = walls
+                .iter()
+                .filter(|w| w.incident(p) && w.filled(p, z))
+                .collect();
+            // Through walls and opposing rays form the host. At a multi-way
+            // junction, partition the union in a geometry-defined order.
+            let ray = |w: &Run| if p.distance(w.b) < EPS { -w.u } else { w.u };
+            let through = |w: &Run| p.distance(w.a) >= EPS && p.distance(w.b) >= EPS;
+            if incident.len() > 2 {
+                let directions: Vec<_> = incident.iter().map(|w| ray(w)).collect();
+                let priority = |w: &Run| {
+                    if through(w) {
+                        0
+                    } else if directions.iter().any(|d| d.dot(ray(w)) < -1. + 1e-12) {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                incident.sort_by(|a, b| {
+                    priority(a)
+                        .cmp(&priority(b))
+                        .then_with(|| ray(a).to_angle().total_cmp(&ray(b).to_angle()))
+                        .then_with(|| b.len.total_cmp(&a.len))
+                        .then_with(|| a.q[0].total_cmp(&b.q[0]))
+                        .then_with(|| a.q[1].total_cmp(&b.q[1]))
+                });
+                for w in incident {
+                    if w.el.id() == self.el.id() {
+                        break;
+                    }
+                    masks.push(w.footprint());
                 }
+                continue;
+            }
+            if let Some(w) = incident.into_iter().find(|w| w.el.id() != self.el.id()) {
                 let at_start = p.distance(w.a) < EPS;
                 let at_end = p.distance(w.b) < EPS;
                 let outgoing = if at_end { -w.u } else { w.u };
@@ -182,28 +219,27 @@ impl<'a> Run<'a> {
                         q.reverse()
                     }
                     let points = [hit(ends[i][0], q[0]), hit(ends[i][1], q[1])];
+                    // Measure the limit from the offset centerline intersection.
+                    let center = points[0].midpoint(points[1]);
                     let scale = (self.q[1] - self.q[0]).max(w.q[1] - w.q[0]) * 0.5;
                     let fits = points.iter().all(|r| {
                         let v = *r - p;
-                        v.length() <= 2.5 * scale
+                        r.distance(center) <= 2.5 * scale
+                            && v.length() <= 5. * scale
                             && v.dot(dir) < self.len * 0.5 - EPS
                             && v.dot(outgoing) < w.len * 0.5 - EPS
                     });
                     if fits {
                         ends[i] = points;
-                    } else if self.el.id() > w.el.id() {
-                        // At acute angles the finite end of the main run can
-                        // leave a tiny disconnected sliver on its far side.
-                        // Trim to its near face when the branch ends alongside it.
-                        let side = dir.dot(w.u.perp()).signum();
-                        let far = p + dir * self.len;
-                        let q = w.q[usize::from(side > 0.)];
-                        if (far - p).dot(outgoing) > EPS && (far - p).dot(outgoing) <= w.len + EPS {
+                    } else if dir.to_angle().total_cmp(&outgoing.to_angle()).is_gt() {
+                        // Clip the branch against the near supporting plane even
+                        // if its far end extends beyond the host.
+                        if dir.dot(outgoing) > EPS {
+                            let side = dir.dot(w.u.perp()).signum();
+                            let q = w.q[usize::from(side > 0.)];
                             butt_planes.push((w.point(0., q), w.u.perp() * side));
                         } else {
-                            let [a, b] = w.ends(false);
-                            let [c, d] = w.ends(true);
-                            masks.push(vec![a, c, d, b]);
+                            masks.push(w.footprint());
                         }
                     }
                 } else {
@@ -215,12 +251,9 @@ impl<'a> Run<'a> {
                     }) {
                         ends[i] = pts;
                     } else {
-                        let [a, b] = w.ends(false);
-                        let [c, d] = w.ends(true);
-                        masks.push(vec![a, c, d, b]);
+                        masks.push(w.footprint());
                     }
                 }
-                break;
             }
         }
         let [[a, b], [c, d]] = ends;
@@ -248,47 +281,77 @@ impl<'a> Run<'a> {
     }
 }
 
-fn vertical(m: &mut BodyMesh, cells: &[Vec<Cell>], z: f64, top: f64) {
+struct Corner {
+    point: Vec2d,
+    z: f64,
+    top: f64,
+    owner: ElementId,
+    normal: Vec3d,
+}
+fn vertical(
+    m: &mut BodyMesh,
+    cells: &[Vec<Cell>],
+    walls: &[Run],
+    z: f64,
+    top: f64,
+    corners: &mut Vec<Corner>,
+) {
     // Split the host at all branch endpoints before classifying contacts.
-    for (index, poly) in cells[0].iter().enumerate() {
-        for (a, b) in pairs(poly) {
-            let u = (b - a).normalize_or_zero();
-            let mut marks = vec![0., a.distance(b)];
-            let mut spans = vec![];
-            for (owner, set) in cells.iter().enumerate() {
-                for (k, other) in set.iter().enumerate() {
-                    if owner == 0 && index == k {
-                        continue;
-                    }
-                    for (c, d) in pairs(other) {
-                        if (c - a).perp_dot(u).abs() > EPS || (d - a).perp_dot(u).abs() > EPS {
+    for (current, set) in cells.iter().enumerate() {
+        for (index, poly) in set.iter().enumerate() {
+            for (a, b) in pairs(poly) {
+                let u = (b - a).normalize_or_zero();
+                let mut marks = vec![0., a.distance(b)];
+                let mut spans = vec![];
+                for (owner, set) in cells.iter().enumerate() {
+                    for (k, other) in set.iter().enumerate() {
+                        if owner == current && index == k {
                             continue;
                         }
-                        let lo = (d - a).dot(u).max(0.);
-                        let hi = (c - a).dot(u).min(a.distance(b));
-                        if hi - lo > EPS {
-                            marks.extend([lo, hi]);
-                            spans.push((lo, hi, owner));
+                        for (c, d) in pairs(other) {
+                            if (c - a).perp_dot(u).abs() > EPS || (d - a).perp_dot(u).abs() > EPS {
+                                continue;
+                            }
+                            let lo = (d - a).dot(u).max(0.);
+                            let hi = (c - a).dot(u).min(a.distance(b));
+                            if hi - lo > EPS {
+                                marks.extend([lo, hi]);
+                                spans.push((lo, hi, owner));
+                            }
                         }
                     }
                 }
-            }
-            marks.sort_by(f64::total_cmp);
-            for win in marks.windows(2) {
-                let (s, t) = (win[0], win[1]);
-                if t - s < EPS {
-                    continue;
-                }
-                let contact = spans
-                    .iter()
-                    .find(|(l, h, _)| *l <= s + EPS && *h >= t - EPS);
-                if matches!(contact, Some((_, _, 0))) {
-                    continue;
-                }
-                let (x, y) = (a + u * s, a + u * t);
-                quad(m, x.extend(z), y.extend(z), y.extend(top), x.extend(top));
-                if contact.is_some() {
-                    m.faces.last_mut().unwrap().internal_contact = true
+                marks.sort_by(f64::total_cmp);
+                for win in marks.windows(2) {
+                    let (s, t) = (win[0], win[1]);
+                    if t - s < EPS {
+                        continue;
+                    }
+                    let contact = spans
+                        .iter()
+                        .find(|(l, h, _)| *l <= s + EPS && *h >= t - EPS);
+                    if matches!(contact, Some((_, _, owner)) if *owner == current) {
+                        continue;
+                    }
+                    let (x, y) = (a + u * s, a + u * t);
+                    if current != 0 {
+                        if contact.is_none() {
+                            for point in [x, y] {
+                                corners.push(Corner {
+                                    point,
+                                    z,
+                                    top,
+                                    owner: walls[current].el.id(),
+                                    normal: (-u.perp()).extend(0.),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    quad(m, x.extend(z), y.extend(z), y.extend(top), x.extend(top));
+                    if contact.is_some() {
+                        m.faces.last_mut().unwrap().internal_contact = true
+                    }
                 }
             }
         }
@@ -329,6 +392,7 @@ pub(super) fn build(doc: &Document, e: &BimElement) -> Result<Vec<BodyMesh>, Ker
     levels.dedup_by(|a, b| (*a - *b).abs() < EPS);
     let mut m = empty(e, [230, 225, 212, 255]);
     let mut prev = vec![];
+    let mut corners = vec![];
     for (idx, &z) in levels.iter().enumerate() {
         let top = levels.get(idx + 1).copied().unwrap_or(z);
         let mut cells: Vec<_> = walls
@@ -336,7 +400,7 @@ pub(super) fn build(doc: &Document, e: &BimElement) -> Result<Vec<BodyMesh>, Ker
             .map(|r| r.cells(&walls, (top + z) * 0.5))
             .collect();
         if top > z {
-            vertical(&mut m, &cells, z, top)
+            vertical(&mut m, &cells, &walls, z, top, &mut corners)
         }
         let current = std::mem::take(&mut cells[0]);
         for p in subtract(prev.clone(), &current) {
@@ -348,6 +412,40 @@ pub(super) fn build(doc: &Document, e: &BimElement) -> Result<Vec<BodyMesh>, Ker
         prev = current;
     }
     rebuild(&mut m)?;
+    // Each physical corner is emitted once with both exterior normals. Flat
+    // continuations of split walls have no crease.
+    m.edges.retain_mut(|edge| {
+        if edge.normal_b.is_some() {
+            return true;
+        }
+        if (edge.a.z - edge.b.z).abs() < EPS {
+            // A surviving horizontal boundary belongs to an exposed facade
+            // meeting a neighboring cap. Winding distinguishes top from soffit.
+            let tangent = (edge.b - edge.a).normalize();
+            edge.normal_b = edge
+                .normal_a
+                .map(|n| Vec3d::Z * n.cross(tangent).z.signum());
+            edge.kind = EdgeKind::SharpCrease;
+            return true;
+        }
+        let mid = edge.a.midpoint(edge.b);
+        let Some(mate) = corners
+            .iter()
+            .find(|c| c.z < mid.z && mid.z < c.top && c.point.distance(mid.truncate()) < EPS)
+        else {
+            return true;
+        };
+        if mate.owner < e.id()
+            || edge
+                .normal_a
+                .is_some_and(|a| a.dot(mate.normal) > 1. - 1e-10)
+        {
+            return false;
+        }
+        edge.normal_b = Some(mate.normal);
+        edge.kind = EdgeKind::SharpCrease;
+        true
+    });
     let mut bodies = vec![m];
     for c in &w.cuts {
         let BimElement::Opening { opening_kind, .. } = c.el else {

@@ -162,6 +162,11 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
         w.pair(42, 2.5);
         w.pair(3, font);
         w.pair(4, "");
+        if name == "MRARCH_CJK" {
+            w.pair(1001, "ACAD");
+            w.pair(1000, "Noto Sans SC");
+            w.pair(1071, 0);
+        }
     }
     w.pair(0, "ENDTAB");
     let table = w.table("APPID", 1);
@@ -279,7 +284,13 @@ pub fn export_dxf_r2000(drawing: &PlanDrawing2D) -> String {
     }
     w.pair(0, "ENDSEC");
     w.section("OBJECTS");
-    w.record("DICTIONARY", 0);
+    let root = w.record("DICTIONARY", 0);
+    w.pair(100, "AcDbDictionary");
+    w.pair(281, 1);
+    w.pair(3, "ACAD_GROUP");
+    let groups = w.next;
+    w.pair(350, format_args!("{groups:X}"));
+    w.record("DICTIONARY", root);
     w.pair(100, "AcDbDictionary");
     w.pair(281, 1);
     w.pair(0, "ENDSEC");
