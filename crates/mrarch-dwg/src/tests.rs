@@ -1,0 +1,529 @@
+use super::*;
+fn block() -> BodyMesh {
+    BodyMesh::from_box(
+        1,
+        "Block",
+        ElementCategory::Wall,
+        [255; 4],
+        Vec3d::new(6000., 2000., 100.),
+        Vec3d::new(12000., 2200., 3100.),
+    )
+}
+fn example() -> Document {
+    let mut doc = Document::default();
+    let mut elements = vec![
+        BimElement::Wall {
+            id: 1,
+            name: "Wall".into(),
+            story_id: 1,
+            layer: String::new(),
+            start: Vec2d::new(6000., 2100.),
+            end: Vec2d::new(12000., 2100.),
+            height_mm: 3000.,
+            base_offset_mm: 100.,
+            thickness_mm: 200.,
+            justification: WallJustification::Center,
+            exterior_side_left: true,
+            material: String::new(),
+        },
+        BimElement::Room {
+            id: 2,
+            name: "茶室, \"A\"".into(),
+            story_id: 1,
+            category: String::new(),
+            boundary: Document::rect_loop(6000., 2200., 6000., 4000.),
+        },
+        BimElement::Column {
+            id: 3,
+            name: "Post".into(),
+            story_id: 1,
+            layer: String::new(),
+            center: Vec2d::new(8000., 2100.),
+            width_mm: 200.,
+            depth_mm: 200.,
+            height_mm: 3000.,
+            circular: true,
+            material: String::new(),
+        },
+        BimElement::Stair {
+            id: 4,
+            name: "Stair".into(),
+            story_id: 1,
+            layer: String::new(),
+            start: Vec2d::ZERO,
+            end: Vec2d::new(3000., 0.),
+            width_mm: 1000.,
+            total_rise_mm: 1600.,
+            riser_count: 10,
+            slab_thickness_mm: 150.,
+        },
+        BimElement::Slab {
+            id: 5,
+            name: "Slab".into(),
+            story_id: 1,
+            layer: String::new(),
+            outer_loop: Document::rect_loop(0., 0., 10000., 5000.),
+            holes: vec![Document::rect_loop(500., 500., 2000., 2000.)],
+            offset_mm: 0.,
+            thickness_mm: 200.,
+            material: String::new(),
+        },
+    ];
+    for (id, opening_kind, offset_along_mm) in [
+        (6, OpeningKind::Door, 1000.),
+        (7, OpeningKind::Window, 3000.),
+        (8, OpeningKind::Archway, 5000.),
+    ] {
+        elements.push(BimElement::Opening {
+            id,
+            name: "Opening".into(),
+            host_wall_id: 1,
+            opening_kind,
+            offset_along_mm,
+            width_mm: 1000.,
+            height_mm: 2000.,
+            sill_height_mm: if id == 7 { 600. } else { 0. },
+            swing_positive: false,
+        });
+    }
+    doc.apply_op(Op::Batch {
+        ops: elements
+            .into_iter()
+            .map(|element| Op::AddElement { element })
+            .collect(),
+    })
+    .unwrap();
+    doc
+}
+#[test]
+fn horizontal_cut_welds_triangle_halves_at_world_coordinates() {
+    let d = slice_horizontal_plan(&Document::default(), &[block()], 1100.);
+    assert_eq!(d.polylines.len(), 1);
+    let l = &d.polylines[0];
+    assert!(l.closed);
+    assert_eq!(l.points.len(), 4);
+    assert_eq!(l.class, LineClass::Cut);
+    assert_eq!(polygon_area_2d(&l.points), 1.2e6);
+    assert!(l.points.contains(&Vec2d::new(6000., 2000.)))
+}
+#[test]
+fn vertical_section_ignores_tangential_plane_origin() {
+    let p = Plane3d::new(Vec3d::new(5000., 2100., 800.), Vec3d::NEG_Y).unwrap();
+    let d = slice_vertical_section(&Document::default(), &[block()], &p);
+    assert_eq!(d.polylines.len(), 1);
+    let points = &d.polylines[0].points;
+    assert!(points.contains(&Vec2d::new(6000., 100.)));
+    assert_eq!(polygon_area_2d(points), 18e6)
+}
+#[test]
+fn coplanar_top_bottom_and_duplicate_mesh_do_not_draw_diagonals() {
+    for z in [100., 3100.] {
+        let d = slice_horizontal_plan(&Document::default(), &[block(), block()], z);
+        assert_eq!(d.polylines.len(), 1);
+        assert!(d.polylines[0].closed);
+        assert_eq!(d.polylines[0].points.len(), 4);
+    }
+}
+#[test]
+fn isolated_coplanar_triangles_only_leave_their_shared_boundary() {
+    let mut b = block();
+    b.triangles.truncate(2);
+    b.edges.clear();
+    let plan = slice_horizontal_plan(&Document::default(), &[b], 100.);
+    assert_eq!(plan.polylines.len(), 1);
+    assert_eq!(plan.polylines[0].points.len(), 4)
+}
+#[test]
+fn visible_projection_hides_occluded_and_discarded_objects() {
+    let low = BodyMesh::from_box(
+        2,
+        "Low",
+        ElementCategory::Slab,
+        [255; 4],
+        Vec3d::new(7000., 2020., 0.),
+        Vec3d::new(8000., 2180., 50.),
+    );
+    let d = slice_horizontal_plan(&Document::default(), &[low, block()], 3500.);
+    assert_eq!(d.polylines.len(), 1);
+    assert_eq!(d.polylines[0].class, LineClass::Projection);
+    assert_eq!(d.polylines[0].element_id, 1);
+    assert!(slice_horizontal_plan(&Document::default(), &[block()], -1.)
+        .polylines
+        .is_empty())
+}
+#[test]
+fn plan_includes_door_swing_triple_glass_grid_dimensions_and_area() {
+    let d = slice_horizontal_plan(&example(), &[block()], 1150.);
+    assert_eq!(d.arcs.len(), 1);
+    let arc = &d.arcs[0];
+    assert_eq!(arc.center, Vec2d::new(6500., 2100.));
+    assert_eq!((arc.start_deg, arc.end_deg), (270., 0.));
+    assert!(d
+        .lines
+        .iter()
+        .any(|l| l.layer == "A-OPEN-DOOR" && l.b == Vec2d::new(6500., 1100.)));
+    assert_eq!(
+        d.lines.iter().filter(|l| l.layer == "A-OPEN-WIND").count(),
+        3
+    );
+    assert_eq!(d.circles.len(), 2);
+    assert!(d.lines.iter().any(|l| l.layer == "A-ANNO-DIMS"));
+    assert!(d
+        .texts
+        .iter()
+        .any(|t| t.text.contains("茶室") && t.text.contains("24.00 m²")));
+    let low = slice_horizontal_plan(&example(), &[block()], 500.);
+    assert!(!low.lines.iter().any(|l| l.layer == "A-OPEN-WIND"));
+}
+#[test]
+fn dxf_group_pairs_handles_layer_weights_and_exact_polyline_counts() {
+    let text = export_dxf_r2000(&slice_horizontal_plan(&example(), &[block()], 1100.));
+    assert!(text.is_ascii());
+    assert!(text.ends_with("0\nEOF\n"));
+    assert!(text.contains("9\n$INSUNITS\n70\n4\n"));
+    assert!(text.contains("9\n$ACADVER\n1\nAC1015\n"));
+    assert!(text.contains("\\U+8336\\U+5BA4"));
+    assert!(text.contains("100\nAcDbEntity\n"));
+    assert!(text.contains("100\nAcDbPolyline\n90\n4\n"));
+    for kind in ["LINE", "TEXT", "CIRCLE", "ARC", "LWPOLYLINE"] {
+        assert!(text.contains(&format!("0\n{kind}\n")))
+    }
+    let raw: Vec<_> = text.lines().collect();
+    let (pairs, rem) = raw.as_chunks::<2>();
+    assert!(rem.is_empty());
+    let mut handles = std::collections::BTreeSet::new();
+    let mut weights = vec![];
+    for &[code, value] in pairs {
+        let k = code.parse::<i32>().unwrap();
+        if k == 5 {
+            assert!(handles.insert(u64::from_str_radix(value, 16).unwrap()))
+        }
+        if k == 370 {
+            let weight = value.parse::<i32>().unwrap();
+            assert!(DXF_LINEWEIGHT_TABLE.contains(&weight));
+            weights.push(weight);
+        }
+    }
+    assert_eq!(weights.len(), 12);
+    assert!(weights.contains(&snap_mm_to_dxf_370(0.50)));
+    let idx = pairs
+        .iter()
+        .position(|p| *p == ["0", "LWPOLYLINE"])
+        .unwrap();
+    let record: Vec<_> = pairs[idx + 1..]
+        .iter()
+        .take_while(|p| p[0] != "0")
+        .collect();
+    assert_eq!(record.iter().filter(|p| p[0] == "10").count(), 4);
+    assert_eq!(record.iter().filter(|p| p[0] == "20").count(), 4);
+    assert!(record.iter().any(|p| **p == ["70", "1"]))
+}
+#[test]
+fn legal_lineweights_are_snapped() {
+    assert_eq!(snap_mm_to_dxf_370(0.249), 25);
+    assert_eq!(snap_mm_to_dxf_370(0.529), 53);
+    assert_eq!(snap_mm_to_dxf_370(f64::NAN), 0);
+}
+#[test]
+fn schedule_counts_area_glazing_and_comfort() {
+    let s = generate_bim_schedule(&example());
+    assert_eq!((s.gross_floor_area_m2, s.net_room_area_m2), (46., 24.));
+    assert_eq!(
+        (s.gross_wall_area_m2, s.net_wall_area_m2, s.glazing_area_m2),
+        (18., 12., 2.)
+    );
+    assert!((s.wwr - 2. / 18.).abs() < 1e-9);
+    assert_eq!(s.element_counts["Opening"], 3);
+    assert_eq!(s.stair_checks[0].two_r_plus_t_mm, 620.);
+    assert!(s.stair_checks[0].comfortable);
+    assert!(s.to_csv().contains("\"茶室, \"\"A\"\"\""));
+    let json: serde_json::Value = serde_json::from_str(&s.to_ifc_lite_json()).unwrap();
+    assert_eq!(json["quantities"]["glazing_area_m2"], 2.);
+}
+#[test]
+fn overlapping_schedule_deductions_are_unioned() {
+    let mut doc = example();
+    if let BimElement::Opening {
+        offset_along_mm, ..
+    } = doc.elements.get_mut(&8).unwrap()
+    {
+        *offset_along_mm = 1000.
+    }
+    assert_eq!(generate_bim_schedule(&doc).net_wall_area_m2, 14.);
+}
+#[test]
+fn mesh_exports_use_one_based_indices_and_oriented_facets() {
+    let obj = export_obj(&[block(), block()]);
+    assert!(obj.contains("f 25//25 26//26 27//27"));
+    assert_eq!(obj.matches("\nf ").count(), 24);
+    let stl = export_stl_ascii(&[block()]);
+    assert!(stl.is_ascii());
+    assert_eq!(stl.matches("facet normal").count(), 12);
+    assert_eq!(stl.matches("vertex ").count(), 36);
+    assert!(stl.ends_with("endsolid MrArch\n"))
+}
+#[test]
+fn r2000_table_order_and_model_space_handles_survive_converter_defaults() {
+    let raw = export_dxf_r2000(&slice_horizontal_plan(&example(), &[block()], 1100.));
+    for name in ["LTYPE", "LAYER", "STYLE", "APPID", "BLOCK_RECORD"] {
+        assert!(raw.contains(&format!("0\nTABLE\n2\n{name}\n5\n")));
+    }
+    assert!(raw.contains("0\nBLOCK_RECORD\n5\n1F\n"));
+    let entities = raw
+        .split_once("2\nENTITIES\n")
+        .unwrap()
+        .1
+        .split_once("0\nENDSEC")
+        .unwrap()
+        .0;
+    assert!(!entities.contains("\n5\nB\n"));
+    assert!(entities.contains("\n330\n1F\n100\nAcDbEntity\n"))
+}
+#[test]
+fn small_coordinate_noise_does_not_split_a_loop() {
+    let mut m = block();
+    for (i, p) in m.vertices.iter_mut().enumerate() {
+        p.x += 1e-7 * i as f64
+    }
+    let drawing = slice_horizontal_plan(&Document::default(), &[m], 1500.);
+    assert_eq!(drawing.polylines.len(), 1);
+    assert!(drawing.polylines[0].closed);
+    assert_eq!(drawing.polylines[0].points.len(), 4);
+}
+#[test]
+fn projected_sill_yields_to_window_symbol() {
+    let sill = BodyMesh::from_box(
+        1,
+        "Sill",
+        ElementCategory::Wall,
+        [255; 4],
+        Vec3d::new(8500., 2000., 100.),
+        Vec3d::new(9500., 2200., 700.),
+    );
+    let d = slice_horizontal_plan(&example(), &[sill], 1100.);
+    assert_eq!(
+        d.lines.iter().filter(|l| l.layer == "A-OPEN-WIND").count(),
+        3
+    );
+    assert!(d
+        .polylines
+        .iter()
+        .all(|l| l.points.iter().all(|p| (p.x - l.points[0].x).abs() < 1e-6)))
+}
+#[test]
+fn cut_material_masks_partial_projection_on_both_sides() {
+    let low = BodyMesh::from_box(
+        2,
+        "Low",
+        ElementCategory::Slab,
+        [255; 4],
+        Vec3d::new(5000., 2050., 0.),
+        Vec3d::new(13000., 2150., 50.),
+    );
+    let d = slice_horizontal_plan(&Document::default(), &[low, block()], 1100.);
+    let projected: Vec<_> = d
+        .polylines
+        .iter()
+        .filter(|l| l.class == LineClass::Projection)
+        .collect();
+    assert_eq!(projected.len(), 2);
+    for p in projected {
+        assert!(
+            p.points.iter().all(|p| p.x <= 6000.00001)
+                || p.points.iter().all(|p| p.x >= 11999.99999)
+        )
+    }
+}
+
+#[test]
+fn missing_story_is_skipped_and_concave_room_tag_stays_inside() {
+    let mut d = example();
+    if let BimElement::Room {
+        story_id, boundary, ..
+    } = d.elements.get_mut(&2).unwrap()
+    {
+        *story_id = 99;
+        *boundary = vec![
+            (0., 0.),
+            (5000., 0.),
+            (5000., 5000.),
+            (4000., 5000.),
+            (4000., 1000.),
+            (1000., 1000.),
+            (1000., 5000.),
+            (0., 5000.),
+        ]
+        .into_iter()
+        .map(Vec2d::from)
+        .collect();
+    }
+    let tags = |doc: &Document| {
+        slice_horizontal_plan(doc, &[], 1200.)
+            .texts
+            .into_iter()
+            .find(|t| t.layer == "A-ANNO-ROOM")
+    };
+    assert!(tags(&d).is_none());
+    if let BimElement::Room { story_id, .. } = d.elements.get_mut(&2).unwrap() {
+        *story_id = 1;
+    }
+    let p = tags(&d).unwrap().position;
+    assert!(p.x < 1000. || p.x > 4000. || p.y < 1000.);
+    assert!(p.min_element() > 0. && p.max_element() < 5000.);
+}
+#[test]
+fn scaled_section_normal_and_smooth_column_project_only_two_shafts() {
+    let doc = Document::default();
+    let plane = Plane3d::vertical_y_at(2100.);
+    let scaled = Plane3d {
+        normal: plane.normal * 7.,
+        ..plane
+    };
+    assert_eq!(
+        slice_vertical_section(&doc, &[block()], &plane),
+        slice_vertical_section(&doc, &[block()], &scaled)
+    );
+    let mut m = block();
+    m.category = ElementCategory::Column;
+    m.triangles.clear();
+    m.edges.clear();
+    for i in 0..24 {
+        let t = std::f64::consts::TAU / 24.;
+        let angle = f64::from(i) * t;
+        let p = Vec2d::from_angle(angle) * 150. + Vec2d::new(0., 3600.);
+        m.edges.push(FeatureEdge {
+            a: p.extend(0.),
+            b: p.extend(3000.),
+            normal_a: Some(Vec2d::from_angle(angle - t / 2.).extend(0.)),
+            normal_b: Some(Vec2d::from_angle(angle + t / 2.).extend(0.)),
+            kind: EdgeKind::SharpCrease,
+        });
+    }
+    let view = slice_vertical_section(&doc, &[m], &scaled);
+    assert_eq!(view.polylines.len(), 2);
+    assert!(view
+        .polylines
+        .iter()
+        .flat_map(|p| &p.points)
+        .all(|p| (p.x.abs() - 150.).abs() < 1e-6));
+}
+#[test]
+fn split_near_plane_contact_removes_entire_seam() {
+    let mut m = block();
+    m.edges.clear();
+    let face = &mut m.faces[2];
+    face.internal_contact = true;
+    face.outer_loop = vec![
+        Vec3d::new(6000., 2000., 1100. + 1e-7),
+        Vec3d::new(7500., 2000., 1100. - 1e-7),
+        Vec3d::new(12000., 2000., 1100.),
+        Vec3d::new(12000., 2000., 3100.),
+        Vec3d::new(6000., 2000., 3100.),
+    ];
+    let d = slice_horizontal_plan(&Document::default(), &[m], 1100.);
+    assert_eq!(d.polylines.len(), 1);
+    assert!(!d.polylines[0].closed);
+    assert_eq!(d.polylines[0].points.len(), 4);
+    assert!(d.polylines[0]
+        .points
+        .windows(2)
+        .all(|w| w.iter().any(|p| p.y > 2000.)));
+}
+#[test]
+fn upper_plan_bounds_projections_but_keeps_its_floor_slab() {
+    let mut d = example();
+    d.stories.insert(
+        2,
+        Story {
+            id: 2,
+            name: "2F".into(),
+            elevation_mm: 3300.,
+            height_mm: 3300.,
+        },
+    );
+    if let BimElement::Slab { story_id, .. } = d.elements.get_mut(&5).unwrap() {
+        *story_id = 2;
+    }
+    let floor = BodyMesh::from_box(
+        5,
+        "floor",
+        ElementCategory::Slab,
+        [255; 4],
+        Vec3d::new(0., 0., 3100.),
+        Vec3d::new(5000., 5000., 3300.),
+    );
+    let view = slice_horizontal_plan(&d, &[block(), floor], 4500.);
+    assert_eq!(view.polylines.len(), 1);
+    assert_eq!(view.polylines[0].element_id, 5);
+}
+
+#[test]
+fn directional_ratios_follow_exterior_normals_and_union_windows() {
+    let mut d = example();
+    let mut duplicate = d.elements[&7].clone();
+    if let BimElement::Opening { id, .. } = &mut duplicate {
+        *id = 9;
+    }
+    d.elements.insert(9, duplicate);
+    for (left, dir) in [(true, "N"), (false, "S")] {
+        if let BimElement::Wall {
+            exterior_side_left, ..
+        } = d.elements.get_mut(&1).unwrap()
+        {
+            *exterior_side_left = left;
+        }
+        let schedule = generate_bim_schedule(&d);
+        assert_eq!(schedule.wwr_by_direction[dir], 2. / 18.);
+        assert!(schedule.to_csv().contains(&format!("WWR {dir},")));
+    }
+}
+#[test]
+fn group_dictionary_has_root_reference_and_font_metadata() {
+    let raw = export_dxf_r2000(&PlanDrawing2D::default());
+    let objects = raw.split_once("2\nOBJECTS\n").unwrap().1;
+    let root = objects
+        .split_once("0\nDICTIONARY\n5\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    let child = objects
+        .split_once("3\nACAD_GROUP\n350\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert!(objects.contains(&format!(
+        "0\nDICTIONARY\n5\n{child}\n330\n{root}\n100\nAcDbDictionary"
+    )));
+    assert!(raw.contains("1001\nACAD\n1000\nNoto Sans SC"));
+}
+#[test]
+fn conversion_preserves_old_file_on_error_and_replaces_on_success() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("mrarch-convert-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("plan.dxf");
+    let target = dir.join("plan.dwg");
+    fs::write(&target, b"previous drawing").unwrap();
+    assert!(matches!(
+        try_convert_dxf_to_dwg(&source, &target),
+        DwgConversionResult::Failed { .. }
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"previous drawing");
+    fs::write(
+        &source,
+        export_dxf_r2000(&slice_horizontal_plan(&example(), &[block()], 1150.)),
+    )
+    .unwrap();
+    let result = try_convert_dxf_to_dwg(&source, &target);
+    let output = fs::read(&target).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    match result {
+        DwgConversionResult::Converted { .. } => assert!(output.starts_with(b"AC1015")),
+        DwgConversionResult::Unavailable => assert_eq!(output, b"previous drawing"),
+        DwgConversionResult::Failed { message } => panic!("{message}"),
+    }
+}
