@@ -748,11 +748,11 @@ pub(crate) enum EdgeTier {
     SectionCut = 3,
 }
 
-pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> EdgeTier {
+pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Option<EdgeTier> {
     match edge.kind {
-        EdgeKind::SectionCut => EdgeTier::SectionCut,
-        EdgeKind::Boundary => EdgeTier::Boundary,
-        EdgeKind::GridLine => EdgeTier::Crease,
+        EdgeKind::SectionCut => Some(EdgeTier::SectionCut),
+        EdgeKind::Boundary => Some(EdgeTier::Boundary),
+        EdgeKind::GridLine => Some(EdgeTier::Crease),
         EdgeKind::SharpCrease => {
             if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
                 let mid = (edge.a + edge.b) * 0.5;
@@ -760,10 +760,14 @@ pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Edg
                 let fa = na.dot(view);
                 let fb = nb.dot(view);
                 if (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4) {
-                    return EdgeTier::Silhouette;
+                    return Some(EdgeTier::Silhouette);
+                }
+                // Suppress smooth curved surface interior facet seams (e.g. 24-seg circular columns)
+                if na.dot(nb) > 0.85 {
+                    return None;
                 }
             }
-            EdgeTier::Crease
+            Some(EdgeTier::Crease)
         }
     }
 }
@@ -846,7 +850,7 @@ fn draw_all_edges(
     // Draw lower tiers first so Silhouettes and SectionCuts cleanly overlay creases
     let mut classified: Vec<(EdgeTier, &ClippedEdge)> = edges
         .iter()
-        .map(|e| (classify_edge_tier(e, frame), e))
+        .filter_map(|e| classify_edge_tier(e, frame).map(|t| (t, e)))
         .collect();
     classified.sort_by_key(|(tier, _)| *tier);
 

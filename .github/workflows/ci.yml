@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  headless-linux:
+    name: Format, Clippy & Headless Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy headless crates
+        run: |
+          cargo clippy \
+            -p mrarch-core \
+            -p mrarch-kernel \
+            -p mrarch-graph \
+            -p mrarch-dwg \
+            -p mrarch-ai \
+            -p mrarch-render \
+            -p mrarch-cli \
+            --all-targets --locked -- -D warnings
+      - name: Test headless crates
+        run: |
+          cargo test \
+            -p mrarch-core \
+            -p mrarch-kernel \
+            -p mrarch-graph \
+            -p mrarch-dwg \
+            -p mrarch-ai \
+            -p mrarch-render \
+            -p mrarch-cli \
+            --locked
+
+  full-macos:
+    name: Full Workspace Clippy & Tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy full workspace
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test full workspace
+        run: cargo test --workspace --locked
+      - name: Smoke-check release binaries
+        run: |
+          cargo build --release --locked -p mrarch-app -p mrarch-cli
+          ./target/release/mrarch-app --smoke-check
+          ./target/release/mrarch demo-showcase --out-dir /tmp/mrarch-ci-showcase
