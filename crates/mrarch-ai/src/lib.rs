@@ -8,6 +8,7 @@
 //!   and pluggable [`McpExtensionHost`] dispatch.
 
 pub mod mcp;
+pub mod nurbs_geom;
 pub mod rhino_cmd;
 pub mod voice;
 
@@ -17,11 +18,17 @@ pub use mcp::{
     JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
     MCP_PROTOCOL_VERSION_2024, MCP_PROTOCOL_VERSION_2025,
 };
+pub use nurbs_geom::{
+    build_nurbs_arc_3pt, build_nurbs_arc_curve, build_nurbs_circle_curve, build_nurbs_disk_surface,
+    build_nurbs_extruded_curve_surface, build_nurbs_interp_curve, build_nurbs_loft_surface,
+    build_nurbs_vault_surface, eval_nurbs_curve, eval_nurbs_surface,
+};
 pub use rhino_cmd::{
     execute_rhino_command, parse_coord_2d, parse_coord_3d, suggest_commands, CommandHint,
     RhinoCmdError, RhinoCommandExecutor, MAX_COLUMN_GRID_COUNT,
 };
 pub use voice::{
     execute_voice_transcript, extract_length_mm, mac_say_args, parse_and_execute_voice,
-    parse_chinese_number, VoiceExecutionResult, VoiceTranscript, WhisperAdapterConfig,
+    parse_chinese_number, tts_say_args, tts_say_args_for_os, VoiceExecutionResult, VoiceTranscript,
+    WhisperAdapterConfig,
 };

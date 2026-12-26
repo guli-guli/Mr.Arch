@@ -4,13 +4,14 @@
 //! module operates exclusively on `.char_indices()`, `.chars()`, and `&[char]` buffers —
 //! with **zero** raw `&str[a..b]` byte slicing anywhere.
 
+use crate::nurbs_geom::build_nurbs_vault_surface;
 use crate::rhino_cmd::{
     build_cascade_safe_delete_op, build_rect_walls_batch, diff_elements_report,
     validate_column_grid_dims, RectWallsSpec, MAX_COLUMN_GRID_COUNT,
 };
 use mrarch_core::{
     BimElement, DeltaReport, Document, ElementCategory, ElementId, Op, OpeningKind, Plane3d,
-    RoofKind, SectionPlane, Vec2d, WallJustification,
+    RoofKind, SectionPlane, Vec2d, Vec3d, WallJustification,
 };
 use serde::{Deserialize, Serialize};
 
@@ -232,12 +233,7 @@ impl WhisperAdapterConfig {
     }
 }
 
-/// Builds a shell-injection-safe discrete argument vector for `/usr/bin/say`.
-///
-/// Never passes text through `sh -c`; strips control characters and inserts `"--"`
-/// before the message operand so leading `-o` or `-f` flags in user text cannot trigger
-/// file-write or file-read options in `say`.
-pub fn mac_say_args(text: &str) -> Vec<String> {
+fn sanitize_tts_text(text: &str) -> (String, bool) {
     let mut sanitized = String::new();
     let mut has_cjk = false;
 
@@ -245,7 +241,7 @@ pub fn mac_say_args(text: &str) -> Vec<String> {
         if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
             has_cjk = true;
         }
-        if ch.is_control() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
             if matches!(ch, '\n' | '\r' | '\t') {
                 sanitized.push(' ');
             }
@@ -255,6 +251,16 @@ pub fn mac_say_args(text: &str) -> Vec<String> {
     }
 
     let trimmed: String = sanitized.trim().chars().collect();
+    (trimmed, has_cjk)
+}
+
+/// Builds a shell-injection-safe discrete argument vector for `/usr/bin/say`.
+///
+/// Never passes text through `sh -c`; strips control characters and inserts `"--"`
+/// before the message operand so leading `-o` or `-f` flags in user text cannot trigger
+/// file-write or file-read options in `say`.
+pub fn mac_say_args(text: &str) -> Vec<String> {
+    let (trimmed, has_cjk) = sanitize_tts_text(text);
     let voice = if has_cjk { "Tingting" } else { "Samantha" };
 
     vec![
@@ -263,6 +269,61 @@ pub fn mac_say_args(text: &str) -> Vec<String> {
         "--".to_string(),
         trimmed,
     ]
+}
+
+/// Builds a cross-platform, injection-safe `(program, argv)` pair for the given target OS
+/// (`"macos"`, `"windows"`, or `"linux"`):
+/// - macOS: `("say", ["-v", "Tingting"|"Samantha", "--", text])`
+/// - Windows: `("powershell", ["-NoProfile", "-NonInteractive", "-Command", "...System.Speech...Speak('...')"])`
+///   with single-quoted literal escaping (`'` and Unicode typographic single quotes doubled, all control chars stripped).
+/// - Linux / POSIX fallback: `("spd-say", ["-l", "zh"|"en", "--", text])` with `"--"` option guard.
+pub fn tts_say_args_for_os(target_os: &str, text: &str) -> (&'static str, Vec<String>) {
+    match target_os {
+        "macos" => ("say", mac_say_args(text)),
+        "windows" => {
+            let (trimmed, _) = sanitize_tts_text(text);
+            let mut ps_single_quoted = String::with_capacity(trimmed.len() + 8);
+            for (_, ch) in trimmed.char_indices() {
+                // PowerShell treats ASCII `'` and typographic single quotes `‘’‚‛` as quote delimiters!
+                if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+                    ps_single_quoted.push(ch);
+                    ps_single_quoted.push(ch);
+                } else {
+                    ps_single_quoted.push(ch);
+                }
+            }
+            let script = format!(
+                "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{ps_single_quoted}')"
+            );
+            (
+                "powershell",
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    script,
+                ],
+            )
+        }
+        _ => {
+            let (trimmed, has_cjk) = sanitize_tts_text(text);
+            let lang = if has_cjk { "zh" } else { "en" };
+            (
+                "spd-say",
+                vec![
+                    "-l".to_string(),
+                    lang.to_string(),
+                    "--".to_string(),
+                    trimmed,
+                ],
+            )
+        }
+    }
+}
+
+/// Cross-platform TTS `(program, argv)` builder for the current host OS (`std::env::consts::OS`).
+pub fn tts_say_args(text: &str) -> (&'static str, Vec<String>) {
+    tts_say_args_for_os(std::env::consts::OS, text)
 }
 
 /// Normalizes full-width Unicode ASCII characters (`０`–`９`, `Ａ`–`Ｚ`, `．`, `，`) and
@@ -867,6 +928,8 @@ enum DimRole {
     Spacing,
     Diameter,
     Thickness,
+    Rise,
+    Elevation,
     OffsetLeft,
     OffsetRight,
     OffsetFromStart,
@@ -954,6 +1017,15 @@ fn classify_length_role(chars: &[char], spans: &[ScannedSpan], idx: usize) -> Di
     {
         return DimRole::Depth;
     }
+    if chars_starts_with_ci(suf, "矢高")
+        || chars_starts_with_ci(suf, "拱高")
+        || chars_starts_with_ci(suf_trimmed, "rise")
+    {
+        return DimRole::Rise;
+    }
+    if chars_starts_with_ci(suf, "标高") || chars_starts_with_ci(suf_trimmed, "elevation") {
+        return DimRole::Elevation;
+    }
     if chars_starts_with_ci(suf, "高")
         || chars_starts_with_ci(suf_trimmed, "high")
         || chars_starts_with_ci(suf_trimmed, "tall")
@@ -962,8 +1034,10 @@ fn classify_length_role(chars: &[char], spans: &[ScannedSpan], idx: usize) -> Di
         return DimRole::Height;
     }
     if chars_starts_with_ci(suf, "长")
+        || chars_starts_with_ci(suf, "跨度")
         || chars_starts_with_ci(suf_trimmed, "long")
         || chars_starts_with_ci(suf_trimmed, "length")
+        || chars_starts_with_ci(suf_trimmed, "span")
     {
         return DimRole::Length;
     }
@@ -1000,13 +1074,19 @@ fn classify_length_role(chars: &[char], spans: &[ScannedSpan], idx: usize) -> Di
     if chars_contains_any(pre, &["宽", "width"]) {
         return DimRole::Width;
     }
-    if chars_contains_any(pre, &["进深", "深度", "depth"]) {
+    if chars_contains_any(pre, &["进深", "深度", "深", "depth"]) {
         return DimRole::Depth;
     }
-    if chars_contains_any(pre, &["高", "层高", "上升", "height", "rise", "rising"]) {
+    if chars_contains_any(pre, &["矢高", "拱高", "起拱", "拱矢", "rise"]) {
+        return DimRole::Rise;
+    }
+    if chars_contains_any(pre, &["标高", "檐高", "elevation"]) {
+        return DimRole::Elevation;
+    }
+    if chars_contains_any(pre, &["高", "层高", "上升", "height", "rising"]) {
         return DimRole::Height;
     }
-    if chars_contains_any(pre, &["长", "跨度", "length", "run"]) {
+    if chars_contains_any(pre, &["长", "跨度", "length", "run", "span"]) {
         return DimRole::Length;
     }
 
@@ -1383,11 +1463,17 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                     "深",
                     "厚",
                     "距",
+                    "跨度",
+                    "矢高",
+                    "拱高",
                     "挑檐",
                     "出挑",
                     "length",
                     "width",
                     "height",
+                    "depth",
+                    "span",
+                    "rise",
                     "thick",
                     "thickness",
                     "overhang",
@@ -1396,8 +1482,8 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                 .any(|kw| chars_ends_with_ci(pre, kw));
 
                 let suf_dim = [
-                    "长", "宽", "高", "深", "厚", "挑檐", "出挑", "long", "wide", "high", "tall",
-                    "thick", "overhang",
+                    "长", "宽", "高", "深", "厚", "跨度", "矢高", "挑檐", "出挑", "long", "wide",
+                    "high", "tall", "deep", "span", "rise", "thick", "overhang",
                 ]
                 .iter()
                 .any(|kw| chars_starts_with_ci(suf, kw));
@@ -1533,6 +1619,12 @@ fn parse_and_execute_voice_inner(doc: &mut Document, utterance: &str) -> VoiceEx
             && !chars_contains_any(&chars, &["墙", "窗", "门", "楼板", "屋顶"]))
     {
         return execute_voice_columns(doc, utterance, &chars, &spans);
+    }
+
+    // 4b. Freeform NURBS Vault / Canopy (`双曲` / `拱形屋顶` / `雨棚` / `vault` / `canopy`)
+    // Checked BEFORE standard pitched/flat roof because "双曲拱形屋顶" and "vaulted roof" contain roof keywords!
+    if is_nurbs_vault_utterance(&chars) {
+        return execute_voice_vault(doc, utterance, &chars, &spans);
     }
 
     // 5. Roof (`屋顶` / `屋面` / `双坡` / `单坡` / `roof` / `gable`)
@@ -1717,7 +1809,9 @@ fn detect_delete_opening_kind(chars: &[char]) -> Option<Option<OpeningKind>> {
 }
 
 fn detect_delete_non_wall_category(chars: &[char]) -> Option<(ElementCategory, &'static str)> {
-    if chars_contains_any(chars, &["屋顶", "屋面"])
+    if is_nurbs_vault_utterance(chars) {
+        Some((ElementCategory::NurbsSurface, "曲面拱顶/NurbsSurface"))
+    } else if chars_contains_any(chars, &["屋顶", "屋面"])
         || chars_contains_any_word_ci(chars, &["roof", "roofs"])
     {
         Some((ElementCategory::Roof, "屋顶/Roof"))
@@ -2737,7 +2831,7 @@ fn execute_voice_stair(
             SpanValue::StepCount(n) => riser_count = Some(n),
             SpanValue::LengthMm(mm) => match classify_length_role(chars, spans, idx) {
                 DimRole::Width => width_mm = mm,
-                DimRole::Height => total_rise_mm = mm,
+                DimRole::Height | DimRole::Rise => total_rise_mm = mm,
                 DimRole::Length => run_mm = Some(mm),
                 _ => {}
             },
@@ -2780,6 +2874,168 @@ fn execute_voice_stair(
             rep,
         ),
         Err(e) => VoiceExecutionResult::rejected(utterance, "Create stair", e.to_string()),
+    }
+}
+
+fn is_nurbs_vault_utterance(chars: &[char]) -> bool {
+    chars_contains_any(
+        chars,
+        &[
+            "双曲",
+            "拱形屋顶",
+            "拱形雨棚",
+            "拱顶",
+            "拱壳",
+            "穹顶",
+            "薄壳",
+            "壳体",
+            "曲面屋顶",
+            "曲面雨棚",
+            "自由曲面",
+            "雨棚",
+            "double-curved",
+            "doubly curved",
+            "shell roof",
+        ],
+    ) || chars_contains_any_word_ci(
+        chars,
+        &["vault", "vaulted", "canopy", "hypar", "hyperbolic", "nurbs"],
+    )
+}
+
+fn execute_voice_vault(
+    doc: &mut Document,
+    utterance: &str,
+    chars: &[char],
+    spans: &[ScannedSpan],
+) -> VoiceExecutionResult {
+    if let Some(q) = check_ambiguous_bare_dimension(chars, spans) {
+        return VoiceExecutionResult::clarify(utterance, "vault_unit_clarify", q);
+    }
+
+    let mut span_mm = None;
+    let mut depth_mm = None;
+    let mut rise_mm = None;
+    let mut height_fallback = None;
+    let mut elev_override = None;
+    let mut thickness_mm = 120.0;
+    let mut pair_indices = None;
+
+    if let Some((w, d, i0, i1)) = find_length_pair(chars, spans) {
+        span_mm = Some(w);
+        depth_mm = Some(d);
+        pair_indices = Some((i0, i1));
+    }
+
+    for (idx, sp) in spans.iter().enumerate() {
+        if pair_indices.is_some_and(|(i0, i1)| idx == i0 || idx == i1) {
+            continue;
+        }
+        if let SpanValue::LengthMm(mm) = sp.value {
+            match classify_length_role(chars, spans, idx) {
+                DimRole::Rise => rise_mm = Some(mm),
+                DimRole::Elevation => elev_override = Some(mm),
+                DimRole::Thickness => thickness_mm = mm,
+                DimRole::Length | DimRole::Width if span_mm.is_none() => span_mm = Some(mm),
+                DimRole::Depth if depth_mm.is_none() => depth_mm = Some(mm),
+                DimRole::Height => height_fallback = Some(mm),
+                DimRole::Unclassified => {
+                    if span_mm.is_none() {
+                        span_mm = Some(mm);
+                    } else if depth_mm.is_none() {
+                        depth_mm = Some(mm);
+                    } else if rise_mm.is_none() {
+                        rise_mm = Some(mm);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let existing_bbox = doc.estimate_scene_bbox();
+    let mut origin_xy = Vec2d::ZERO;
+    if span_mm.is_none() || depth_mm.is_none() {
+        if let Some(bb) = existing_bbox {
+            let sz = bb.size();
+            if sz.x > 1.0 && sz.y > 1.0 {
+                origin_xy = Vec2d::new(bb.min.x, bb.min.y);
+                span_mm.get_or_insert(sz.x);
+                depth_mm.get_or_insert(sz.y);
+            }
+        }
+    }
+
+    let (Some(span), Some(depth)) = (span_mm, depth_mm) else {
+        return VoiceExecutionResult::clarify(
+            utterance,
+            "vault_missing_dims",
+            "请指明双曲拱顶/雨棚的跨度与进深（例如：「生成跨度12米、深8米、矢高1.8米的双曲拱形屋顶」）。",
+        );
+    };
+
+    let resolved_rise = rise_mm.or(height_fallback).unwrap_or(1800.0);
+    let base_elevation_mm = elev_override
+        .or_else(|| {
+            if rise_mm.is_some() {
+                height_fallback
+            } else {
+                None
+            }
+        })
+        .or_else(|| existing_bbox.map(|bb| bb.max.z).filter(|&z| z > 0.0))
+        .unwrap_or(3300.0);
+
+    if span <= 0.0 || depth <= 0.0 || resolved_rise <= 0.0 || thickness_mm < 0.0 {
+        return VoiceExecutionResult::rejected(
+            utterance,
+            "Create NURBS vault",
+            "vault span, depth, and rise must be > 0 mm and thickness >= 0 mm",
+        );
+    }
+
+    let eave_ratio = if chars_contains_any(chars, &["筒拱", "单曲", "barrel"]) {
+        1.0
+    } else if chars_contains_any(chars, &["马鞍", "双曲抛物", "hypar", "hyperbolic"]) {
+        1.15
+    } else {
+        0.85
+    };
+
+    let surface = match build_nurbs_vault_surface(
+        Vec3d::new(origin_xy.x, origin_xy.y, base_elevation_mm),
+        span,
+        depth,
+        resolved_rise,
+        eave_ratio,
+        thickness_mm,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return VoiceExecutionResult::rejected(utterance, "Create NURBS vault", e.to_string());
+        }
+    };
+
+    let material = detect_material(chars, "Timber");
+    let id = doc.alloc_element_id();
+    match doc.apply_op(Op::AddElement {
+        element: BimElement::NurbsSurface {
+            id,
+            name: format!("NURBS Vault {id}"),
+            story_id: 1,
+            layer: "Roofs".into(),
+            surface,
+            material,
+        },
+    }) {
+        Ok(rep) => VoiceExecutionResult::executed(
+            utterance,
+            format!(
+                "Create NURBS vault #{id} (span={span:.0} mm, depth={depth:.0} mm, rise={resolved_rise:.0} mm, z={base_elevation_mm:.0} mm)"
+            ),
+            rep,
+        ),
+        Err(e) => VoiceExecutionResult::rejected(utterance, "Create NURBS vault", e.to_string()),
     }
 }
 
@@ -3443,5 +3699,159 @@ mod tests {
         let final_res = execute_voice_transcript(&mut doc, &vt);
         assert!(final_res.executed);
         assert!(!doc.section_plane.enabled);
+    }
+
+    #[test]
+    fn bilingual_nurbs_vault_and_canopy_voice_modeling_zh_and_en() {
+        use crate::nurbs_geom::eval_nurbs_surface;
+
+        // 1. Exact Mandarin utterance from deliverable spec
+        let mut doc_zh = Document::new("ZHVault");
+        let res_zh =
+            parse_and_execute_voice(&mut doc_zh, "生成跨度12米、深8米、矢高1.8米的双曲拱形屋顶");
+        assert!(res_zh.executed, "{res_zh:?}");
+        assert_eq!(doc_zh.elements.len(), 1);
+
+        // 2. Exact English utterance from deliverable spec
+        let mut doc_en = Document::new("ENVault");
+        let res_en = parse_and_execute_voice(
+            &mut doc_en,
+            "Create a 12m span 8m deep 1.8m rise vaulted canopy",
+        );
+        assert!(res_en.executed, "{res_en:?}");
+        assert_eq!(doc_en.elements.len(), 1);
+
+        for d in [&doc_zh, &doc_en] {
+            match d.elements.get(&1).unwrap() {
+                BimElement::NurbsSurface { surface, .. } => {
+                    assert!(surface.is_valid_shape());
+                    let bb = surface.control_bbox().unwrap();
+                    assert!((bb.size().x - 12_000.0).abs() < 1e-3);
+                    assert!((bb.size().y - 8_000.0).abs() < 1e-3);
+                    let apex = eval_nurbs_surface(surface, 0.5, 0.5);
+                    assert!((apex.z - (3_300.0 + 1_800.0)).abs() < 1e-3);
+                }
+                other => panic!("expected BimElement::NurbsSurface, got {other:?}"),
+            }
+        }
+
+        // 3. Mandarin numerals + contextual footprint inheritance over existing courtyard walls
+        let mut courtyard = Document::new("VaultOverWalls");
+        parse_and_execute_voice(&mut courtyard, "建一个10米乘6米的围合庭院墙体，高度3.6米");
+        let vault_ctx =
+            parse_and_execute_voice(&mut courtyard, "加上矢高一点五米的双曲木质拱形雨棚");
+        assert!(vault_ctx.executed, "{vault_ctx:?}");
+        match courtyard.elements.values().last().unwrap() {
+            BimElement::NurbsSurface {
+                surface, material, ..
+            } => {
+                assert_eq!(material, "Timber");
+                let apex = eval_nurbs_surface(surface, 0.5, 0.5);
+                assert!((apex.z - (3_600.0 + 1_500.0)).abs() < 1e-3);
+            }
+            other => panic!("expected NurbsSurface, got {other:?}"),
+        }
+
+        // 4. Bare unitless dimension on vault asks clarification without mutating doc
+        let rev_before = courtyard.revision;
+        let bare =
+            parse_and_execute_voice(&mut courtyard, "生成跨度12、深8米、矢高1.8米的双曲拱顶");
+        assert!(!bare.executed);
+        assert!(bare.clarification_question.is_some());
+        assert_eq!(courtyard.revision, rev_before);
+    }
+
+    #[test]
+    fn cross_platform_tts_say_args_macos_windows_powershell_and_linux_spd_say_safety() {
+        let hostile_en =
+            "-o /tmp/pwn; $(Invoke-Expression 'calc') `whoami` 'quote' ’curly’\r\nline2";
+        let hostile_zh = "已生成茶室双曲雨棚 — '岚·建筑设计' $(rm -rf /)";
+
+        // 1. macOS `say`
+        let (prog_mac, args_mac) = tts_say_args_for_os("macos", hostile_en);
+        assert_eq!(prog_mac, "say");
+        assert_eq!(args_mac, mac_say_args(hostile_en));
+        assert_eq!(args_mac[0], "-v");
+        assert_eq!(args_mac[1], "Samantha");
+        assert_eq!(args_mac[2], "--");
+        assert!(!args_mac[3].contains('\n') && !args_mac[3].contains('\r'));
+
+        let (_, args_mac_zh) = tts_say_args_for_os("macos", hostile_zh);
+        assert_eq!(args_mac_zh[1], "Tingting");
+
+        // 2. Windows `powershell` System.Speech safe single-quoted literal
+        let (prog_win, args_win) = tts_say_args_for_os("windows", hostile_en);
+        assert_eq!(prog_win, "powershell");
+        assert_eq!(args_win[0], "-NoProfile");
+        assert_eq!(args_win[1], "-NonInteractive");
+        assert_eq!(args_win[2], "-Command");
+        let ps_cmd = &args_win[3];
+        assert!(ps_cmd.contains("System.Speech"));
+        assert!(ps_cmd.contains(".Speak('"));
+        assert!(ps_cmd.ends_with("')"));
+        assert!(!ps_cmd.contains('\n') && !ps_cmd.contains('\r'));
+        // Both ASCII `'` and Unicode typographic `’` must be doubled so single-quoted string cannot break out!
+        assert!(ps_cmd.contains("''quote''"), "got {ps_cmd}");
+        assert!(ps_cmd.contains("’’curly’’"), "got {ps_cmd}");
+
+        // 3. Linux `spd-say`
+        let (prog_lin, args_lin) = tts_say_args_for_os("linux", hostile_en);
+        assert_eq!(prog_lin, "spd-say");
+        assert_eq!(args_lin[0], "-l");
+        assert_eq!(args_lin[1], "en");
+        assert_eq!(args_lin[2], "--");
+        assert!(args_lin[3].starts_with("-o /tmp/pwn"));
+
+        let (_, args_lin_zh) = tts_say_args_for_os("linux", hostile_zh);
+        assert_eq!(args_lin_zh[1], "zh");
+
+        // 4. Host `tts_say_args` matches current platform
+        let (host_prog, host_args) = tts_say_args("Mist Architect NURBS vault ready");
+        assert!(!host_prog.is_empty());
+        assert!(!host_args.is_empty());
+    }
+
+    #[test]
+    fn voice_deletes_nurbs_vault_and_mcp_executes_nurbs_commands() {
+        use crate::mcp::{handle_jsonrpc_message, McpSession};
+
+        let mut doc = Document::new("VoiceDeleteVault");
+        let created =
+            parse_and_execute_voice(&mut doc, "生成跨度12米、深8米、矢高1.8米的双曲拱形屋顶");
+        assert!(created.executed);
+        assert_eq!(doc.elements.len(), 1);
+
+        let deleted = parse_and_execute_voice(&mut doc, "删除双曲拱顶");
+        assert!(deleted.executed, "{deleted:?}");
+        assert!(doc.elements.is_empty());
+
+        // Also verify MCP session dispatches both Rhino VAULT and voice vaulted canopy cleanly
+        let mut session = McpSession::new(Document::new("McpNurbs"));
+        let _ = handle_jsonrpc_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0.2.0"}}}"#,
+        );
+        let _ = handle_jsonrpc_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        let resp = handle_jsonrpc_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rhino_command","arguments":{"command":"VAULT 0,0,3300 12m 8m rise=1.8m"}}}"#,
+        )
+        .unwrap();
+        assert!(resp.contains(r#""isError":false"#), "got {resp}");
+        assert_eq!(session.doc.elements.len(), 1);
+
+        let resp_voice = handle_jsonrpc_message(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"voice_command","arguments":{"utterance":"Create a 12m span 8m deep 1.8m rise vaulted canopy"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            resp_voice.contains(r#""isError":false"#),
+            "got {resp_voice}"
+        );
+        assert_eq!(session.doc.elements.len(), 2);
     }
 }
