@@ -6,7 +6,10 @@ use crate::camera::{
     clip_segment_near_plane_f64, clip_triangle_near_plane_f64, CameraFrame, CameraState,
     ContentViewport,
 };
-use crate::raster::{classify_edge_tier, compute_grid_lines, local_depth_slope, EdgeTier};
+use crate::raster::{
+    classify_edge_tier, compute_grid_lines, local_depth_slope, projected_depth_precision_tol,
+    EdgeTier,
+};
 use crate::section::clip_bodies_for_render;
 use crate::style::StylePalette;
 use crate::{RenderError, RenderOptions};
@@ -282,6 +285,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
             }
         }
     }
+    let cut_tol = projected_depth_precision_tol(&frame, EdgeTier::SectionCut);
     for edge in &scene.edges {
         if classify_edge_tier(edge, &frame) == Some(EdgeTier::SectionCut) {
             write_svg_edge(
@@ -293,7 +297,32 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
                 edge.b,
                 &cut_hex,
                 palette.section_cut_px,
-                1.5e-5,
+                cut_tol,
+            );
+        }
+    }
+    let _ = writeln!(svg, "  </g>");
+
+    // 5b. Subtle NURBS Isocurve layer (group-level opacity avoids beaded segment-joint darkening)
+    let iso_hex = StylePalette::hex(palette.isocurve_rgb);
+    let iso_tol = projected_depth_precision_tol(&frame, EdgeTier::Isocurve);
+    let _ = writeln!(
+        svg,
+        r#"  <g id="isocurves" fill="none" stroke-linecap="round" opacity="{:.2}" clip-path="url(#content-clip)">"#,
+        palette.isocurve_alpha
+    );
+    for edge in &scene.edges {
+        if classify_edge_tier(edge, &frame) == Some(EdgeTier::Isocurve) {
+            write_svg_edge(
+                &mut svg,
+                &frame,
+                vp,
+                &vis_buf,
+                edge.a,
+                edge.b,
+                &iso_hex,
+                palette.isocurve_px,
+                iso_tol,
             );
         }
     }
@@ -302,6 +331,8 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
     // 6. Crease & boundary lines (hidden segments occluded by opaque surfaces)
     let crease_hex = StylePalette::hex(palette.crease_rgb);
     let boundary_hex = StylePalette::hex(palette.boundary_rgb);
+    let crease_tol = projected_depth_precision_tol(&frame, EdgeTier::Crease);
+    let boundary_tol = projected_depth_precision_tol(&frame, EdgeTier::Boundary);
     let _ = writeln!(
         svg,
         r#"  <g id="creases" fill="none" stroke-linecap="round" clip-path="url(#content-clip)">"#
@@ -317,7 +348,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
                 edge.b,
                 &crease_hex,
                 palette.crease_px,
-                1.0e-5,
+                crease_tol,
             ),
             Some(EdgeTier::Boundary) => write_svg_edge(
                 &mut svg,
@@ -328,7 +359,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
                 edge.b,
                 &boundary_hex,
                 palette.boundary_px,
-                1.0e-5,
+                boundary_tol,
             ),
             _ => {}
         }
@@ -337,6 +368,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
 
     // 7. Bold outer silhouettes (hidden segments occluded by opaque surfaces)
     let sil_hex = StylePalette::hex(palette.silhouette_rgb);
+    let sil_tol = projected_depth_precision_tol(&frame, EdgeTier::Silhouette);
     let _ = writeln!(
         svg,
         r#"  <g id="silhouettes" fill="none" stroke-linecap="round" clip-path="url(#content-clip)">"#
@@ -352,7 +384,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
                 edge.b,
                 &sil_hex,
                 palette.silhouette_px,
-                1.0e-5,
+                sil_tol,
             );
         }
     }
@@ -543,7 +575,9 @@ impl SvgVisibilityDepth {
             return true;
         }
         let slope = local_depth_slope(&self.depth, self.w, self.h, px, py);
-        let tol = base_tol + slope * 2.0;
+        let sample_offset =
+            (local_x - (px as f64 + 0.5)).abs() + (local_y - (py as f64 + 0.5)).abs();
+        let tol = base_tol + slope * (sample_offset + 0.5);
         edge_depth <= z_buf + tol
     }
 }

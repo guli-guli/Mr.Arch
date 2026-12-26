@@ -10,7 +10,213 @@ use crate::style::{paper_grain_signed, StylePalette};
 use crate::{RenderError, RenderOptions};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
-use mrarch_core::{AlignedDims, BodyMesh, EdgeKind, ElementCategory, NprStyle, Vec2d, Vec3d};
+use mrarch_core::{
+    AlignedDims, BodyMesh, CameraPreset, EdgeKind, ElementCategory, NprStyle, SectionPlane, Vec2d,
+    Vec3d,
+};
+
+/// Orientation of the reference CPlane grid and world axes in a rendered pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CPlaneOrientation {
+    WorldXY,
+    FrontXZ,
+    RightYZ,
+}
+
+/// Configuration for rendering a single 2× SSAA architectural viewport pane into an `RgbaImage`.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneRenderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub style: NprStyle,
+    pub camera: CameraPreset,
+    pub camera_state: Option<CameraState>,
+    pub section: SectionPlane,
+    pub show_grid: bool,
+    pub show_axes: bool,
+    pub show_shadows: bool,
+    pub cplane: CPlaneOrientation,
+    pub sun_direction: Vec3d,
+    pub background_override: Option<[u8; 3]>,
+}
+
+/// Renders a single viewport pane with 2× SSAA and returns `(image, camera_frame, clipped_scene)`.
+pub(crate) fn render_pane_rgba(
+    bodies: &[BodyMesh],
+    cfg: &PaneRenderConfig,
+) -> (RgbaImage, CameraFrame, ClippedScene) {
+    let mut palette = StylePalette::for_style(cfg.style);
+    if let Some(bg) = cfg.background_override {
+        palette.background = bg;
+        palette.background_bottom = bg;
+    }
+
+    let scene = clip_bodies_for_render(bodies, &cfg.section);
+    let aspect = f64::from(cfg.width.max(1)) / f64::from(cfg.height.max(1));
+    let cam = if let Some(mut cs) = cfg.camera_state {
+        cs.sanitize();
+        cs
+    } else {
+        CameraState::from_preset(cfg.camera, scene.bbox, aspect)
+    };
+    let origin = scene.bbox.map(|b| b.center()).unwrap_or(cam.target);
+    let frame = cam.build_frame(aspect, Some(origin));
+
+    let ss: u32 = 2;
+    let ss_w = cfg.width.max(1) * ss;
+    let ss_h = cfg.height.max(1) * ss;
+    let vp = ContentViewport {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(ss_w),
+        height: f64::from(ss_h),
+    };
+
+    let pixel_count = (ss_w as usize) * (ss_h as usize);
+    let mut color_buf = vec![0u8; pixel_count * 3];
+    let mut depth_buf = vec![f64::INFINITY; pixel_count];
+
+    fill_background(&mut color_buf, ss_w, ss_h, &palette);
+
+    if cfg.show_grid {
+        draw_cplane_grid(
+            &mut color_buf,
+            ss_w,
+            ss_h,
+            &frame,
+            vp,
+            &scene,
+            &palette,
+            ss,
+            cfg.cplane,
+            cfg.show_axes,
+        );
+    } else if cfg.show_axes {
+        draw_world_axes(
+            &mut color_buf,
+            ss_w,
+            ss_h,
+            &frame,
+            vp,
+            &scene,
+            ss,
+            cfg.cplane,
+        );
+    }
+
+    let sun_dir = normalize_sun(cfg.sun_direction);
+    if cfg.show_shadows && !scene.shadow_triangles.is_empty() {
+        draw_ground_shadows(
+            &mut color_buf,
+            ss_w,
+            ss_h,
+            &frame,
+            vp,
+            &scene,
+            sun_dir,
+            &palette,
+        );
+    }
+
+    let mut translucent: Vec<(f64, &ClippedTriangle)> = Vec::new();
+    for tri in &scene.triangles {
+        let base = palette.material_base_rgba(tri.category, tri.color_rgba);
+        if base[3] < 0.98 {
+            let centroid = (tri.v[0] + tri.v[1] + tri.v[2]) / 3.0;
+            let cam_z = frame.world_to_camera_f64(centroid).z;
+            translucent.push((cam_z, tri));
+            continue;
+        }
+        rasterize_surface_triangle(
+            &mut color_buf,
+            &mut depth_buf,
+            ss_w,
+            ss_h,
+            &frame,
+            vp,
+            tri,
+            base,
+            sun_dir,
+            scene.ground_z,
+            &palette,
+            0.0,
+            true,
+        );
+    }
+
+    let poche_rgb = resolve_poche_rgb_from_section(&palette, &cfg.section);
+    for cap in &scene.poche_triangles {
+        rasterize_poche_triangle(
+            &mut color_buf,
+            &mut depth_buf,
+            ss_w,
+            ss_h,
+            &frame,
+            vp,
+            cap,
+            poche_rgb,
+            palette.poche_hatch_rgb,
+        );
+    }
+
+    translucent.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, tri) in translucent {
+        let base = palette.material_base_rgba(tri.category, tri.color_rgba);
+        rasterize_surface_triangle(
+            &mut color_buf,
+            &mut depth_buf,
+            ss_w,
+            ss_h,
+            &frame,
+            vp,
+            tri,
+            base,
+            sun_dir,
+            scene.ground_z,
+            &palette,
+            0.0,
+            false,
+        );
+    }
+
+    draw_all_edges(
+        &mut color_buf,
+        &depth_buf,
+        ss_w,
+        ss_h,
+        &frame,
+        vp,
+        &scene.edges,
+        &palette,
+        ss as f32,
+    );
+
+    let mut img = RgbaImage::new(cfg.width.max(1), cfg.height.max(1));
+    for y in 0..img.height() {
+        let sy0 = (y * 2) as usize;
+        let sy1 = sy0 + 1;
+        for x in 0..img.width() {
+            let sx0 = (x * 2) as usize;
+            let sx1 = sx0 + 1;
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            for &(sx, sy) in &[(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)] {
+                let idx = (sy * ss_w as usize + sx) * 3;
+                r += u32::from(color_buf[idx]);
+                g += u32::from(color_buf[idx + 1]);
+                b += u32::from(color_buf[idx + 2]);
+            }
+            img.put_pixel(
+                x,
+                y,
+                Rgba([(r / 4) as u8, (g / 4) as u8, (b / 4) as u8, 255]),
+            );
+        }
+    }
+
+    (img, frame, scene)
+}
 
 /// Renders architectural `BodyMesh`es into 64px-aligned PNG bytes using 2× SSAA.
 pub fn render_png(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<Vec<u8>, RenderError> {
@@ -220,14 +426,18 @@ fn normalize_sun(sun: Vec3d) -> Vec3d {
     s
 }
 
-fn resolve_poche_rgb(palette: &StylePalette, opts: &RenderOptions) -> [u8; 3] {
+fn resolve_poche_rgb_from_section(palette: &StylePalette, section: &SectionPlane) -> [u8; 3] {
     if palette.style == NprStyle::Blueprint {
         palette.poche_fill_rgb
-    } else if opts.section.poche_rgb != [42, 42, 44] {
-        opts.section.poche_rgb
+    } else if section.poche_rgb != [42, 42, 44] {
+        section.poche_rgb
     } else {
         palette.poche_fill_rgb
     }
+}
+
+fn resolve_poche_rgb(palette: &StylePalette, opts: &RenderOptions) -> [u8; 3] {
+    resolve_poche_rgb_from_section(palette, &opts.section)
 }
 
 fn fill_background(buf: &mut [u8], w: u32, h: u32, palette: &StylePalette) {
@@ -294,6 +504,230 @@ pub(crate) fn compute_grid_lines(scene: &ClippedScene) -> (Vec<(Vec3d, Vec3d, bo
         lines.push((Vec3d::new(min_x, y, gz), Vec3d::new(max_x, y, gz), major));
     }
     (lines, step)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cplane_grid(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    frame: &CameraFrame,
+    vp: ContentViewport,
+    scene: &ClippedScene,
+    palette: &StylePalette,
+    ss: u32,
+    cplane: CPlaneOrientation,
+    show_axes: bool,
+) {
+    let lines = match cplane {
+        CPlaneOrientation::WorldXY => compute_grid_lines(scene).0,
+        CPlaneOrientation::FrontXZ | CPlaneOrientation::RightYZ => {
+            compute_vertical_cplane_grid_lines(scene, cplane)
+        }
+    };
+    for (a, b, major) in lines {
+        let ca = frame.world_to_clip_f64(a);
+        let cb = frame.world_to_clip_f64(b);
+        let Some((ca, cb)) = clip_segment_near_plane_f64(ca, cb, 1e-4) else {
+            continue;
+        };
+        let (Some(pa), Some(pb)) = (
+            frame.clip_to_viewport(ca, vp),
+            frame.clip_to_viewport(cb, vp),
+        ) else {
+            continue;
+        };
+        let width_px = (if major { 0.95 } else { 0.50 }) * (ss as f32);
+        let alpha = if major {
+            (palette.grid_alpha * 1.12).min(0.92)
+        } else {
+            palette.grid_alpha * 0.62
+        };
+        draw_line_untested(
+            buf,
+            w,
+            h,
+            pa.screen,
+            pb.screen,
+            palette.grid_rgb,
+            alpha,
+            width_px,
+            palette.grid_dashed && !major,
+            ss as f32,
+        );
+    }
+    if show_axes {
+        draw_world_axes(buf, w, h, frame, vp, scene, ss, cplane);
+    }
+}
+
+fn compute_vertical_cplane_grid_lines(
+    scene: &ClippedScene,
+    cplane: CPlaneOrientation,
+) -> Vec<(Vec3d, Vec3d, bool)> {
+    let (center, span) = if let Some(bb) = scene.bbox {
+        let sz = bb.size();
+        (bb.center(), sz.x.max(sz.y).max(sz.z).max(4000.0))
+    } else {
+        (Vec3d::new(0.0, 0.0, 1500.0), 10_000.0)
+    };
+    let step = if span > 40_000.0 {
+        5000.0
+    } else if span > 18_000.0 {
+        2000.0
+    } else {
+        1000.0
+    };
+    let half_h = ((span * 0.85) / step).ceil().clamp(4.0, 16.0) * step;
+    let z_min = ((scene.ground_z - step) / step).floor() * step;
+    let z_max = ((center.z + half_h * 0.75) / step).ceil() * step;
+
+    let mut lines = Vec::new();
+    match cplane {
+        CPlaneOrientation::FrontXZ => {
+            let cx = (center.x / step).round() * step;
+            let x_min = cx - half_h;
+            let x_max = cx + half_h;
+            let y_plane = center.y;
+            let nx = ((x_max - x_min) / step).round() as i32;
+            for i in 0..=nx {
+                let x = x_min + f64::from(i) * step;
+                let major = (x / (step * 5.0)).fract().abs() < 1e-4;
+                lines.push((
+                    Vec3d::new(x, y_plane, z_min),
+                    Vec3d::new(x, y_plane, z_max),
+                    major,
+                ));
+            }
+            let nz = ((z_max - z_min) / step).round() as i32;
+            for k in 0..=nz {
+                let z = z_min + f64::from(k) * step;
+                let major = (z / (step * 5.0)).fract().abs() < 1e-4;
+                lines.push((
+                    Vec3d::new(x_min, y_plane, z),
+                    Vec3d::new(x_max, y_plane, z),
+                    major,
+                ));
+            }
+        }
+        CPlaneOrientation::RightYZ => {
+            let cy = (center.y / step).round() * step;
+            let y_min = cy - half_h;
+            let y_max = cy + half_h;
+            let x_plane = center.x;
+            let ny = ((y_max - y_min) / step).round() as i32;
+            for i in 0..=ny {
+                let y = y_min + f64::from(i) * step;
+                let major = (y / (step * 5.0)).fract().abs() < 1e-4;
+                lines.push((
+                    Vec3d::new(x_plane, y, z_min),
+                    Vec3d::new(x_plane, y, z_max),
+                    major,
+                ));
+            }
+            let nz = ((z_max - z_min) / step).round() as i32;
+            for k in 0..=nz {
+                let z = z_min + f64::from(k) * step;
+                let major = (z / (step * 5.0)).fract().abs() < 1e-4;
+                lines.push((
+                    Vec3d::new(x_plane, y_min, z),
+                    Vec3d::new(x_plane, y_max, z),
+                    major,
+                ));
+            }
+        }
+        CPlaneOrientation::WorldXY => {}
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_world_axes(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    frame: &CameraFrame,
+    vp: ContentViewport,
+    scene: &ClippedScene,
+    ss: u32,
+    cplane: CPlaneOrientation,
+) {
+    let span = scene
+        .bbox
+        .map(|bb| bb.size().x.max(bb.size().y).max(bb.size().z).max(4000.0))
+        .unwrap_or(8000.0);
+    let axis_len = (span * 0.9).max(3000.0);
+    let gz = scene.ground_z;
+    let center = scene.bbox.map(|b| b.center()).unwrap_or(Vec3d::ZERO);
+
+    let red_x: [u8; 3] = [214, 64, 58];
+    let green_y: [u8; 3] = [56, 168, 86];
+    let blue_z: [u8; 3] = [66, 134, 232];
+
+    let axes: Vec<(Vec3d, Vec3d, [u8; 3])> = match cplane {
+        CPlaneOrientation::WorldXY => vec![
+            (
+                Vec3d::new(0.0, 0.0, gz),
+                Vec3d::new(axis_len, 0.0, gz),
+                red_x,
+            ),
+            (
+                Vec3d::new(0.0, 0.0, gz),
+                Vec3d::new(0.0, axis_len, gz),
+                green_y,
+            ),
+        ],
+        CPlaneOrientation::FrontXZ => vec![
+            (
+                Vec3d::new(0.0, center.y, gz),
+                Vec3d::new(axis_len, center.y, gz),
+                red_x,
+            ),
+            (
+                Vec3d::new(0.0, center.y, gz),
+                Vec3d::new(0.0, center.y, gz + axis_len * 0.65),
+                blue_z,
+            ),
+        ],
+        CPlaneOrientation::RightYZ => vec![
+            (
+                Vec3d::new(center.x, 0.0, gz),
+                Vec3d::new(center.x, axis_len, gz),
+                green_y,
+            ),
+            (
+                Vec3d::new(center.x, 0.0, gz),
+                Vec3d::new(center.x, 0.0, gz + axis_len * 0.65),
+                blue_z,
+            ),
+        ],
+    };
+
+    for (a, b, rgb) in axes {
+        let ca = frame.world_to_clip_f64(a);
+        let cb = frame.world_to_clip_f64(b);
+        let Some((ca, cb)) = clip_segment_near_plane_f64(ca, cb, 1e-4) else {
+            continue;
+        };
+        let (Some(pa), Some(pb)) = (
+            frame.clip_to_viewport(ca, vp),
+            frame.clip_to_viewport(cb, vp),
+        ) else {
+            continue;
+        };
+        draw_line_untested(
+            buf,
+            w,
+            h,
+            pa.screen,
+            pb.screen,
+            rgb,
+            0.88,
+            1.45 * (ss as f32),
+            false,
+            ss as f32,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,17 +1176,28 @@ fn rasterize_poche_triangle(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum EdgeTier {
-    Crease = 0,
-    Boundary = 1,
-    Silhouette = 2,
-    SectionCut = 3,
+    Isocurve = 0,
+    Crease = 1,
+    Boundary = 2,
+    Silhouette = 3,
+    SectionCut = 4,
 }
 
 pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Option<EdgeTier> {
     match edge.kind {
         EdgeKind::SectionCut => Some(EdgeTier::SectionCut),
         EdgeKind::Boundary => Some(EdgeTier::Boundary),
-        EdgeKind::GridLine | EdgeKind::Isocurve => Some(EdgeTier::Crease),
+        EdgeKind::Isocurve => {
+            if let (Some(na), None) = (edge.normal_a, edge.normal_b) {
+                let mid = (edge.a + edge.b) * 0.5;
+                let view = frame.view_dir_toward_camera(mid);
+                if na.dot(view) < -0.05 {
+                    return None;
+                }
+            }
+            Some(EdgeTier::Isocurve)
+        }
+        EdgeKind::GridLine => Some(EdgeTier::Crease),
         EdgeKind::SharpCrease => {
             if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
                 let mid = (edge.a + edge.b) * 0.5;
@@ -769,6 +1214,21 @@ pub(crate) fn classify_edge_tier(edge: &ClippedEdge, frame: &CameraFrame) -> Opt
             }
             Some(EdgeTier::Crease)
         }
+    }
+}
+
+/// Precision-based depth-buffer tie-break tolerance derived from camera clip-plane ratio
+/// rather than a large fixed constant, keeping sub-millimeter hidden edges occluded even on
+/// wide architectural depth ranges.
+#[inline]
+pub(crate) fn projected_depth_precision_tol(frame: &CameraFrame, tier: EdgeTier) -> f64 {
+    let depth_ratio = (frame.far / frame.near.max(1.0)).clamp(1.0, 1.0e6);
+    let base = (depth_ratio * 2.0e-12).clamp(1.0e-9, 5.0e-8);
+    match tier {
+        // Poché caps apply a 1e-7 tie-break offset, so section-cut borders sit just above it
+        EdgeTier::SectionCut => base.max(2.5e-7),
+        EdgeTier::Isocurve => base,
+        EdgeTier::Silhouette | EdgeTier::Boundary | EdgeTier::Crease => base.max(5.0e-8),
     }
 }
 
@@ -854,7 +1314,28 @@ fn draw_all_edges(
         .collect();
     classified.sort_by_key(|(tier, _)| *tier);
 
+    let has_isocurves = classified
+        .iter()
+        .any(|(tier, _)| *tier == EdgeTier::Isocurve);
+    let mut iso_cov: Vec<f32> = if has_isocurves {
+        vec![0.0_f32; (w as usize) * (h as usize)]
+    } else {
+        Vec::new()
+    };
+    let mut iso_composited = !has_isocurves;
+
     for (tier, edge) in classified {
+        // Composite accumulated Isocurve max-coverage once before drawing higher tiers
+        if !iso_composited && tier != EdgeTier::Isocurve {
+            composite_coverage_buffer(
+                color_buf,
+                &iso_cov,
+                palette.isocurve_rgb,
+                palette.isocurve_alpha,
+            );
+            iso_composited = true;
+        }
+
         let ca = frame.world_to_clip_f64(edge.a);
         let cb = frame.world_to_clip_f64(edge.b);
         let Some((ca, cb)) = clip_segment_near_plane_f64(ca, cb, 1e-4) else {
@@ -867,16 +1348,33 @@ fn draw_all_edges(
             continue;
         };
 
-        // Quantization-level constant epsilon; sloped faces are handled per-pixel via local_depth_slope
-        let (rgb, width_px, base_tol) = match tier {
-            EdgeTier::SectionCut => (palette.section_cut_rgb, palette.section_cut_px * ss, 1.5e-5),
-            EdgeTier::Silhouette => (palette.silhouette_rgb, palette.silhouette_px * ss, 1.0e-5),
-            EdgeTier::Boundary => (palette.boundary_rgb, palette.boundary_px * ss, 1.0e-5),
-            EdgeTier::Crease => (palette.crease_rgb, palette.crease_px * ss, 1.0e-5),
+        let base_tol = projected_depth_precision_tol(frame, tier);
+        if tier == EdgeTier::Isocurve {
+            accumulate_depth_tested_capsule_cov(
+                &mut iso_cov,
+                depth_buf,
+                w,
+                h,
+                pa.screen,
+                pb.screen,
+                pa.depth01,
+                pb.depth01,
+                palette.isocurve_px * ss,
+                base_tol,
+            );
+            continue;
+        }
+
+        let (rgb, width_px, alpha) = match tier {
+            EdgeTier::SectionCut => (palette.section_cut_rgb, palette.section_cut_px * ss, 1.0),
+            EdgeTier::Silhouette => (palette.silhouette_rgb, palette.silhouette_px * ss, 1.0),
+            EdgeTier::Boundary => (palette.boundary_rgb, palette.boundary_px * ss, 1.0),
+            EdgeTier::Crease => (palette.crease_rgb, palette.crease_px * ss, 1.0),
+            EdgeTier::Isocurve => unreachable!(),
         };
 
         draw_depth_tested_capsule(
-            color_buf, depth_buf, w, h, pa.screen, pb.screen, pa.depth01, pb.depth01, rgb, 1.0,
+            color_buf, depth_buf, w, h, pa.screen, pb.screen, pa.depth01, pb.depth01, rgb, alpha,
             width_px, base_tol,
         );
 
@@ -917,6 +1415,93 @@ fn draw_all_edges(
                     (width_px * 0.72).max(1.0),
                     base_tol,
                 );
+            }
+        }
+    }
+
+    if !iso_composited {
+        composite_coverage_buffer(
+            color_buf,
+            &iso_cov,
+            palette.isocurve_rgb,
+            palette.isocurve_alpha,
+        );
+    }
+}
+
+fn composite_coverage_buffer(color_buf: &mut [u8], cov_buf: &[f32], rgb: [u8; 3], base_alpha: f32) {
+    for (pidx, &cov) in cov_buf.iter().enumerate() {
+        if cov <= 0.0 {
+            continue;
+        }
+        let a_final = (cov * base_alpha).clamp(0.0, 1.0);
+        let inv_a = 1.0 - a_final;
+        let cidx = pidx * 3;
+        color_buf[cidx] = (f32::from(color_buf[cidx]) * inv_a + f32::from(rgb[0]) * a_final)
+            .clamp(0.0, 255.0) as u8;
+        color_buf[cidx + 1] = (f32::from(color_buf[cidx + 1]) * inv_a + f32::from(rgb[1]) * a_final)
+            .clamp(0.0, 255.0) as u8;
+        color_buf[cidx + 2] = (f32::from(color_buf[cidx + 2]) * inv_a + f32::from(rgb[2]) * a_final)
+            .clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Accumulates depth-tested anti-aliased capsule coverage into a per-pixel `max_cov` buffer so
+/// multi-segment translucent curves (e.g. NURBS `EdgeKind::Isocurve`) composite in a single pass
+/// without double-blended vertex beading.
+#[allow(clippy::too_many_arguments)]
+fn accumulate_depth_tested_capsule_cov(
+    cov_buf: &mut [f32],
+    depth_buf: &[f64],
+    w: u32,
+    h: u32,
+    a: Vec2d,
+    b: Vec2d,
+    da: f64,
+    db: f64,
+    width_px: f32,
+    base_tol: f64,
+) {
+    let radius = f64::from((width_px * 0.5).max(0.5));
+    let pad = radius + 1.5;
+    let ix0 = (a.x.min(b.x) - pad).floor().max(0.0) as i32;
+    let ix1 = (a.x.max(b.x) + pad).ceil().min(f64::from(w) - 1.0) as i32;
+    let iy0 = (a.y.min(b.y) - pad).floor().max(0.0) as i32;
+    let iy1 = (a.y.max(b.y) + pad).ceil().min(f64::from(h) - 1.0) as i32;
+    if ix0 > ix1 || iy0 > iy1 {
+        return;
+    }
+
+    let ab = b - a;
+    let ab_len2 = ab.length_squared();
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+
+    for py in iy0..=iy1 {
+        let p_y = f64::from(py) + 0.5;
+        let row = (py as usize) * w_usize;
+        for px in ix0..=ix1 {
+            let p = Vec2d::new(f64::from(px) + 0.5, p_y);
+            let t = if ab_len2 > 1e-8 {
+                ((p - a).dot(ab) / ab_len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let closest = a + ab * t;
+            let dist = (p - closest).length();
+            let cov = (radius + 0.65 - dist).clamp(0.0, 1.0) as f32;
+            if cov <= 0.0 {
+                continue;
+            }
+            let edge_depth = da + (db - da) * t;
+            let pidx = row + px as usize;
+            let slope = local_depth_slope(depth_buf, w_usize, h_usize, px as usize, py as usize);
+            let tol = base_tol + slope * (dist + 0.5);
+            if edge_depth > depth_buf[pidx] + tol {
+                continue;
+            }
+            if cov > cov_buf[pidx] {
+                cov_buf[pidx] = cov;
             }
         }
     }
@@ -978,7 +1563,7 @@ fn draw_depth_tested_capsule(
             let edge_depth = da + (db - da) * t;
             let pidx = row + px as usize;
             let slope = local_depth_slope(depth_buf, w_usize, h_usize, px as usize, py as usize);
-            let tol = base_tol + slope * (dist + 1.0);
+            let tol = base_tol + slope * (dist + 0.5);
             if edge_depth > depth_buf[pidx] + tol {
                 continue;
             }
@@ -1138,7 +1723,7 @@ fn draw_title_block(
 
     let label = format!(
         "{}  |  {}  |  MIST ARCHITECT",
-        opts.title.to_ascii_uppercase(),
+        format_bitmap_label(&opts.title, "(UNTITLED)"),
         opts.style.label().to_ascii_uppercase()
     );
     draw_bitmap_text(
@@ -1208,8 +1793,56 @@ pub(crate) fn pick_nice_scale_bar(
     Some((mm, px_u, label))
 }
 
+/// Formats a label for the 5×7 ASCII bitmap micro-font while preserving user identity:
+/// - Keeps all renderable ASCII text cleanly uppercased.
+/// - When a non-empty label contains only non-ASCII Unicode (e.g., CJK `"茶室"`), surfaces an
+///   explicit, deterministic Unicode codepoint fallback rather than silently substituting an
+///   unrelated project name.
+pub(crate) fn format_bitmap_label(raw: &str, empty_fallback: &str) -> String {
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return empty_fallback.to_string();
+    }
+    let mut ascii_out = String::new();
+    let mut prev_space = false;
+    for ch in trimmed_raw.chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '-' | '_' | '.' | '/' | ':' | '#' | '+' | '=' | '(' | ')' | '%' | '[' | ']' | '&'
+            )
+        {
+            ascii_out.push(ch.to_ascii_uppercase());
+            prev_space = false;
+        } else if (ch.is_whitespace() || ch == '·') && !ascii_out.is_empty() && !prev_space {
+            ascii_out.push(' ');
+            prev_space = true;
+        }
+    }
+    let ascii_trimmed = ascii_out.trim();
+    if !ascii_trimmed.is_empty() {
+        return ascii_trimmed.to_string();
+    }
+
+    // Pure non-ASCII Unicode fallback: deterministic codepoint tag preserving distinct identity
+    let non_ws: Vec<char> = trimmed_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if non_ws.is_empty() {
+        return empty_fallback.to_string();
+    }
+    let preview: Vec<String> = non_ws
+        .iter()
+        .take(2)
+        .map(|c| format!("U+{:04X}", *c as u32))
+        .collect();
+    if non_ws.len() <= 2 {
+        format!("[UNICODE {}]", preview.join(" "))
+    } else {
+        format!("[UNICODE {}.. ({}CH)]", preview.join(" "), non_ws.len())
+    }
+}
+
 /// Minimalist 5×7 ASCII bitmap micro-font for zero-dependency architectural title blocks.
-fn draw_bitmap_text(
+pub(crate) fn draw_bitmap_text(
     img: &mut RgbaImage,
     mut x: u32,
     y: u32,
@@ -1217,28 +1850,58 @@ fn draw_bitmap_text(
     color: Rgba<u8>,
     max_x: u32,
 ) {
+    draw_bitmap_text_scaled(img, &mut x, y, text, color, max_x, 1);
+}
+
+/// Scaled 5×7 ASCII bitmap micro-font (`scale >= 1`) for headings, sheet numbers, and badges.
+pub(crate) fn draw_bitmap_text_scaled(
+    img: &mut RgbaImage,
+    x: &mut u32,
+    y: u32,
+    text: &str,
+    color: Rgba<u8>,
+    max_x: u32,
+    scale: u32,
+) {
+    let scale = scale.max(1);
     let w = img.width().min(max_x);
     let h = img.height();
+    let step = 6 * scale;
     for ch in text.chars() {
-        if x + 6 > w {
+        if *x + 5 * scale > w {
             break;
         }
         let rows = glyph_5x7(ch);
         for (ry, &bits) in rows.iter().enumerate() {
-            let py = y + ry as u32;
-            if py >= h {
-                continue;
-            }
-            for rx in 0..5u32 {
-                if (bits >> (4 - rx)) & 1 == 1 {
-                    let px = x + rx;
-                    if px < w {
-                        img.put_pixel(px, py, color);
+            for sy in 0..scale {
+                let py = y + (ry as u32) * scale + sy;
+                if py >= h {
+                    continue;
+                }
+                for rx in 0..5u32 {
+                    if (bits >> (4 - rx)) & 1 == 1 {
+                        for sx in 0..scale {
+                            let px = *x + rx * scale + sx;
+                            if px < w {
+                                img.put_pixel(px, py, color);
+                            }
+                        }
                     }
                 }
             }
         }
-        x += 6;
+        *x += step;
+    }
+}
+
+/// Pixel width of a string rendered with `draw_bitmap_text_scaled`.
+pub(crate) fn bitmap_text_width(text: &str, scale: u32) -> u32 {
+    let scale = scale.max(1);
+    let count = text.chars().count() as u32;
+    if count == 0 {
+        0
+    } else {
+        count * 6 * scale - scale
     }
 }
 
@@ -1295,6 +1958,10 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
         '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '·' => [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }

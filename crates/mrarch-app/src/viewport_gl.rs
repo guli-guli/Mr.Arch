@@ -12,7 +12,8 @@ use eframe::glow::{self, HasContext};
 use glam::{Vec2, Vec3, Vec4};
 use mrarch_core::{EdgeKind, NprStyle, SectionPlane, Vec3d};
 use mrarch_render::{
-    clip_segment_near_plane_f32, CameraFrame, CameraState, ClippedScene, StylePalette,
+    clip_segment_near_plane_f32, CPlaneOrientation, CameraFrame, CameraState, ClippedScene,
+    StylePalette,
 };
 use std::sync::Arc;
 
@@ -220,7 +221,7 @@ pub fn expand_clipped_line_segments(
         } else {
             Vec2::new(0.0, 1.0)
         };
-        let half_w = seg.width_px.max(0.75) * 0.5;
+        let half_w = seg.width_px.max(0.55) * 0.5;
         let offset_ndc = Vec2::new(
             (perp_px.x * half_w * 2.0) / vp_w,
             (perp_px.y * half_w * 2.0) / vp_h,
@@ -250,6 +251,36 @@ pub fn expand_clipped_line_segments(
     out
 }
 
+/// Computes the framebuffer-pixel intersection `[left, bottom, width, height]` of a GL
+/// viewport rectangle and a clip/scissor rectangle. Returns `None` if either rectangle has
+/// non-positive extent or the intersection is empty.
+pub fn intersect_gl_pixel_rects(vp: [i32; 4], clip: [i32; 4]) -> Option<[i32; 4]> {
+    if vp[2] <= 0 || vp[3] <= 0 || clip[2] <= 0 || clip[3] <= 0 {
+        return None;
+    }
+    let vp_x0 = i64::from(vp[0]);
+    let vp_y0 = i64::from(vp[1]);
+    let vp_x1 = vp_x0 + i64::from(vp[2]);
+    let vp_y1 = vp_y0 + i64::from(vp[3]);
+
+    let cl_x0 = i64::from(clip[0]);
+    let cl_y0 = i64::from(clip[1]);
+    let cl_x1 = cl_x0 + i64::from(clip[2]);
+    let cl_y1 = cl_y0 + i64::from(clip[3]);
+
+    let ix0 = vp_x0.max(cl_x0);
+    let iy0 = vp_y0.max(cl_y0);
+    let ix1 = vp_x1.min(cl_x1);
+    let iy1 = vp_y1.min(cl_y1);
+
+    let iw = ix1 - ix0;
+    let ih = iy1 - iy0;
+    if iw <= 0 || ih <= 0 {
+        return None;
+    }
+    Some([ix0 as i32, iy0 as i32, iw as i32, ih as i32])
+}
+
 /// Snapshot of cached scene data passed into `egui_glow::CallbackFn` each frame.
 ///
 /// Holds an `Arc<ClippedScene>` cached by `(doc.revision, doc.section_plane)` so interactive
@@ -261,6 +292,7 @@ pub struct ViewportFrameData {
     pub style: NprStyle,
     pub section: SectionPlane,
     pub show_grid: bool,
+    pub cplane: CPlaneOrientation,
     pub sun_direction: Vec3d,
 }
 
@@ -322,6 +354,281 @@ pub fn build_gl_mesh_buffers(
     }
 
     (opaque_verts, poche_verts, glass_verts)
+}
+
+/// Builds ordered 3D `GlLineSegment`s for the horizontal `WorldXY` ground grid, Red `+X` /
+/// Green `+Y` world axes, subtle NURBS `Isocurve` curves, creases, silhouettes, and section cuts.
+pub fn build_gl_line_segments(
+    scene: &ClippedScene,
+    frame: &CameraFrame,
+    palette: &StylePalette,
+    show_grid: bool,
+    show_axes: bool,
+) -> Vec<GlLineSegment> {
+    build_gl_line_segments_with_cplane(
+        scene,
+        frame,
+        palette,
+        show_grid,
+        show_axes,
+        CPlaneOrientation::WorldXY,
+    )
+}
+
+/// Builds ordered 3D `GlLineSegment`s using the active pane's CPlane orientation (`WorldXY` for
+/// Top/Perspective, `FrontXZ` for Front, `RightYZ` for Right).
+pub fn build_gl_line_segments_with_cplane(
+    scene: &ClippedScene,
+    frame: &CameraFrame,
+    palette: &StylePalette,
+    show_grid: bool,
+    show_axes: bool,
+    cplane: CPlaneOrientation,
+) -> Vec<GlLineSegment> {
+    let mut line_segs: Vec<GlLineSegment> = Vec::with_capacity(scene.edges.len() + 80);
+
+    if show_grid || show_axes {
+        let gz = scene.ground_z;
+        let (center, span) = if let Some(bb) = scene.bbox {
+            let sz = bb.size();
+            (bb.center(), sz.x.max(sz.y).max(sz.z).max(6000.0))
+        } else {
+            (Vec3d::new(0.0, 0.0, 1500.0), 8000.0)
+        };
+        let cx = (center.x / 1000.0).round() * 1000.0;
+        let cy = (center.y / 1000.0).round() * 1000.0;
+        let half = ((span * 0.9) / 1000.0).ceil().clamp(5.0, 15.0) * 1000.0;
+        let z_min = ((gz - 1000.0) / 1000.0).floor() * 1000.0;
+        let z_max = ((center.z + half * 0.75) / 1000.0).ceil() * 1000.0;
+
+        if show_grid {
+            let gc_minor = rgb_f32(palette.grid_rgb, palette.grid_alpha * 0.65);
+            let gc_major = rgb_f32(palette.grid_rgb, (palette.grid_alpha * 1.05).min(0.95));
+            let steps = (half * 2.0 / 1000.0).round() as i32;
+            let nz = ((z_max - z_min) / 1000.0).round().max(1.0) as i32;
+            match cplane {
+                CPlaneOrientation::WorldXY => {
+                    for i in 0..=steps {
+                        let offset = -half + f64::from(i) * 1000.0;
+                        let major_x = ((cx + offset) / 5000.0).fract().abs() < 1e-4;
+                        let major_y = ((cy + offset) / 5000.0).fract().abs() < 1e-4;
+                        line_segs.push(GlLineSegment {
+                            a: Vec3d::new(cx + offset, cy - half, gz),
+                            b: Vec3d::new(cx + offset, cy + half, gz),
+                            color: if major_x { gc_major } else { gc_minor },
+                            width_px: if major_x { 1.15 } else { 0.8 },
+                            depth_bias: 0.0,
+                        });
+                        line_segs.push(GlLineSegment {
+                            a: Vec3d::new(cx - half, cy + offset, gz),
+                            b: Vec3d::new(cx + half, cy + offset, gz),
+                            color: if major_y { gc_major } else { gc_minor },
+                            width_px: if major_y { 1.15 } else { 0.8 },
+                            depth_bias: 0.0,
+                        });
+                    }
+                }
+                CPlaneOrientation::FrontXZ => {
+                    let y_plane = center.y;
+                    for i in 0..=steps {
+                        let x = cx - half + f64::from(i) * 1000.0;
+                        let major = (x / 5000.0).fract().abs() < 1e-4;
+                        line_segs.push(GlLineSegment {
+                            a: Vec3d::new(x, y_plane, z_min),
+                            b: Vec3d::new(x, y_plane, z_max),
+                            color: if major { gc_major } else { gc_minor },
+                            width_px: if major { 1.15 } else { 0.8 },
+                            depth_bias: 0.0,
+                        });
+                    }
+                    for k in 0..=nz {
+                        let z = z_min + f64::from(k) * 1000.0;
+                        let major = (z / 5000.0).fract().abs() < 1e-4;
+                        line_segs.push(GlLineSegment {
+                            a: Vec3d::new(cx - half, y_plane, z),
+                            b: Vec3d::new(cx + half, y_plane, z),
+                            color: if major { gc_major } else { gc_minor },
+                            width_px: if major { 1.15 } else { 0.8 },
+                            depth_bias: 0.0,
+                        });
+                    }
+                }
+                CPlaneOrientation::RightYZ => {
+                    let x_plane = center.x;
+                    for i in 0..=steps {
+                        let y = cy - half + f64::from(i) * 1000.0;
+                        let major = (y / 5000.0).fract().abs() < 1e-4;
+                        line_segs.push(GlLineSegment {
+                            a: Vec3d::new(x_plane, y, z_min),
+                            b: Vec3d::new(x_plane, y, z_max),
+                            color: if major { gc_major } else { gc_minor },
+                            width_px: if major { 1.15 } else { 0.8 },
+                            depth_bias: 0.0,
+                        });
+                    }
+                    for k in 0..=nz {
+                        let z = z_min + f64::from(k) * 1000.0;
+                        let major = (z / 5000.0).fract().abs() < 1e-4;
+                        line_segs.push(GlLineSegment {
+                            a: Vec3d::new(x_plane, cy - half, z),
+                            b: Vec3d::new(x_plane, cy + half, z),
+                            color: if major { gc_major } else { gc_minor },
+                            width_px: if major { 1.15 } else { 0.8 },
+                            depth_bias: 0.0,
+                        });
+                    }
+                }
+            }
+        }
+
+        if show_axes {
+            let axis_len = half.max(4000.0);
+            let red_x = rgb_f32([214, 64, 58], 0.90);
+            let green_y = rgb_f32([56, 168, 86], 0.90);
+            let blue_z = rgb_f32([66, 134, 232], 0.90);
+            match cplane {
+                CPlaneOrientation::WorldXY => {
+                    // Red +X axis, Green +Y axis (Rhino World Top CPlane convention)
+                    line_segs.push(GlLineSegment {
+                        a: Vec3d::new(0.0, 0.0, gz),
+                        b: Vec3d::new(axis_len, 0.0, gz),
+                        color: red_x,
+                        width_px: 1.6,
+                        depth_bias: 0.0,
+                    });
+                    line_segs.push(GlLineSegment {
+                        a: Vec3d::new(0.0, 0.0, gz),
+                        b: Vec3d::new(0.0, axis_len, gz),
+                        color: green_y,
+                        width_px: 1.6,
+                        depth_bias: 0.0,
+                    });
+                }
+                CPlaneOrientation::FrontXZ => {
+                    // Red +X axis, Blue +Z axis (Rhino Front XZ CPlane convention)
+                    line_segs.push(GlLineSegment {
+                        a: Vec3d::new(0.0, center.y, gz),
+                        b: Vec3d::new(axis_len, center.y, gz),
+                        color: red_x,
+                        width_px: 1.6,
+                        depth_bias: 0.0,
+                    });
+                    line_segs.push(GlLineSegment {
+                        a: Vec3d::new(0.0, center.y, gz),
+                        b: Vec3d::new(0.0, center.y, gz + axis_len * 0.65),
+                        color: blue_z,
+                        width_px: 1.6,
+                        depth_bias: 0.0,
+                    });
+                }
+                CPlaneOrientation::RightYZ => {
+                    // Green +Y axis, Blue +Z axis (Rhino Right YZ CPlane convention)
+                    line_segs.push(GlLineSegment {
+                        a: Vec3d::new(center.x, 0.0, gz),
+                        b: Vec3d::new(center.x, axis_len, gz),
+                        color: green_y,
+                        width_px: 1.6,
+                        depth_bias: 0.0,
+                    });
+                    line_segs.push(GlLineSegment {
+                        a: Vec3d::new(center.x, 0.0, gz),
+                        b: Vec3d::new(center.x, 0.0, gz + axis_len * 0.65),
+                        color: blue_z,
+                        width_px: 1.6,
+                        depth_bias: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // Bucket edges by visual tier so thin NURBS isocurves render cleanly beneath creases/silhouettes
+    let mut iso_segs = Vec::new();
+    let mut mid_segs = Vec::new();
+    let mut bold_segs = Vec::new();
+
+    for edge in &scene.edges {
+        match edge.kind {
+            EdgeKind::Isocurve => {
+                if let (Some(na), None) = (edge.normal_a, edge.normal_b) {
+                    let mid = (edge.a + edge.b) * 0.5;
+                    let view = frame.view_dir_toward_camera(mid);
+                    if na.dot(view) < -0.05 {
+                        continue;
+                    }
+                }
+                iso_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.isocurve_rgb, palette.isocurve_alpha),
+                    width_px: palette.isocurve_px,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::GridLine => {
+                iso_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.grid_rgb, palette.grid_alpha),
+                    width_px: 0.85,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::Boundary => {
+                mid_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.boundary_rgb, 1.0),
+                    width_px: palette.boundary_px,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::SectionCut => {
+                bold_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.section_cut_rgb, 1.0),
+                    width_px: palette.section_cut_px,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::SharpCrease => {
+                let (is_sil, is_smooth) =
+                    if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
+                        let mid = (edge.a + edge.b) * 0.5;
+                        let v = frame.view_dir_toward_camera(mid);
+                        let fa = na.dot(v);
+                        let fb = nb.dot(v);
+                        let sil = (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4);
+                        (sil, na.dot(nb) > 0.85)
+                    } else {
+                        (false, false)
+                    };
+                if is_sil {
+                    bold_segs.push(GlLineSegment {
+                        a: edge.a,
+                        b: edge.b,
+                        color: rgb_f32(palette.silhouette_rgb, 1.0),
+                        width_px: palette.silhouette_px,
+                        depth_bias: 0.0,
+                    });
+                } else if !is_smooth {
+                    mid_segs.push(GlLineSegment {
+                        a: edge.a,
+                        b: edge.b,
+                        color: rgb_f32(palette.crease_rgb, 1.0),
+                        width_px: palette.crease_px,
+                        depth_bias: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    line_segs.extend(iso_segs);
+    line_segs.extend(mid_segs);
+    line_segs.extend(bold_segs);
+    line_segs
 }
 
 /// OpenGL 3.2 Core renderer owned inside an `Arc<Mutex<ViewportGlRenderer>>`.
@@ -414,6 +721,10 @@ impl ViewportGlRenderer {
         clip_px: [i32; 4],
         data: &ViewportFrameData,
     ) {
+        let Some(scissor_px) = intersect_gl_pixel_rects(viewport_px, clip_px) else {
+            return;
+        };
+
         let palette = StylePalette::for_style(data.style);
         let scene = &data.scene;
         let vp_w = (viewport_px[2].max(1)) as f64;
@@ -425,78 +736,17 @@ impl ViewportGlRenderer {
         let (opaque_verts, poche_verts, glass_verts) =
             build_gl_mesh_buffers(scene, &frame, &palette);
 
-        // Build ground grid + architectural silhouette/crease/section-cut line segments.
+        // Build CPlane grid, world axes, NURBS isocurves, & architectural silhouette/crease/section-cut segments.
         // Lines keep true geometric clip depth (`depth_bias: 0.0`) while filled surfaces use
         // hardware `glPolygonOffset` so coplanar lines never z-fight and hidden lines never bleed.
-        let mut line_segs: Vec<GlLineSegment> = Vec::with_capacity(scene.edges.len() + 64);
-        if data.show_grid {
-            let gc = rgb_f32(palette.grid_rgb, palette.grid_alpha * 0.85);
-            let gz = scene.ground_z;
-            let (cx, cy, half) = if let Some(bb) = scene.bbox {
-                let c = bb.center();
-                let s = bb.size().x.max(bb.size().y).max(6000.0);
-                (
-                    (c.x / 1000.0).round() * 1000.0,
-                    (c.y / 1000.0).round() * 1000.0,
-                    ((s * 0.9) / 1000.0).ceil().clamp(5.0, 15.0) * 1000.0,
-                )
-            } else {
-                (0.0, 0.0, 8000.0)
-            };
-            let steps = (half * 2.0 / 1000.0).round() as i32;
-            for i in 0..=steps {
-                let offset = -half + f64::from(i) * 1000.0;
-                line_segs.push(GlLineSegment {
-                    a: Vec3d::new(cx + offset, cy - half, gz),
-                    b: Vec3d::new(cx + offset, cy + half, gz),
-                    color: gc,
-                    width_px: 1.0,
-                    depth_bias: 0.0,
-                });
-                line_segs.push(GlLineSegment {
-                    a: Vec3d::new(cx - half, cy + offset, gz),
-                    b: Vec3d::new(cx + half, cy + offset, gz),
-                    color: gc,
-                    width_px: 1.0,
-                    depth_bias: 0.0,
-                });
-            }
-        }
-
-        for edge in &scene.edges {
-            let (rgb, width_px) = match edge.kind {
-                EdgeKind::SectionCut => (palette.section_cut_rgb, palette.section_cut_px),
-                EdgeKind::Boundary => (palette.boundary_rgb, palette.boundary_px),
-                EdgeKind::GridLine | EdgeKind::Isocurve => (palette.grid_rgb, 1.0),
-                EdgeKind::SharpCrease => {
-                    let (is_sil, is_smooth) =
-                        if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
-                            let mid = (edge.a + edge.b) * 0.5;
-                            let v = frame.view_dir_toward_camera(mid);
-                            let fa = na.dot(v);
-                            let fb = nb.dot(v);
-                            let sil = (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4);
-                            (sil, na.dot(nb) > 0.85)
-                        } else {
-                            (false, false)
-                        };
-                    if is_sil {
-                        (palette.silhouette_rgb, palette.silhouette_px)
-                    } else if is_smooth {
-                        continue;
-                    } else {
-                        (palette.crease_rgb, palette.crease_px)
-                    }
-                }
-            };
-            line_segs.push(GlLineSegment {
-                a: edge.a,
-                b: edge.b,
-                color: rgb_f32(rgb, 1.0),
-                width_px,
-                depth_bias: 0.0,
-            });
-        }
+        let line_segs = build_gl_line_segments_with_cplane(
+            scene,
+            &frame,
+            &palette,
+            data.show_grid,
+            data.show_grid,
+            data.cplane,
+        );
 
         let line_verts =
             expand_clipped_line_segments(&line_segs, &frame, [vp_w as f32, vp_h as f32], 1e-3);
@@ -511,7 +761,7 @@ impl ViewportGlRenderer {
                 viewport_px[3],
             );
             gl.enable(glow::SCISSOR_TEST);
-            gl.scissor(clip_px[0], clip_px[1], clip_px[2], clip_px[3]);
+            gl.scissor(scissor_px[0], scissor_px[1], scissor_px[2], scissor_px[3]);
 
             // Clear viewport background & depth buffer
             let bg = rgb_f32(palette.background, 1.0);

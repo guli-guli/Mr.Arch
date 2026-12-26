@@ -25,19 +25,29 @@ use mrarch_core::{
     Vec2d, Vec3d, WallJustification,
 };
 use mrarch_render::{
-    clip_bodies_for_render, render_png, render_svg, CameraState, ClippedScene, RenderError,
-    RenderOptions,
+    clip_bodies_for_render, render_png, render_svg, CPlaneOrientation, CameraState, ClippedScene,
+    RenderError, RenderOptions,
 };
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Minimalist SketchUp-inspired architectural tool strip.
+/// Complete SketchUp-inspired architectural tool strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTool {
     Select,
     Wall,
     Rect,
+    Circle,
+    Arc,
     PushPull,
+    Move,
+    Rotate,
+    Scale,
+    Offset,
+    TapeMeasure,
+    Eraser,
+    PaintBucket,
     Window,
     Door,
     Slab,
@@ -45,6 +55,8 @@ pub enum ActiveTool {
     Roof,
     Section,
     Orbit,
+    Pan,
+    Zoom,
 }
 
 impl ActiveTool {
@@ -53,7 +65,16 @@ impl ActiveTool {
             ActiveTool::Select,
             ActiveTool::Wall,
             ActiveTool::Rect,
+            ActiveTool::Circle,
+            ActiveTool::Arc,
             ActiveTool::PushPull,
+            ActiveTool::Move,
+            ActiveTool::Rotate,
+            ActiveTool::Scale,
+            ActiveTool::Offset,
+            ActiveTool::TapeMeasure,
+            ActiveTool::Eraser,
+            ActiveTool::PaintBucket,
             ActiveTool::Window,
             ActiveTool::Door,
             ActiveTool::Slab,
@@ -61,15 +82,26 @@ impl ActiveTool {
             ActiveTool::Roof,
             ActiveTool::Section,
             ActiveTool::Orbit,
+            ActiveTool::Pan,
+            ActiveTool::Zoom,
         ]
     }
 
     pub fn label(self) -> &'static str {
         match self {
             ActiveTool::Select => "Select",
-            ActiveTool::Wall => "Wall",
+            ActiveTool::Wall => "Line/Wall",
             ActiveTool::Rect => "Rect",
+            ActiveTool::Circle => "Circle",
+            ActiveTool::Arc => "2-Pt Arc",
             ActiveTool::PushPull => "Push/Pull",
+            ActiveTool::Move => "Move",
+            ActiveTool::Rotate => "Rotate",
+            ActiveTool::Scale => "Scale",
+            ActiveTool::Offset => "Offset",
+            ActiveTool::TapeMeasure => "Tape",
+            ActiveTool::Eraser => "Eraser",
+            ActiveTool::PaintBucket => "Material",
             ActiveTool::Window => "Window",
             ActiveTool::Door => "Door",
             ActiveTool::Slab => "Slab",
@@ -77,6 +109,8 @@ impl ActiveTool {
             ActiveTool::Roof => "Roof",
             ActiveTool::Section => "Section",
             ActiveTool::Orbit => "Orbit",
+            ActiveTool::Pan => "Pan",
+            ActiveTool::Zoom => "Zoom",
         }
     }
 
@@ -85,7 +119,16 @@ impl ActiveTool {
             ActiveTool::Select => "⌖",
             ActiveTool::Wall => "▬",
             ActiveTool::Rect => "▭",
+            ActiveTool::Circle => "◯",
+            ActiveTool::Arc => "⌒",
             ActiveTool::PushPull => "⬆",
+            ActiveTool::Move => "✥",
+            ActiveTool::Rotate => "↻",
+            ActiveTool::Scale => "⤢",
+            ActiveTool::Offset => "▣",
+            ActiveTool::TapeMeasure => "📏",
+            ActiveTool::Eraser => "⌫",
+            ActiveTool::PaintBucket => "◧",
             ActiveTool::Window => "⊞",
             ActiveTool::Door => "▯",
             ActiveTool::Slab => "⬓",
@@ -93,6 +136,35 @@ impl ActiveTool {
             ActiveTool::Roof => "⌂",
             ActiveTool::Section => "✂",
             ActiveTool::Orbit => "⟳",
+            ActiveTool::Pan => "✋",
+            ActiveTool::Zoom => "⊕",
+        }
+    }
+
+    pub fn shortcut_key(self) -> Option<&'static str> {
+        match self {
+            ActiveTool::Select => Some("Space"),
+            ActiveTool::Wall => Some("L"),
+            ActiveTool::Rect => Some("R"),
+            ActiveTool::Circle => Some("C"),
+            ActiveTool::Arc => Some("A"),
+            ActiveTool::PushPull => Some("P"),
+            ActiveTool::Move => Some("M"),
+            ActiveTool::Rotate => Some("Q"),
+            ActiveTool::Scale => Some("S"),
+            ActiveTool::Offset => Some("F"),
+            ActiveTool::TapeMeasure => Some("T"),
+            ActiveTool::Eraser => Some("E"),
+            ActiveTool::PaintBucket => Some("B"),
+            ActiveTool::Orbit => Some("O"),
+            ActiveTool::Pan => Some("H"),
+            ActiveTool::Zoom => Some("Z"),
+            ActiveTool::Window
+            | ActiveTool::Door
+            | ActiveTool::Slab
+            | ActiveTool::Column
+            | ActiveTool::Roof
+            | ActiveTool::Section => None,
         }
     }
 }
@@ -105,6 +177,7 @@ pub enum AxisLock {
     X,
     Y,
     Z,
+    Perpendicular,
 }
 
 impl AxisLock {
@@ -114,9 +187,287 @@ impl AxisLock {
             AxisLock::X => ("LOCK X", Color32::from_rgb(220, 78, 66)),
             AxisLock::Y => ("LOCK Y", Color32::from_rgb(76, 175, 112)),
             AxisLock::Z => ("LOCK Z", Color32::from_rgb(74, 144, 226)),
+            AxisLock::Perpendicular => ("PERP", Color32::from_rgb(206, 92, 196)),
         }
     }
 }
+
+/// Single-viewport vs Rhino 4-Viewport split layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportLayout {
+    #[default]
+    Single,
+    QuadFourView,
+}
+
+/// Individual viewport pane in Rhino 4-Viewport mode (`Top` | `Perspective` / `Front` | `Right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportPane {
+    Top,
+    #[default]
+    Perspective,
+    Front,
+    Right,
+}
+
+impl ViewportPane {
+    pub fn all() -> [ViewportPane; 4] {
+        [
+            ViewportPane::Top,
+            ViewportPane::Perspective,
+            ViewportPane::Front,
+            ViewportPane::Right,
+        ]
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ViewportPane::Top => 0,
+            ViewportPane::Perspective => 1,
+            ViewportPane::Front => 2,
+            ViewportPane::Right => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewportPane::Top => "Top",
+            ViewportPane::Perspective => "Perspective",
+            ViewportPane::Front => "Front",
+            ViewportPane::Right => "Right",
+        }
+    }
+
+    pub fn cplane_name(self) -> &'static str {
+        match self {
+            ViewportPane::Top => "World Top",
+            ViewportPane::Perspective => "World Top",
+            ViewportPane::Front => "World Front",
+            ViewportPane::Right => "World Right",
+        }
+    }
+
+    pub fn cplane(self) -> CPlaneOrientation {
+        match self {
+            ViewportPane::Top | ViewportPane::Perspective => CPlaneOrientation::WorldXY,
+            ViewportPane::Front => CPlaneOrientation::FrontXZ,
+            ViewportPane::Right => CPlaneOrientation::RightYZ,
+        }
+    }
+
+    pub fn camera_preset(self) -> CameraPreset {
+        match self {
+            ViewportPane::Top => CameraPreset::TopPlan,
+            ViewportPane::Perspective => CameraPreset::SectionPerspective,
+            ViewportPane::Front => CameraPreset::SouthElevation,
+            ViewportPane::Right => CameraPreset::EastElevation,
+        }
+    }
+}
+
+/// Rhino OSnap & drafting-aid toggles displayed in the bottom status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OSnapState {
+    pub end: bool,
+    pub mid: bool,
+    pub cen: bool,
+    pub int: bool,
+    pub perp: bool,
+    pub grid: bool,
+    pub ortho: bool,
+    pub smart_track: bool,
+}
+
+impl Default for OSnapState {
+    fn default() -> Self {
+        Self {
+            end: true,
+            mid: true,
+            cen: true,
+            int: true,
+            perp: true,
+            grid: true,
+            ortho: false,
+            smart_track: true,
+        }
+    }
+}
+
+/// Snapshot of Teamwork connection & reservation state displayed in the Studio Teamwork bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamworkStatus {
+    pub connected: bool,
+    pub server_url: String,
+    pub username: String,
+    pub project_id: Option<String>,
+    pub active_users: Vec<String>,
+    pub reserved_count: usize,
+    pub last_sync_revision: u64,
+    pub message: String,
+}
+
+impl TeamworkStatus {
+    pub fn offline_from_doc(doc: &Document, server_url: &str, username: &str) -> Self {
+        let mut users: Vec<String> = doc.reservations.values().cloned().collect();
+        users.sort();
+        users.dedup();
+        Self {
+            connected: false,
+            server_url: server_url.to_string(),
+            username: username.to_string(),
+            project_id: doc.teamwork_project_id.clone(),
+            active_users: users,
+            reserved_count: doc.reservations.len(),
+            last_sync_revision: doc.revision,
+            message: format!("Offline · {} reserved", doc.reservations.len()),
+        }
+    }
+}
+
+/// Pluggable bridge decoupling `mrarch-app` Teamwork UI from `mrarch-server` networking.
+pub trait TeamworkUiBridge: Send {
+    fn join(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String>;
+
+    fn reserve(
+        &mut self,
+        element_ids: &[ElementId],
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String>;
+
+    fn send_and_receive(
+        &mut self,
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String>;
+
+    fn release_all(&mut self, username: &str, doc: &mut Document)
+        -> Result<TeamworkStatus, String>;
+
+    fn status(&self, doc: &Document) -> TeamworkStatus;
+}
+
+/// Single entry in `SKETCHUP_SHORTCUTS` for tooltips, help overlays, and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutEntry {
+    pub key: &'static str,
+    pub action: &'static str,
+    pub description: &'static str,
+}
+
+/// Authoritative SketchUp & Rhino Studio shortcut table (zero collision with VCB digits `1..4`).
+pub const SKETCHUP_SHORTCUTS: &[ShortcutEntry] = &[
+    ShortcutEntry {
+        key: "Space",
+        action: "Select",
+        description: "Select elements",
+    },
+    ShortcutEntry {
+        key: "L",
+        action: "Line / Wall",
+        description: "Draw BIM wall or line segment",
+    },
+    ShortcutEntry {
+        key: "R",
+        action: "Rectangle",
+        description: "Draw rectangular slab or footprint",
+    },
+    ShortcutEntry {
+        key: "C",
+        action: "Circle / Column",
+        description: "Draw circle or circular column",
+    },
+    ShortcutEntry {
+        key: "A",
+        action: "2-Point Arc",
+        description: "Draw 2-point architectural arc",
+    },
+    ShortcutEntry {
+        key: "P",
+        action: "Push/Pull",
+        description: "Extrude or adjust element height/thickness",
+    },
+    ShortcutEntry {
+        key: "M",
+        action: "Move",
+        description: "Move selected elements",
+    },
+    ShortcutEntry {
+        key: "Q",
+        action: "Rotate",
+        description: "Rotate selected elements",
+    },
+    ShortcutEntry {
+        key: "S",
+        action: "Scale",
+        description: "Scale selected elements",
+    },
+    ShortcutEntry {
+        key: "F",
+        action: "Offset",
+        description: "Offset wall or boundary",
+    },
+    ShortcutEntry {
+        key: "T",
+        action: "Tape Measure",
+        description: "Measure distance or place guide",
+    },
+    ShortcutEntry {
+        key: "E",
+        action: "Eraser",
+        description: "Delete selected or clicked element safely",
+    },
+    ShortcutEntry {
+        key: "B",
+        action: "Material Bucket",
+        description: "Assign material to element",
+    },
+    ShortcutEntry {
+        key: "O",
+        action: "Orbit",
+        description: "Orbit 3D viewport camera",
+    },
+    ShortcutEntry {
+        key: "H",
+        action: "Pan",
+        description: "Pan active viewport camera",
+    },
+    ShortcutEntry {
+        key: "Z",
+        action: "Zoom",
+        description: "Zoom active viewport (Shift+Z: Zoom Extents)",
+    },
+    ShortcutEntry {
+        key: "Shift+Z",
+        action: "Zoom Extents",
+        description: "Fit active viewport camera to scene bounds",
+    },
+    ShortcutEntry {
+        key: "Arrows",
+        action: "Axis Lock",
+        description: "Right: X, Left: Y, Up: Z, Down: Perpendicular/Free",
+    },
+    ShortcutEntry {
+        key: "/ : Cmd/Ctrl+K",
+        action: "Command Bar",
+        description: "Focus top Rhino Command Bar",
+    },
+    ShortcutEntry {
+        key: "Alt+1..4",
+        action: "NPR Style",
+        description: "Switch TechnicalPen / InkWashAo / Blueprint / ClayStudio",
+    },
+    ShortcutEntry {
+        key: "Cmd/Ctrl+4",
+        action: "4-Viewport",
+        description: "Toggle Rhino 4-Viewport split layout",
+    },
+];
 
 /// Live architectural section plane mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,18 +496,33 @@ pub enum StudioKey {
     Digit3,
     Digit4,
     Space,
+    KeyL,
     KeyW,
     KeyR,
+    KeyC,
+    KeyA,
     KeyP,
-    KeyV,
-    KeyZ,
+    KeyM,
+    KeyQ,
     KeyS,
+    KeyF,
+    KeyT,
+    KeyE,
+    KeyB,
+    KeyO,
+    KeyH,
+    KeyZ,
+    KeyV,
+    KeyK,
+    Slash,
+    Colon,
     Enter,
     Escape,
     Backspace,
     ArrowRight,
     ArrowLeft,
     ArrowUp,
+    ArrowDown,
 }
 
 /// Rhino command autocomplete catalog including short CAD aliases.
@@ -1242,28 +1608,44 @@ pub struct StudioApp {
     cached_scene_section: SectionPlane,
 
     pub camera: CameraState,
+    pub viewport_layout: ViewportLayout,
+    pub active_viewport: ViewportPane,
+    pub quad_cameras: [CameraState; 4],
     pub style: NprStyle,
     pub active_tool: ActiveTool,
     pub axis_lock: AxisLock,
+    pub osnap: OSnapState,
+    pub cplane_label: String,
     pub section_mode: SectionMode,
     pub section_offset_mm: f64,
     pub show_grid: bool,
     pub sun_direction: Vec3d,
 
     pub command_input: String,
+    pub command_focus_requested: bool,
     pub voice_input: String,
     voice_focus_requested: bool,
     autocomplete_index: usize,
     autocomplete_dismissed: bool,
     pub vcb_input: String,
+    pub vcb_ime_composing: bool,
+    pub vcb_ime_preedit: String,
     last_vcb_amend: Option<LastVcbCommit>,
     tool_anchor_xy: Option<Vec2d>,
+    last_viewport_aspect: Option<f64>,
+    last_quad_pane_aspect: Option<f64>,
 
     pub cursor_world_mm: Vec3d,
     pub status_message: String,
     pub voice_ptt_active: bool,
     pub graph_drawer_open: bool,
     pub graph_state: GraphCanvasState,
+
+    pub teamwork_server_url: String,
+    pub teamwork_username: String,
+    pub teamwork_status: TeamworkStatus,
+    pub teamwork_bar_open: bool,
+    pub teamwork_bridge: Option<Box<dyn TeamworkUiBridge>>,
 
     pub watcher: Option<FileWatcher>,
     pub pending_external_doc: Option<Document>,
@@ -1290,10 +1672,21 @@ impl StudioApp {
         let cached_scene = Arc::new(clip_bodies_for_render(&cached_meshes, &doc.section_plane));
         let cached_scene_section = doc.section_plane;
         let bbox = doc.estimate_scene_bbox();
-        let camera = CameraState::from_preset(CameraPreset::IsometricNE, bbox, 16.0 / 10.0);
+        let active_viewport = ViewportPane::Perspective;
+        let camera = CameraState::from_preset(active_viewport.camera_preset(), bbox, 16.0 / 10.0);
+        let quad_cameras = [
+            CameraState::from_preset(ViewportPane::Top.camera_preset(), bbox, 4.0 / 3.0),
+            CameraState::from_preset(ViewportPane::Perspective.camera_preset(), bbox, 4.0 / 3.0),
+            CameraState::from_preset(ViewportPane::Front.camera_preset(), bbox, 4.0 / 3.0),
+            CameraState::from_preset(ViewportPane::Right.camera_preset(), bbox, 4.0 / 3.0),
+        ];
         let (section_mode, section_offset_mm) = infer_section_ui(&doc.section_plane);
         let rev = doc.revision;
         let saved_content_digest = document_content_digest(&doc);
+        let teamwork_server_url = "http://127.0.0.1:7878".to_string();
+        let teamwork_username = "Architect".to_string();
+        let teamwork_status =
+            TeamworkStatus::offline_from_doc(&doc, &teamwork_server_url, &teamwork_username);
 
         Self {
             doc,
@@ -1309,26 +1702,43 @@ impl StudioApp {
             cached_scene,
             cached_scene_section,
             camera,
+            viewport_layout: ViewportLayout::Single,
+            active_viewport,
+            quad_cameras,
             style: NprStyle::TechnicalPen,
             active_tool: ActiveTool::Select,
             axis_lock: AxisLock::Free,
+            osnap: OSnapState::default(),
+            cplane_label: "World Top".into(),
             section_mode,
             section_offset_mm,
             show_grid: true,
             sun_direction: Vec3d::new(0.55, -0.45, 0.70).normalize(),
             command_input: String::new(),
+            command_focus_requested: false,
             voice_input: String::new(),
             voice_focus_requested: false,
             autocomplete_index: 0,
             autocomplete_dismissed: false,
             vcb_input: String::new(),
+            vcb_ime_composing: false,
+            vcb_ime_preedit: String::new(),
             last_vcb_amend: None,
             tool_anchor_xy: None,
+            last_viewport_aspect: None,
+            last_quad_pane_aspect: None,
             cursor_world_mm: Vec3d::ZERO,
-            status_message: "Mr.Arch Studio ready · Alt+1..4 styles · V voice · W/R/P tools".into(),
+            status_message:
+                "Mr.Arch Studio ready · L/R/C/A/P/M/Q/S/F/T/E/B/O/H/Z · Alt+1..4 · Cmd/Ctrl+4"
+                    .into(),
             voice_ptt_active: false,
             graph_drawer_open: false,
             graph_state: GraphCanvasState::default_pavilion_graph(),
+            teamwork_server_url,
+            teamwork_username,
+            teamwork_status,
+            teamwork_bar_open: true,
+            teamwork_bridge: None,
             watcher: None,
             pending_external_doc: None,
             gl_renderer: None,
@@ -1554,10 +1964,7 @@ impl StudioApp {
             return Ok(String::new());
         }
         if trimmed.eq_ignore_ascii_case("fit") {
-            if let Some(bb) = self.doc.estimate_scene_bbox() {
-                self.camera.fit_to_bbox(bb, 16.0 / 10.0, 1.18);
-            }
-            self.status_message = "Camera fitted to scene bounds".into();
+            self.zoom_extents();
             return Ok(self.status_message.clone());
         }
         let report = self.executor.execute_text(&mut self.doc, trimmed)?;
@@ -1624,7 +2031,7 @@ impl StudioApp {
                     match self.axis_lock {
                         AxisLock::Y => (0.0, mm),
                         AxisLock::X => (mm, 0.0),
-                        AxisLock::Free | AxisLock::Z => {
+                        AxisLock::Free | AxisLock::Z | AxisLock::Perpendicular => {
                             if let Some(prev) = &can_amend {
                                 let dir = Vec2d::new(prev.x_mm, prev.y_mm);
                                 if dir.length() > 1e-3 {
@@ -1843,6 +2250,53 @@ impl StudioApp {
                 self.refresh_meshes_force();
                 format!("VCB Roof ({w:.0}×{d:.0} mm) · {}", report.summary)
             }
+            ActiveTool::Circle => {
+                let d = opt_x
+                    .or(opt_y)
+                    .ok_or_else(|| "Invalid Circle diameter/radius".to_string())?;
+                let diameter = d.abs().max(50.0);
+                let anchor = can_amend
+                    .as_ref()
+                    .map(|l| l.anchor)
+                    .or(self.tool_anchor_xy)
+                    .unwrap_or(Vec2d::new(self.cursor_world_mm.x, self.cursor_world_mm.y));
+                let id = can_amend
+                    .as_ref()
+                    .map(|l| l.element_id)
+                    .unwrap_or_else(|| self.doc.alloc_element_id());
+                let element = BimElement::Column {
+                    id,
+                    name: format!("Circular Column #{id}"),
+                    story_id: 1,
+                    layer: "Columns".into(),
+                    center: anchor,
+                    width_mm: diameter,
+                    depth_mm: diameter,
+                    height_mm: 3300.0,
+                    circular: true,
+                    material: "Concrete".into(),
+                };
+                let report = if let Some(prev) = can_amend {
+                    self.doc
+                        .amend_last_op(prev.revision, Op::AddElement { element })
+                        .map_err(|e| e.to_string())?
+                } else {
+                    self.doc
+                        .apply_op(Op::AddElement { element })
+                        .map_err(|e| e.to_string())?
+                };
+                self.last_vcb_amend = Some(LastVcbCommit {
+                    revision: self.doc.revision,
+                    tool: ActiveTool::Circle,
+                    element_id: id,
+                    anchor,
+                    x_mm: diameter,
+                    y_mm: diameter,
+                });
+                self.sync_dirty_flag();
+                self.refresh_meshes_force();
+                format!("VCB Circle Column Ø{diameter:.0} mm · {}", report.summary)
+            }
             ActiveTool::PushPull => {
                 let h = opt_x
                     .or(opt_y)
@@ -1933,12 +2387,323 @@ impl StudioApp {
         }
     }
 
-    /// Conflict-free keyboard shortcut handler (callable directly in headless unit tests).
-    ///
-    /// Rules enforced:
-    /// - `Alt+1..4` switches `NprStyle`; bare `1..4` NEVER switch styles (reserved for VCB digits!)
-    /// - `Cmd+S` triggers save globally
-    /// - `Cmd+Z` / `Cmd+Shift+Z`, `Space`, `W`, `R`, `P`, `V`, and arrows are ALL gated on `!text_input_focused`
+    /// Focuses the top Rhino Command Bar on the next frame and reveals autocomplete.
+    pub fn focus_command_bar(&mut self) {
+        self.command_focus_requested = true;
+        self.autocomplete_dismissed = false;
+        self.status_message = "Rhino Command Bar focused — type command or alias".into();
+    }
+
+    /// Toggles between `ViewportLayout::Single` and `ViewportLayout::QuadFourView` (`Cmd/Ctrl+4`).
+    pub fn toggle_viewport_layout(&mut self) {
+        match self.viewport_layout {
+            ViewportLayout::Single => {
+                self.quad_cameras[self.active_viewport.index()] = self.camera;
+                self.viewport_layout = ViewportLayout::QuadFourView;
+                self.cplane_label = self.active_viewport.cplane_name().to_string();
+                self.status_message =
+                    "Layout → Rhino 4-Viewport (Top | Perspective / Front | Right)".into();
+            }
+            ViewportLayout::QuadFourView => {
+                self.camera = self.quad_cameras[self.active_viewport.index()];
+                self.viewport_layout = ViewportLayout::Single;
+                self.cplane_label = self.active_viewport.cplane_name().to_string();
+                self.status_message = format!("Layout → Single ({})", self.active_viewport.label());
+            }
+        }
+    }
+
+    /// Authentic Rhino double-click viewport title pill behavior:
+    /// maximizes the double-clicked pane in `QuadFourView`, or restores `QuadFourView` from `Single`.
+    pub fn toggle_maximize_viewport(&mut self, pane: ViewportPane) {
+        match self.viewport_layout {
+            ViewportLayout::QuadFourView => {
+                self.active_viewport = pane;
+                self.camera = self.quad_cameras[pane.index()];
+                self.viewport_layout = ViewportLayout::Single;
+                self.cplane_label = pane.cplane_name().to_string();
+                self.status_message = format!("Maximized viewport → {}", pane.label());
+            }
+            ViewportLayout::Single => {
+                self.quad_cameras[self.active_viewport.index()] = self.camera;
+                self.active_viewport = pane;
+                self.viewport_layout = ViewportLayout::QuadFourView;
+                self.cplane_label = pane.cplane_name().to_string();
+                self.status_message = format!("Restored 4-Viewport (active: {})", pane.label());
+            }
+        }
+    }
+
+    /// Selects the active viewport pane and synchronizes `self.camera` and CPlane label.
+    pub fn set_active_viewport(&mut self, pane: ViewportPane) {
+        if self.active_viewport != pane {
+            if self.viewport_layout == ViewportLayout::Single {
+                self.quad_cameras[self.active_viewport.index()] = self.camera;
+            }
+            self.active_viewport = pane;
+            self.camera = self.quad_cameras[pane.index()];
+            self.cplane_label = pane.cplane_name().to_string();
+        }
+    }
+
+    pub fn viewport_camera(&self, pane: ViewportPane) -> CameraState {
+        if self.viewport_layout == ViewportLayout::Single && pane == self.active_viewport {
+            self.camera
+        } else {
+            self.quad_cameras[pane.index()]
+        }
+    }
+
+    /// Fits both `self.camera` and all 4 `quad_cameras` cleanly to scene bounds (`Shift+Z`, `"fit"`, file open).
+    pub fn zoom_extents(&mut self) {
+        let bbox = self.doc.estimate_scene_bbox().or(self.cached_scene.bbox);
+        if let Some(bb) = bbox {
+            let single_aspect = self.last_viewport_aspect.unwrap_or(16.0 / 10.0);
+            let quad_aspect = self.last_quad_pane_aspect.unwrap_or(4.0 / 3.0);
+            for pane in ViewportPane::all() {
+                self.quad_cameras[pane.index()].fit_to_bbox(bb, quad_aspect, 1.18);
+            }
+            self.camera.fit_to_bbox(bb, single_aspect, 1.18);
+            if self.viewport_layout == ViewportLayout::Single {
+                self.quad_cameras[self.active_viewport.index()] = self.camera;
+            } else {
+                self.camera = self.quad_cameras[self.active_viewport.index()];
+            }
+            self.status_message = "Zoom Extents fitted to scene bounds".into();
+        } else {
+            self.status_message = "Zoom Extents: scene is empty".into();
+        }
+    }
+
+    /// Safely deletes all currently selected elements (deduplicating selection IDs and handling
+    /// wall->opening cascades without rollback errors).
+    pub fn delete_selected_elements(&mut self) -> Result<usize, String> {
+        let selected_set: BTreeSet<ElementId> = self
+            .doc
+            .active_selection
+            .iter()
+            .copied()
+            .filter(|id| self.doc.elements.contains_key(id))
+            .collect();
+        if selected_set.is_empty() {
+            return Ok(0);
+        }
+        // Exclude openings whose host wall is also selected (wall removal cascades openings automatically)
+        let ids: Vec<ElementId> = selected_set
+            .iter()
+            .copied()
+            .filter(|id| match self.doc.elements.get(id) {
+                Some(BimElement::Opening { host_wall_id, .. }) => {
+                    !selected_set.contains(host_wall_id)
+                }
+                _ => true,
+            })
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ops: Vec<Op> = ids.iter().map(|&id| Op::RemoveElement { id }).collect();
+        let op = if ops.len() == 1 {
+            ops.into_iter().next().unwrap()
+        } else {
+            Op::Batch { ops }
+        };
+        let report = self.doc.apply_op(op).map_err(|e| e.to_string())?;
+        self.last_vcb_amend = None;
+        self.sync_dirty_flag();
+        self.refresh_meshes_force();
+        self.status_message = format!(
+            "Eraser removed {} element(s) · {}",
+            report.removed_ids.len(),
+            report.summary
+        );
+        Ok(report.removed_ids.len())
+    }
+
+    /// Attaches a live `TeamworkUiBridge` implementation (e.g., backed by `mrarch-server`).
+    pub fn set_teamwork_bridge(&mut self, bridge: Box<dyn TeamworkUiBridge>) {
+        self.teamwork_status = bridge.status(&self.doc);
+        self.teamwork_bridge = Some(bridge);
+    }
+
+    /// Computes live or offline Teamwork summary reading `doc.reservations` when disconnected.
+    pub fn teamwork_summary(&self) -> TeamworkStatus {
+        if let Some(bridge) = &self.teamwork_bridge {
+            bridge.status(&self.doc)
+        } else {
+            TeamworkStatus::offline_from_doc(
+                &self.doc,
+                &self.teamwork_server_url,
+                &self.teamwork_username,
+            )
+        }
+    }
+
+    fn reconcile_after_teamwork_sync(&mut self, status: &TeamworkStatus) {
+        self.doc.active_selection = reconcile_selection(&self.doc.active_selection, &self.doc);
+        let (mode, offset) = infer_section_ui(&self.doc.section_plane);
+        self.section_mode = mode;
+        self.section_offset_mm = offset;
+        self.last_vcb_amend = None;
+        self.saved_content_digest = document_content_digest(&self.doc);
+        self.dirty = false;
+        self.teamwork_status = status.clone();
+        self.refresh_meshes_force();
+        self.status_message = format!("Teamwork: {}", status.message);
+    }
+
+    pub fn teamwork_join(&mut self) -> Result<TeamworkStatus, String> {
+        if let Some(bridge) = self.teamwork_bridge.as_mut() {
+            match bridge.join(
+                &self.teamwork_server_url,
+                &self.teamwork_username,
+                &mut self.doc,
+            ) {
+                Ok(status) => {
+                    self.reconcile_after_teamwork_sync(&status);
+                    Ok(status)
+                }
+                Err(err) => {
+                    self.status_message = format!("Teamwork join failed: {err}");
+                    Err(err)
+                }
+            }
+        } else {
+            let offline = TeamworkStatus::offline_from_doc(
+                &self.doc,
+                &self.teamwork_server_url,
+                &self.teamwork_username,
+            );
+            self.teamwork_status = offline;
+            let msg =
+                "Teamwork offline: no live bridge attached (showing doc.reservations)".to_string();
+            self.status_message = msg.clone();
+            Err(msg)
+        }
+    }
+
+    pub fn teamwork_reserve_selected(&mut self) -> Result<TeamworkStatus, String> {
+        let ids: Vec<ElementId> = self
+            .doc
+            .active_selection
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            let msg = "Teamwork reserve failed: select one or more elements to reserve".to_string();
+            self.status_message = msg.clone();
+            return Err(msg);
+        }
+        if let Some(bridge) = self.teamwork_bridge.as_mut() {
+            match bridge.reserve(&ids, &self.teamwork_username, &mut self.doc) {
+                Ok(status) => {
+                    self.teamwork_status = status.clone();
+                    self.status_message = format!("Teamwork: {}", status.message);
+                    Ok(status)
+                }
+                Err(err) => {
+                    self.status_message = format!("Teamwork reserve failed: {err}");
+                    Err(err)
+                }
+            }
+        } else {
+            // Pre-validate all selected IDs before mutating doc.reservations (atomic offline reserve)
+            let mut to_reserve = Vec::new();
+            for &id in &ids {
+                if !self.doc.elements.contains_key(&id) {
+                    let msg = format!("Teamwork reserve failed: element #{id} does not exist");
+                    self.status_message = msg.clone();
+                    return Err(msg);
+                }
+                if let Some(owner) = self.doc.reservations.get(&id) {
+                    if owner != &self.teamwork_username {
+                        let msg = format!(
+                            "Teamwork reserve failed: element #{id} already reserved by {owner}"
+                        );
+                        self.status_message = msg.clone();
+                        return Err(msg);
+                    }
+                } else {
+                    to_reserve.push(id);
+                }
+            }
+            let newly_reserved = to_reserve.len();
+            for id in to_reserve {
+                self.doc
+                    .reservations
+                    .insert(id, self.teamwork_username.clone());
+            }
+            let mut st = TeamworkStatus::offline_from_doc(
+                &self.doc,
+                &self.teamwork_server_url,
+                &self.teamwork_username,
+            );
+            st.message = format!(
+                "Offline · reserved {newly_reserved} (total {})",
+                self.doc.reservations.len()
+            );
+            self.teamwork_status = st.clone();
+            self.status_message = format!("Teamwork: {}", st.message);
+            Ok(st)
+        }
+    }
+
+    pub fn teamwork_send_and_receive(&mut self) -> Result<TeamworkStatus, String> {
+        if let Some(bridge) = self.teamwork_bridge.as_mut() {
+            match bridge.send_and_receive(&self.teamwork_username, &mut self.doc) {
+                Ok(status) => {
+                    self.reconcile_after_teamwork_sync(&status);
+                    Ok(status)
+                }
+                Err(err) => {
+                    self.status_message = format!("Teamwork sync failed: {err}");
+                    Err(err)
+                }
+            }
+        } else {
+            let st = TeamworkStatus::offline_from_doc(
+                &self.doc,
+                &self.teamwork_server_url,
+                &self.teamwork_username,
+            );
+            self.teamwork_status = st;
+            let msg = "Teamwork offline: cannot Send & Receive without live bridge".to_string();
+            self.status_message = msg.clone();
+            Err(msg)
+        }
+    }
+
+    pub fn teamwork_release_all(&mut self) -> Result<TeamworkStatus, String> {
+        if let Some(bridge) = self.teamwork_bridge.as_mut() {
+            match bridge.release_all(&self.teamwork_username, &mut self.doc) {
+                Ok(status) => {
+                    self.teamwork_status = status.clone();
+                    self.status_message = format!("Teamwork: {}", status.message);
+                    Ok(status)
+                }
+                Err(err) => {
+                    self.status_message = format!("Teamwork release failed: {err}");
+                    Err(err)
+                }
+            }
+        } else {
+            let user = self.teamwork_username.clone();
+            self.doc.reservations.retain(|_, owner| owner != &user);
+            let mut st = TeamworkStatus::offline_from_doc(
+                &self.doc,
+                &self.teamwork_server_url,
+                &self.teamwork_username,
+            );
+            st.message = format!("Offline · released all for {user}");
+            self.teamwork_status = st.clone();
+            self.status_message = format!("Teamwork: {}", st.message);
+            Ok(st)
+        }
+    }
+
+    /// Conflict-free keyboard shortcut handler delegating to [`handle_studio_hotkey`].
     pub fn handle_shortcut(
         &mut self,
         key: StudioKey,
@@ -1947,151 +2712,7 @@ impl StudioApp {
         shift: bool,
         text_input_focused: bool,
     ) -> bool {
-        if alt && !cmd_or_ctrl {
-            let next_style = match key {
-                StudioKey::Digit1 => Some(NprStyle::TechnicalPen),
-                StudioKey::Digit2 => Some(NprStyle::InkWashAo),
-                StudioKey::Digit3 => Some(NprStyle::Blueprint),
-                StudioKey::Digit4 => Some(NprStyle::ClayStudio),
-                _ => None,
-            };
-            if let Some(st) = next_style {
-                self.style = st;
-                self.status_message = format!("NPR Style → {}", st.label());
-                return true;
-            }
-        }
-
-        if cmd_or_ctrl && key == StudioKey::KeyS {
-            if let Err(e) = self.save_current_file() {
-                self.status_message = e;
-            }
-            return true;
-        }
-
-        if text_input_focused {
-            return false;
-        }
-
-        if cmd_or_ctrl && key == StudioKey::KeyZ {
-            let res = if shift {
-                self.doc.redo()
-            } else {
-                match self.doc.undo() {
-                    Ok(r) => Ok(r),
-                    Err(mrarch_core::CoreError::NothingToUndo) => {
-                        if let Some(prev) = self.pre_reload_doc.take() {
-                            self.doc = prev;
-                            let r = self.doc.build_report(vec![], vec![], vec![]);
-                            Ok(r)
-                        } else {
-                            Err(mrarch_core::CoreError::NothingToUndo)
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            match res {
-                Ok(r) => {
-                    self.last_vcb_amend = None;
-                    let (mode, offset) = infer_section_ui(&self.doc.section_plane);
-                    self.section_mode = mode;
-                    self.section_offset_mm = offset;
-                    self.sync_dirty_flag();
-                    self.refresh_meshes_force();
-                    self.status_message = r.summary;
-                }
-                Err(e) => self.status_message = e.to_string(),
-            }
-            return true;
-        }
-
-        if cmd_or_ctrl || alt {
-            return false;
-        }
-
-        match key {
-            StudioKey::Space => {
-                self.set_active_tool(ActiveTool::Select);
-                true
-            }
-            StudioKey::KeyW => {
-                self.set_active_tool(ActiveTool::Wall);
-                true
-            }
-            StudioKey::KeyR => {
-                self.set_active_tool(ActiveTool::Rect);
-                true
-            }
-            StudioKey::KeyP => {
-                self.set_active_tool(ActiveTool::PushPull);
-                true
-            }
-            StudioKey::KeyV => {
-                self.voice_ptt_active = !self.voice_ptt_active;
-                if self.voice_ptt_active {
-                    self.voice_input.clear();
-                    self.voice_focus_requested = true;
-                    self.status_message =
-                        "Voice Push-to-Talk active — type or speak architectural command".into();
-                } else {
-                    self.status_message = "Voice Push-to-Talk paused".into();
-                }
-                true
-            }
-            StudioKey::ArrowRight => {
-                self.axis_lock = if self.axis_lock == AxisLock::X {
-                    AxisLock::Free
-                } else {
-                    AxisLock::X
-                };
-                true
-            }
-            StudioKey::ArrowLeft => {
-                self.axis_lock = if self.axis_lock == AxisLock::Y {
-                    AxisLock::Free
-                } else {
-                    AxisLock::Y
-                };
-                true
-            }
-            StudioKey::ArrowUp => {
-                self.axis_lock = if self.axis_lock == AxisLock::Z {
-                    AxisLock::Free
-                } else {
-                    AxisLock::Z
-                };
-                true
-            }
-            StudioKey::Backspace => {
-                self.vcb_input.pop();
-                true
-            }
-            StudioKey::Enter => {
-                if !self.vcb_input.is_empty() {
-                    if let Err(e) = self.submit_vcb() {
-                        self.status_message = e;
-                    }
-                    return true;
-                }
-                false
-            }
-            StudioKey::Escape => {
-                self.vcb_input.clear();
-                self.tool_anchor_xy = None;
-                self.axis_lock = AxisLock::Free;
-                self.voice_ptt_active = false;
-                self.active_tool = ActiveTool::Select;
-                true
-            }
-            // Bare digits 1..4 are intentionally NOT bound as shortcuts so VCB typing is never hijacked
-            StudioKey::Digit1
-            | StudioKey::Digit2
-            | StudioKey::Digit3
-            | StudioKey::Digit4
-            | StudioKey::KeyZ
-            | StudioKey::KeyS => false,
-        }
+        handle_studio_hotkey(self, key, alt, cmd_or_ctrl, shift, text_input_focused)
     }
 
     /// Feeds typed characters into the VCB buffer when no text input field is focused.
@@ -2257,9 +2878,7 @@ impl StudioApp {
         self.section_mode = mode;
         self.section_offset_mm = offset;
         self.refresh_meshes_force();
-        if let Some(bb) = self.doc.estimate_scene_bbox() {
-            self.camera.fit_to_bbox(bb, 16.0 / 10.0, 1.18);
-        }
+        self.zoom_extents();
         Ok(())
     }
 
@@ -2272,8 +2891,23 @@ impl StudioApp {
         }
     }
 
-    /// Intersects a viewport screen coordinate with the active story ground plane (`z = z_ground`).
-    pub fn screen_to_ground_xy(&self, pos: Pos2, rect: Rect) -> Option<Vec3d> {
+    /// Builds a world-space camera ray `(origin, unit_dir)` for screen position `pos` inside `rect`.
+    pub fn screen_ray_for_pane(
+        &self,
+        pos: Pos2,
+        rect: Rect,
+        pane: ViewportPane,
+    ) -> Option<(Vec3d, Vec3d)> {
+        let cam = self.viewport_camera(pane);
+        self.screen_ray_with_camera(pos, rect, cam)
+    }
+
+    fn screen_ray_with_camera(
+        &self,
+        pos: Pos2,
+        rect: Rect,
+        camera: CameraState,
+    ) -> Option<(Vec3d, Vec3d)> {
         let w = f64::from(rect.width()).max(1.0);
         let h = f64::from(rect.height()).max(1.0);
         let aspect = w / h;
@@ -2283,63 +2917,210 @@ impl StudioApp {
             .cached_scene
             .bbox
             .map(|b| b.center())
-            .unwrap_or(self.camera.target);
-        let frame = self.camera.build_frame(aspect, Some(origin));
-        let ground_z = self.doc.story_elevation(1);
+            .unwrap_or(camera.target);
+        let frame = camera.build_frame(aspect, Some(origin));
 
-        let (ray_o, ray_d) = if frame.orthographic {
+        if frame.orthographic {
             let half_h = frame.ortho_half_height;
             let half_w = half_h * aspect;
             let ro = frame.eye + frame.right * (ndc_x * half_w) + frame.up * (ndc_y * half_h);
-            (ro, frame.forward)
+            Some((ro, frame.forward))
         } else {
-            let tan_half = (self.camera.fov_deg.to_radians() * 0.5).tan();
+            let tan_half = (camera.fov_deg.to_radians() * 0.5).tan();
             let dir = (frame.forward
                 + frame.right * (ndc_x * tan_half * aspect)
                 + frame.up * (ndc_y * tan_half))
                 .normalize();
-            (frame.eye, dir)
-        };
+            Some((frame.eye, dir))
+        }
+    }
 
-        if ray_d.z.abs() < 1e-6 {
-            return None;
+    /// Intersects a viewport screen coordinate with the active pane's CPlane.
+    pub fn screen_to_ground_xy(&self, pos: Pos2, rect: Rect) -> Option<Vec3d> {
+        self.screen_to_cplane_with_camera(pos, rect, self.camera, self.active_viewport.cplane())
+    }
+
+    /// Intersects a pane screen coordinate using that pane's dedicated camera and CPlane
+    /// (`WorldXY` for Top/Perspective, `FrontXZ` for Front, `RightYZ` for Right).
+    pub fn screen_to_ground_xy_for_pane(
+        &self,
+        pos: Pos2,
+        rect: Rect,
+        pane: ViewportPane,
+    ) -> Option<Vec3d> {
+        self.screen_to_cplane_for_pane(pos, rect, pane)
+    }
+
+    /// Intersects a pane screen coordinate with that pane's construction plane (`WorldXY`, `FrontXZ`, `RightYZ`).
+    pub fn screen_to_cplane_for_pane(
+        &self,
+        pos: Pos2,
+        rect: Rect,
+        pane: ViewportPane,
+    ) -> Option<Vec3d> {
+        let cam = self.viewport_camera(pane);
+        self.screen_to_cplane_with_camera(pos, rect, cam, pane.cplane())
+    }
+
+    fn screen_to_cplane_with_camera(
+        &self,
+        pos: Pos2,
+        rect: Rect,
+        camera: CameraState,
+        cplane: CPlaneOrientation,
+    ) -> Option<Vec3d> {
+        let (ray_o, ray_d) = self.screen_ray_with_camera(pos, rect, camera)?;
+        match cplane {
+            CPlaneOrientation::WorldXY => {
+                let ground_z = self.doc.story_elevation(1);
+                if ray_d.z.abs() < 1e-6 {
+                    return None;
+                }
+                let t = (ground_z - ray_o.z) / ray_d.z;
+                if !t.is_finite() || t < 0.0 {
+                    return None;
+                }
+                let hit = ray_o + ray_d * t;
+                Some(Vec3d::new(
+                    (hit.x / 10.0).round() * 10.0,
+                    (hit.y / 10.0).round() * 10.0,
+                    ground_z,
+                ))
+            }
+            CPlaneOrientation::FrontXZ => {
+                let plane_y = camera.target.y;
+                if ray_d.y.abs() < 1e-6 {
+                    return None;
+                }
+                let t = (plane_y - ray_o.y) / ray_d.y;
+                if !t.is_finite() || t < 0.0 {
+                    return None;
+                }
+                let hit = ray_o + ray_d * t;
+                Some(Vec3d::new(
+                    (hit.x / 10.0).round() * 10.0,
+                    plane_y,
+                    (hit.z / 10.0).round() * 10.0,
+                ))
+            }
+            CPlaneOrientation::RightYZ => {
+                let plane_x = camera.target.x;
+                if ray_d.x.abs() < 1e-6 {
+                    return None;
+                }
+                let t = (plane_x - ray_o.x) / ray_d.x;
+                if !t.is_finite() || t < 0.0 {
+                    return None;
+                }
+                let hit = ray_o + ray_d * t;
+                Some(Vec3d::new(
+                    plane_x,
+                    (hit.y / 10.0).round() * 10.0,
+                    (hit.z / 10.0).round() * 10.0,
+                ))
+            }
         }
-        let t = (ground_z - ray_o.z) / ray_d.z;
-        if !t.is_finite() || t < 0.0 {
-            return None;
+    }
+
+    /// Raycasts a 3D ray `(ray_o, ray_d)` against all visible section-clipped triangles in
+    /// `self.cached_scene` (both surfaces and Poché caps), returning the closest hit `(element_id, hit_mm)`.
+    pub fn pick_element_at_ray(&self, ray_o: Vec3d, ray_d: Vec3d) -> Option<(ElementId, Vec3d)> {
+        let dir = ray_d.try_normalize()?;
+        let mut best: Option<(f64, ElementId)> = None;
+        for tri in self
+            .cached_scene
+            .triangles
+            .iter()
+            .chain(self.cached_scene.poche_triangles.iter())
+        {
+            if let Some(t) = ray_triangle_intersect(ray_o, dir, tri.v) {
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, tri.element_id));
+                }
+            }
         }
-        let hit = ray_o + ray_d * t;
-        Some(Vec3d::new(
-            (hit.x / 10.0).round() * 10.0,
-            (hit.y / 10.0).round() * 10.0,
-            ground_z,
-        ))
+        best.map(|(t, eid)| (eid, ray_o + dir * t))
+    }
+
+    /// Picks the closest visible 3D element under screen position `pos` in `pane`.
+    pub fn pick_element_at_screen_pos(
+        &self,
+        pos: Pos2,
+        rect: Rect,
+        pane: ViewportPane,
+    ) -> Option<(ElementId, Vec3d)> {
+        let (ray_o, ray_d) = self.screen_ray_for_pane(pos, rect, pane)?;
+        self.pick_element_at_ray(ray_o, ray_d)
+    }
+
+    /// Handles a primary viewport click inside `pane` using true 3D triangle raycasting for
+    /// `Select`/`Eraser` and pane-appropriate CPlane checks for drawing tools.
+    pub fn handle_viewport_primary_click_in_pane(
+        &mut self,
+        pos: Pos2,
+        rect: Rect,
+        pane: ViewportPane,
+    ) {
+        let cplane_pt = self.screen_to_cplane_for_pane(pos, rect, pane);
+        if let Some(pt) = cplane_pt {
+            self.cursor_world_mm = pt;
+        }
+        match self.active_tool {
+            ActiveTool::Select => {
+                if let Some((eid, hit_world)) = self.pick_element_at_screen_pos(pos, rect, pane) {
+                    self.cursor_world_mm = hit_world;
+                    self.doc.active_selection = vec![eid];
+                    self.status_message = format!("Selected element #{eid}");
+                } else {
+                    self.doc.active_selection.clear();
+                    self.status_message = "Selection cleared".into();
+                }
+            }
+            ActiveTool::Eraser => {
+                if let Some((eid, hit_world)) = self.pick_element_at_screen_pos(pos, rect, pane) {
+                    self.cursor_world_mm = hit_world;
+                    self.doc.active_selection = vec![eid];
+                    if let Err(e) = self.delete_selected_elements() {
+                        self.status_message = e;
+                    }
+                } else {
+                    self.status_message = "Eraser: no visible element at click point".into();
+                }
+            }
+            ActiveTool::Wall
+            | ActiveTool::Rect
+            | ActiveTool::Slab
+            | ActiveTool::Circle
+            | ActiveTool::Column => {
+                if pane.cplane() != CPlaneOrientation::WorldXY {
+                    self.status_message = format!(
+                        "{} uses the horizontal World Top CPlane — switch to Top or Perspective pane",
+                        self.active_tool.label()
+                    );
+                } else if let Some(hit_mm) = cplane_pt {
+                    self.handle_viewport_primary_click(hit_mm);
+                }
+            }
+            _ => {
+                let pt = cplane_pt.unwrap_or(self.cursor_world_mm);
+                self.handle_viewport_primary_click(pt);
+            }
+        }
     }
 
     /// Handles a primary viewport click at world ground-plane coordinate `hit_mm`.
     pub fn handle_viewport_primary_click(&mut self, hit_mm: Vec3d) {
         let p2 = Vec2d::new(hit_mm.x, hit_mm.y);
+        let top_ray_z = self
+            .cached_scene
+            .bbox
+            .map(|b| b.max.z + 10_000.0)
+            .unwrap_or(20_000.0);
         match self.active_tool {
             ActiveTool::Select => {
-                let mut best: Option<(ElementId, f64)> = None;
-                for mesh in &self.cached_meshes {
-                    if let Some(bb) = mesh.bbox() {
-                        let min_xy = Vec2d::new(bb.min.x - 150.0, bb.min.y - 150.0);
-                        let max_xy = Vec2d::new(bb.max.x + 150.0, bb.max.y + 150.0);
-                        if p2.x >= min_xy.x
-                            && p2.x <= max_xy.x
-                            && p2.y >= min_xy.y
-                            && p2.y <= max_xy.y
-                        {
-                            let c = Vec2d::new(bb.center().x, bb.center().y);
-                            let d = (p2 - c).length();
-                            if best.is_none_or(|(_, bd)| d < bd) {
-                                best = Some((mesh.element_id, d));
-                            }
-                        }
-                    }
-                }
-                if let Some((eid, _)) = best {
+                let ray_o = Vec3d::new(p2.x, p2.y, top_ray_z);
+                if let Some((eid, hit_world)) = self.pick_element_at_ray(ray_o, Vec3d::NEG_Z) {
+                    self.cursor_world_mm = hit_world;
                     self.doc.active_selection = vec![eid];
                     self.status_message = format!("Selected element #{eid}");
                 } else {
@@ -2438,6 +3219,46 @@ impl StudioApp {
                     );
                 }
             }
+            ActiveTool::Circle => {
+                let id = self.doc.alloc_element_id();
+                let element = BimElement::Column {
+                    id,
+                    name: format!("Circular Column #{id}"),
+                    story_id: 1,
+                    layer: "Columns".into(),
+                    center: p2,
+                    width_mm: 400.0,
+                    depth_mm: 400.0,
+                    height_mm: 3300.0,
+                    circular: true,
+                    material: "Concrete".into(),
+                };
+                if let Ok(r) = self.doc.apply_op(Op::AddElement { element }) {
+                    self.last_vcb_amend = Some(LastVcbCommit {
+                        revision: self.doc.revision,
+                        tool: ActiveTool::Circle,
+                        element_id: id,
+                        anchor: p2,
+                        x_mm: 400.0,
+                        y_mm: 400.0,
+                    });
+                    self.sync_dirty_flag();
+                    self.refresh_meshes_force();
+                    self.status_message = format!("Circular column #{id} placed · {}", r.summary);
+                }
+            }
+            ActiveTool::Eraser => {
+                let ray_o = Vec3d::new(p2.x, p2.y, top_ray_z);
+                if let Some((eid, hit_world)) = self.pick_element_at_ray(ray_o, Vec3d::NEG_Z) {
+                    self.cursor_world_mm = hit_world;
+                    self.doc.active_selection = vec![eid];
+                    if let Err(e) = self.delete_selected_elements() {
+                        self.status_message = e;
+                    }
+                } else {
+                    self.status_message = "Eraser: no visible element at click point".into();
+                }
+            }
             ActiveTool::Column => {
                 let id = self.doc.alloc_element_id();
                 let element = BimElement::Column {
@@ -2466,8 +3287,506 @@ impl StudioApp {
                     self.status_message = format!("Column #{id} placed · {}", r.summary);
                 }
             }
-            _ => {}
+            ActiveTool::PushPull => {
+                self.status_message =
+                    "Push/Pull: select an element and type distance in VCB, or use Cmd bar".into();
+            }
+            ActiveTool::Arc => {
+                self.status_message =
+                    "2-Pt Arc: interactive gizmo pending — use Rhino Cmd bar (ARC) or VCB".into();
+            }
+            ActiveTool::Move | ActiveTool::Rotate | ActiveTool::Scale | ActiveTool::Offset => {
+                self.status_message = format!(
+                    "{}: interactive gizmo pending — select elements and use Cmd bar or VCB",
+                    self.active_tool.label()
+                );
+            }
+            ActiveTool::TapeMeasure => {
+                self.status_message = format!(
+                    "Tape Measure: cursor at ({:.0}, {:.0}, {:.0}) mm — interactive guide gizmo pending",
+                    hit_mm.x, hit_mm.y, hit_mm.z
+                );
+            }
+            ActiveTool::PaintBucket => {
+                self.status_message =
+                    "Material: interactive brush pending — select element and assign material via Cmd bar"
+                        .into();
+            }
+            ActiveTool::Window | ActiveTool::Door => {
+                self.status_message = format!(
+                    "{}: interactive placement pending — use Cmd bar (WIN/DR <wall_id> ...)",
+                    self.active_tool.label()
+                );
+            }
+            ActiveTool::Roof => {
+                self.status_message =
+                    "Roof: interactive sketch pending — use Cmd bar (RF ...) or GH Graph drawer"
+                        .into();
+            }
+            ActiveTool::Section => {
+                self.status_message =
+                    "Section: drag the top Section Cut slider or type offset in VCB".into();
+            }
+            ActiveTool::Orbit | ActiveTool::Pan | ActiveTool::Zoom => {}
         }
+    }
+
+    /// Processes a chronological stream of `egui::Event`s for one frame with single-pass ordering,
+    /// IME CJK commit handling, immediate focus transitions, and paired-shortcut text suppression.
+    pub fn process_egui_events(
+        &mut self,
+        events: &[egui::Event],
+        initial_text_input_focused: bool,
+    ) {
+        let mut text_focused = initial_text_input_focused;
+        let mut suppress_text: Option<PairedTextSuppression> = None;
+        let mut last_ime_commit: Option<&str> = None;
+
+        for ev in events {
+            match ev {
+                egui::Event::Ime(ime) => match ime {
+                    egui::ImeEvent::Enabled => {
+                        self.vcb_ime_composing = false;
+                        self.vcb_ime_preedit.clear();
+                    }
+                    egui::ImeEvent::Preedit(pre) => {
+                        self.vcb_ime_composing = !pre.is_empty();
+                        self.vcb_ime_preedit = pre.clone();
+                    }
+                    egui::ImeEvent::Disabled => {
+                        self.vcb_ime_composing = false;
+                        self.vcb_ime_preedit.clear();
+                    }
+                    egui::ImeEvent::Commit(committed) => {
+                        self.vcb_ime_composing = false;
+                        self.vcb_ime_preedit.clear();
+                        suppress_text = None;
+                        if !text_focused && !self.voice_ptt_active && !committed.is_empty() {
+                            if committed == "/" || committed == ":" {
+                                self.focus_command_bar();
+                                text_focused = true;
+                            } else {
+                                for ch in committed.chars() {
+                                    self.handle_vcb_text_char(ch, false);
+                                }
+                            }
+                            last_ime_commit = Some(committed.as_str());
+                        }
+                    }
+                },
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    last_ime_commit = None;
+                    let cmd_or_ctrl = modifiers.command || modifiers.ctrl;
+                    // Suppress bare modeling shortcuts while user is composing CJK text via IME
+                    if self.vcb_ime_composing && !cmd_or_ctrl && !modifiers.alt {
+                        continue;
+                    }
+                    if let Some(sk) = map_egui_key(*key, modifiers.shift) {
+                        if self.handle_shortcut(
+                            sk,
+                            modifiers.alt,
+                            cmd_or_ctrl,
+                            modifiers.shift,
+                            text_focused,
+                        ) {
+                            suppress_text = paired_text_suppression(sk, modifiers.alt, cmd_or_ctrl);
+                            if self.command_focus_requested || self.voice_ptt_active {
+                                text_focused = true;
+                            }
+                        }
+                    }
+                }
+                egui::Event::Text(text) => {
+                    if last_ime_commit.take() == Some(text.as_str()) {
+                        continue;
+                    }
+                    if let Some(sup) = suppress_text.take() {
+                        if sup.matches(text) {
+                            continue;
+                        }
+                    }
+                    if !text_focused && !self.voice_ptt_active {
+                        if text == "/" || text == ":" {
+                            self.focus_command_bar();
+                            text_focused = true;
+                            continue;
+                        }
+                        for ch in text.chars() {
+                            self.handle_vcb_text_char(ch, false);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Computes the Rhino viewport title pill rectangle (`[Top]`, `[Perspective]`, `[Front]`, `[Right]`).
+pub fn viewport_pill_rect(pane: ViewportPane, rect: Rect) -> Rect {
+    let pill_w = (pane.label().len() as f32) * 7.5 + 18.0;
+    Rect::from_min_size(
+        rect.min + Vec2::new(8.0, 8.0),
+        Vec2::new(pill_w.max(54.0), 22.0),
+    )
+}
+
+/// Returns `true` iff a primary pointer click at `pointer` inside `rect` should dispatch to the
+/// active modeling tool (never clicking through the viewport title pill).
+pub fn should_dispatch_pane_primary_click(pane: ViewportPane, rect: Rect, pointer: Pos2) -> bool {
+    rect.contains(pointer) && !viewport_pill_rect(pane, rect).contains(pointer)
+}
+
+/// Double-sided Möller–Trumbore ray-triangle intersection returning positive hit distance `t`.
+fn ray_triangle_intersect(ro: Vec3d, rd: Vec3d, v: [Vec3d; 3]) -> Option<f64> {
+    let e1 = v[1] - v[0];
+    let e2 = v[2] - v[0];
+    let h = rd.cross(e2);
+    let det = e1.dot(h);
+    if det.abs() < 1e-10 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let s = ro - v[0];
+    let u = inv_det * s.dot(h);
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let bary_v = inv_det * rd.dot(q);
+    if bary_v < -1e-6 || (u + bary_v) > 1.0 + 1e-6 {
+        return None;
+    }
+    let t = inv_det * e2.dot(q);
+    if t.is_finite() && t > 1e-4 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PairedTextSuppression {
+    AsciiLower(char),
+    AnySingleFromModifier,
+}
+
+impl PairedTextSuppression {
+    fn matches(self, text: &str) -> bool {
+        let mut chars = text.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if chars.next().is_some() {
+            return false;
+        }
+        match self {
+            PairedTextSuppression::AsciiLower(expected) => first.to_ascii_lowercase() == expected,
+            PairedTextSuppression::AnySingleFromModifier => true,
+        }
+    }
+}
+
+fn paired_text_suppression(
+    key: StudioKey,
+    alt: bool,
+    cmd_or_ctrl: bool,
+) -> Option<PairedTextSuppression> {
+    if alt || cmd_or_ctrl {
+        return Some(PairedTextSuppression::AnySingleFromModifier);
+    }
+    match key {
+        StudioKey::Space => Some(PairedTextSuppression::AsciiLower(' ')),
+        StudioKey::KeyL => Some(PairedTextSuppression::AsciiLower('l')),
+        StudioKey::KeyW => Some(PairedTextSuppression::AsciiLower('w')),
+        StudioKey::KeyR => Some(PairedTextSuppression::AsciiLower('r')),
+        StudioKey::KeyC => Some(PairedTextSuppression::AsciiLower('c')),
+        StudioKey::KeyA => Some(PairedTextSuppression::AsciiLower('a')),
+        StudioKey::KeyP => Some(PairedTextSuppression::AsciiLower('p')),
+        StudioKey::KeyM => Some(PairedTextSuppression::AsciiLower('m')),
+        StudioKey::KeyQ => Some(PairedTextSuppression::AsciiLower('q')),
+        StudioKey::KeyS => Some(PairedTextSuppression::AsciiLower('s')),
+        StudioKey::KeyF => Some(PairedTextSuppression::AsciiLower('f')),
+        StudioKey::KeyT => Some(PairedTextSuppression::AsciiLower('t')),
+        StudioKey::KeyE => Some(PairedTextSuppression::AsciiLower('e')),
+        StudioKey::KeyB => Some(PairedTextSuppression::AsciiLower('b')),
+        StudioKey::KeyO => Some(PairedTextSuppression::AsciiLower('o')),
+        StudioKey::KeyH => Some(PairedTextSuppression::AsciiLower('h')),
+        StudioKey::KeyZ => Some(PairedTextSuppression::AsciiLower('z')),
+        StudioKey::KeyV => Some(PairedTextSuppression::AsciiLower('v')),
+        StudioKey::KeyK => Some(PairedTextSuppression::AsciiLower('k')),
+        StudioKey::Slash => Some(PairedTextSuppression::AsciiLower('/')),
+        StudioKey::Colon => Some(PairedTextSuppression::AsciiLower(':')),
+        StudioKey::Digit1
+        | StudioKey::Digit2
+        | StudioKey::Digit3
+        | StudioKey::Digit4
+        | StudioKey::Enter
+        | StudioKey::Escape
+        | StudioKey::Backspace
+        | StudioKey::ArrowRight
+        | StudioKey::ArrowLeft
+        | StudioKey::ArrowUp
+        | StudioKey::ArrowDown => None,
+    }
+}
+
+/// Authoritative SketchUp & Rhino Studio hotkey dispatcher (usable directly in UI and headless tests).
+///
+/// Enforced rules:
+/// - `Alt+1..4` switches `NprStyle`; bare digits `1..4` remain 100% free for VCB numeric entry
+/// - `Cmd/Ctrl+4` toggles Rhino 4-Viewport (`ViewportLayout::QuadFourView` <-> `Single`)
+/// - `/` or `:` (when `!text_input_focused`) or `Cmd/Ctrl+K` focuses top Rhino Command Bar
+/// - `Cmd/Ctrl+S` saves; `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` undo/redo when `!text_input_focused`
+/// - Exact SketchUp single-key shortcuts when `!text_input_focused`:
+///   `Space`, `L` (+ `W`), `R`, `C`, `A`, `P`, `M`, `Q`, `S`, `F`, `T`, `E`, `B`, `O`, `H`, `Z`, `Shift+Z`
+/// - Arrow keys: `→ X`, `← Y`, `↑ Z`, `↓ Perpendicular/Free`
+pub fn handle_studio_hotkey(
+    app: &mut StudioApp,
+    key: StudioKey,
+    alt: bool,
+    cmd_or_ctrl: bool,
+    shift: bool,
+    text_input_focused: bool,
+) -> bool {
+    if alt && !cmd_or_ctrl {
+        let next_style = match key {
+            StudioKey::Digit1 => Some(NprStyle::TechnicalPen),
+            StudioKey::Digit2 => Some(NprStyle::InkWashAo),
+            StudioKey::Digit3 => Some(NprStyle::Blueprint),
+            StudioKey::Digit4 => Some(NprStyle::ClayStudio),
+            _ => None,
+        };
+        if let Some(st) = next_style {
+            app.style = st;
+            app.status_message = format!("NPR Style → {}", st.label());
+            return true;
+        }
+    }
+
+    if cmd_or_ctrl && !alt && key == StudioKey::KeyS {
+        if let Err(e) = app.save_current_file() {
+            app.status_message = e;
+        }
+        return true;
+    }
+
+    if cmd_or_ctrl && !alt && key == StudioKey::KeyK {
+        app.focus_command_bar();
+        return true;
+    }
+
+    if cmd_or_ctrl && !alt && key == StudioKey::Digit4 {
+        app.toggle_viewport_layout();
+        return true;
+    }
+
+    if text_input_focused {
+        return false;
+    }
+
+    if cmd_or_ctrl && !alt && key == StudioKey::KeyZ {
+        let res = if shift {
+            app.doc.redo()
+        } else {
+            match app.doc.undo() {
+                Ok(r) => Ok(r),
+                Err(mrarch_core::CoreError::NothingToUndo) => {
+                    if let Some(prev) = app.pre_reload_doc.take() {
+                        app.doc = prev;
+                        let r = app.doc.build_report(vec![], vec![], vec![]);
+                        Ok(r)
+                    } else {
+                        Err(mrarch_core::CoreError::NothingToUndo)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match res {
+            Ok(r) => {
+                app.last_vcb_amend = None;
+                let (mode, offset) = infer_section_ui(&app.doc.section_plane);
+                app.section_mode = mode;
+                app.section_offset_mm = offset;
+                app.sync_dirty_flag();
+                app.refresh_meshes_force();
+                app.status_message = r.summary;
+            }
+            Err(e) => app.status_message = e.to_string(),
+        }
+        return true;
+    }
+
+    if cmd_or_ctrl || alt {
+        return false;
+    }
+
+    if shift && key == StudioKey::KeyZ {
+        app.zoom_extents();
+        return true;
+    }
+
+    // Preserve mid-entry VCB unit suffixes like `2.4m`, `20cm`, `10ft` when user is actively typing a VCB value
+    if !app.vcb_input.is_empty()
+        && matches!(
+            key,
+            StudioKey::KeyM | StudioKey::KeyC | StudioKey::KeyF | StudioKey::KeyT
+        )
+    {
+        return false;
+    }
+
+    match key {
+        StudioKey::Space => {
+            app.set_active_tool(ActiveTool::Select);
+            true
+        }
+        StudioKey::KeyL | StudioKey::KeyW => {
+            app.set_active_tool(ActiveTool::Wall);
+            true
+        }
+        StudioKey::KeyR => {
+            app.set_active_tool(ActiveTool::Rect);
+            true
+        }
+        StudioKey::KeyC => {
+            app.set_active_tool(ActiveTool::Circle);
+            true
+        }
+        StudioKey::KeyA => {
+            app.set_active_tool(ActiveTool::Arc);
+            true
+        }
+        StudioKey::KeyP => {
+            app.set_active_tool(ActiveTool::PushPull);
+            true
+        }
+        StudioKey::KeyM => {
+            app.set_active_tool(ActiveTool::Move);
+            true
+        }
+        StudioKey::KeyQ => {
+            app.set_active_tool(ActiveTool::Rotate);
+            true
+        }
+        StudioKey::KeyS => {
+            app.set_active_tool(ActiveTool::Scale);
+            true
+        }
+        StudioKey::KeyF => {
+            app.set_active_tool(ActiveTool::Offset);
+            true
+        }
+        StudioKey::KeyT => {
+            app.set_active_tool(ActiveTool::TapeMeasure);
+            true
+        }
+        StudioKey::KeyE => {
+            app.set_active_tool(ActiveTool::Eraser);
+            if !app.doc.active_selection.is_empty() {
+                if let Err(e) = app.delete_selected_elements() {
+                    app.status_message = e;
+                }
+            }
+            true
+        }
+        StudioKey::KeyB => {
+            app.set_active_tool(ActiveTool::PaintBucket);
+            true
+        }
+        StudioKey::KeyO => {
+            app.set_active_tool(ActiveTool::Orbit);
+            true
+        }
+        StudioKey::KeyH => {
+            app.set_active_tool(ActiveTool::Pan);
+            true
+        }
+        StudioKey::KeyZ => {
+            app.set_active_tool(ActiveTool::Zoom);
+            true
+        }
+        StudioKey::KeyV => {
+            app.voice_ptt_active = !app.voice_ptt_active;
+            if app.voice_ptt_active {
+                app.voice_input.clear();
+                app.voice_focus_requested = true;
+                app.status_message =
+                    "Voice Push-to-Talk active — type or speak architectural command".into();
+            } else {
+                app.status_message = "Voice Push-to-Talk paused".into();
+            }
+            true
+        }
+        StudioKey::Slash | StudioKey::Colon => {
+            app.focus_command_bar();
+            true
+        }
+        StudioKey::ArrowRight => {
+            app.axis_lock = if app.axis_lock == AxisLock::X {
+                AxisLock::Free
+            } else {
+                AxisLock::X
+            };
+            true
+        }
+        StudioKey::ArrowLeft => {
+            app.axis_lock = if app.axis_lock == AxisLock::Y {
+                AxisLock::Free
+            } else {
+                AxisLock::Y
+            };
+            true
+        }
+        StudioKey::ArrowUp => {
+            app.axis_lock = if app.axis_lock == AxisLock::Z {
+                AxisLock::Free
+            } else {
+                AxisLock::Z
+            };
+            true
+        }
+        StudioKey::ArrowDown => {
+            app.axis_lock = if app.axis_lock == AxisLock::Perpendicular {
+                AxisLock::Free
+            } else {
+                AxisLock::Perpendicular
+            };
+            true
+        }
+        StudioKey::Backspace => {
+            app.vcb_input.pop();
+            true
+        }
+        StudioKey::Enter => {
+            if !app.vcb_input.is_empty() {
+                if let Err(e) = app.submit_vcb() {
+                    app.status_message = e;
+                }
+                return true;
+            }
+            false
+        }
+        StudioKey::Escape => {
+            app.vcb_input.clear();
+            app.tool_anchor_xy = None;
+            app.axis_lock = AxisLock::Free;
+            app.voice_ptt_active = false;
+            app.active_tool = ActiveTool::Select;
+            true
+        }
+        // Bare digits 1..4 are intentionally NOT bound as shortcuts so VCB typing is never hijacked
+        StudioKey::Digit1
+        | StudioKey::Digit2
+        | StudioKey::Digit3
+        | StudioKey::Digit4
+        | StudioKey::KeyK => false,
     }
 }
 
@@ -2516,40 +3835,15 @@ impl eframe::App for StudioApp {
 
         let text_input_focused = ctx.wants_keyboard_input();
 
-        // Process keyboard events with strict focus isolation and zero VCB/typing collision
+        // Process keyboard, text, and IME events in a single chronological pass
         let events = ctx.input(|i| i.events.clone());
-        for ev in events {
-            match ev {
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => {
-                    if let Some(sk) = map_egui_key(key) {
-                        self.handle_shortcut(
-                            sk,
-                            modifiers.alt,
-                            modifiers.command || modifiers.ctrl,
-                            modifiers.shift,
-                            text_input_focused,
-                        );
-                    }
-                }
-                egui::Event::Text(text) if !text_input_focused && !self.voice_ptt_active => {
-                    for ch in text.chars() {
-                        self.handle_vcb_text_char(ch, false);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.process_egui_events(&events, text_input_focused);
 
         let mut cmd_rect_opt: Option<Rect> = None;
         let mut cmd_has_focus = false;
         let mut cmd_id_opt: Option<egui::Id> = None;
 
-        // 1. Compact Top Chrome: Rhino Command Bar + 4-Style Live Pill + Section Cut + Export PNG/SVG
+        // 1. Compact Top Chrome: Rhino Command Bar + 4-View Toggle + 4-Style Live Pill + Section Cut + Export PNG/SVG
         egui::TopBottomPanel::top("mrarch_top_bar")
             .exact_height(62.0)
             .show(ctx, |ui| {
@@ -2561,9 +3855,13 @@ impl eframe::App for StudioApp {
                     ui.label("Cmd:");
                     let cmd_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.command_input)
-                            .desired_width(240.0)
-                            .hint_text("WA 0,0 @6m<90 | REC 0,0 6m 4.5m | demo"),
+                            .desired_width(220.0)
+                            .hint_text("WA 0,0 @6m<90 | REC 0,0 6m 4.5m | / to focus"),
                     );
+                    if self.command_focus_requested {
+                        cmd_resp.request_focus();
+                        self.command_focus_requested = false;
+                    }
                     if cmd_resp.changed() {
                         self.autocomplete_dismissed = false;
                         self.autocomplete_index = 0;
@@ -2637,10 +3935,31 @@ impl eframe::App for StudioApp {
                         {
                             self.graph_drawer_open = !self.graph_drawer_open;
                         }
+                        let view_lbl = match self.viewport_layout {
+                            ViewportLayout::Single => "4-View | Single",
+                            ViewportLayout::QuadFourView => "[4-View] | Single",
+                        };
+                        if ui
+                            .selectable_label(
+                                self.viewport_layout == ViewportLayout::QuadFourView,
+                                view_lbl,
+                            )
+                            .on_hover_text("Toggle Rhino 4-Viewport layout (Cmd/Ctrl+4)")
+                            .clicked()
+                        {
+                            self.toggle_viewport_layout();
+                        }
+                        if ui
+                            .selectable_label(self.teamwork_bar_open, "Teamwork")
+                            .on_hover_text("Toggle Teamwork collaboration bar")
+                            .clicked()
+                        {
+                            self.teamwork_bar_open = !self.teamwork_bar_open;
+                        }
                     });
                 });
 
-                // Second compact row: Live Section Cut Slider + Coordinates + Status feedback
+                // Second compact row: Live Section Cut Slider + Status feedback
                 ui.horizontal(|ui| {
                     ui.label("Section:");
                     for mode in [
@@ -2666,14 +3985,76 @@ impl eframe::App for StudioApp {
                     }
 
                     ui.separator();
-                    ui.monospace(format!(
-                        "XYZ: {:.0}, {:.0}, {:.0} mm",
-                        self.cursor_world_mm.x, self.cursor_world_mm.y, self.cursor_world_mm.z
-                    ));
-                    ui.separator();
                     ui.label(&self.status_message);
                 });
             });
+
+        // Compact Teamwork Collaboration Bar
+        if self.teamwork_bar_open {
+            let summary = self.teamwork_summary();
+            egui::TopBottomPanel::top("mrarch_teamwork_bar")
+                .exact_height(26.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let badge_col = if summary.connected {
+                            Color32::from_rgb(76, 175, 112)
+                        } else {
+                            Color32::from_rgb(148, 156, 168)
+                        };
+                        ui.colored_label(
+                            badge_col,
+                            if summary.connected {
+                                "● Teamwork"
+                            } else {
+                                "○ Teamwork"
+                            },
+                        );
+                        ui.label("Server:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.teamwork_server_url)
+                                .desired_width(156.0),
+                        );
+                        ui.label("User:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.teamwork_username)
+                                .desired_width(86.0),
+                        );
+                        if ui.small_button("Join").clicked() {
+                            if let Err(e) = self.teamwork_join() {
+                                if !self.status_message.contains(&e) {
+                                    self.status_message = format!("Teamwork join failed: {e}");
+                                }
+                            }
+                        }
+                        if ui.small_button("Reserve").clicked() {
+                            if let Err(e) = self.teamwork_reserve_selected() {
+                                if !self.status_message.contains(&e) {
+                                    self.status_message = format!("Teamwork reserve failed: {e}");
+                                }
+                            }
+                        }
+                        if ui.small_button("Send & Receive").clicked() {
+                            if let Err(e) = self.teamwork_send_and_receive() {
+                                if !self.status_message.contains(&e) {
+                                    self.status_message = format!("Teamwork sync failed: {e}");
+                                }
+                            }
+                        }
+                        if ui.small_button("Release All").clicked() {
+                            if let Err(e) = self.teamwork_release_all() {
+                                if !self.status_message.contains(&e) {
+                                    self.status_message = format!("Teamwork release failed: {e}");
+                                }
+                            }
+                        }
+                        ui.separator();
+                        ui.monospace(format!(
+                            "Reserved: {} · {}",
+                            summary.reserved_count, summary.message
+                        ));
+                    });
+                });
+        }
 
         // External conflict banner (non-destructive dirty guard!)
         if let Some(ext_doc) = self.pending_external_doc.clone() {
@@ -2720,27 +4101,66 @@ impl eframe::App for StudioApp {
                 });
         }
 
-        // 2. Left Minimalist SketchUp Tool Strip
+        // 2. Left Minimalist SketchUp Tool Strip (scrollable with exact shortcut tooltips)
         egui::SidePanel::left("mrarch_tool_strip")
             .exact_width(68.0)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(4.0);
-                    for &tool in ActiveTool::all() {
-                        let selected = self.active_tool == tool;
-                        let btn = egui::Button::new(format!("{}\n{}", tool.icon(), tool.label()))
-                            .min_size(Vec2::new(56.0, 36.0))
-                            .selected(selected);
-                        if ui.add(btn).clicked() {
-                            self.set_active_tool(tool);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(4.0);
+                        for &tool in ActiveTool::all() {
+                            let selected = self.active_tool == tool;
+                            let btn =
+                                egui::Button::new(format!("{}\n{}", tool.icon(), tool.label()))
+                                    .min_size(Vec2::new(56.0, 34.0))
+                                    .selected(selected);
+                            let mut resp = ui.add(btn);
+                            if let Some(key_lbl) = tool.shortcut_key() {
+                                resp = resp.on_hover_text(format!("{} ({key_lbl})", tool.label()));
+                            }
+                            if resp.clicked() {
+                                self.set_active_tool(tool);
+                            }
+                            ui.add_space(2.0);
                         }
-                        ui.add_space(2.0);
-                    }
+                    });
                 });
             });
 
-        // 3. Collapsible Bottom Node Graph (GH) Visual Canvas Drawer
+        // 3. Bottom Rhino OSnap Status Bar
+        egui::TopBottomPanel::bottom("mrarch_osnap_status_bar")
+            .exact_height(24.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.monospace(format!(
+                        "X:{:.0} Y:{:.0} Z:{:.0} mm",
+                        self.cursor_world_mm.x, self.cursor_world_mm.y, self.cursor_world_mm.z
+                    ));
+                    ui.separator();
+                    ui.monospace(format!("CPlane: {}", self.cplane_label));
+                    ui.separator();
+                    ui.label("OSnap:");
+                    ui.toggle_value(&mut self.osnap.end, "End");
+                    ui.toggle_value(&mut self.osnap.mid, "Mid");
+                    ui.toggle_value(&mut self.osnap.cen, "Cen");
+                    ui.toggle_value(&mut self.osnap.int, "Int");
+                    ui.toggle_value(&mut self.osnap.perp, "Perp");
+                    ui.toggle_value(&mut self.osnap.grid, "Grid");
+                    ui.separator();
+                    ui.toggle_value(&mut self.osnap.ortho, "Ortho");
+                    ui.toggle_value(&mut self.osnap.smart_track, "SmartTrack");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.monospace(format!(
+                            "Elements: {} · GFA {:.1} m²",
+                            self.doc.elements.len(),
+                            self.doc.gross_floor_area_m2()
+                        ));
+                    });
+                });
+            });
+
+        // 4. Collapsible Bottom Node Graph (GH) Visual Canvas Drawer
         if self.graph_drawer_open {
             egui::TopBottomPanel::bottom("mrarch_gh_drawer")
                 .exact_height(242.0)
@@ -2751,9 +4171,7 @@ impl eframe::App for StudioApp {
                                 self.last_vcb_amend = None;
                                 self.sync_dirty_flag();
                                 self.refresh_meshes_force();
-                                if let Some(bb) = self.doc.estimate_scene_bbox() {
-                                    self.camera.fit_to_bbox(bb, 16.0 / 10.0, 1.18);
-                                }
+                                self.zoom_extents();
                                 self.status_message = msg;
                             }
                             Err(e) => self.status_message = e,
@@ -2762,101 +4180,301 @@ impl eframe::App for StudioApp {
                 });
         }
 
-        // 4. Central Viewport (>= 80% canvas) with OpenGL 3.2 Core CallbackFn + Floating HUDs
+        // 5. Central Viewport (Single OR Live Rhino 4-Viewport Split) + Floating HUDs
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let avail = ui.available_size();
-                let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                let (full_rect, _) = ui.allocate_exact_size(avail, Sense::hover());
 
-                // Live ground-plane XYZ readout on hover
-                if let Some(pointer) = response.hover_pos() {
-                    if let Some(world_pt) = self.screen_to_ground_xy(pointer, rect) {
-                        self.cursor_world_mm = world_pt;
+                let panes: Vec<(ViewportPane, Rect)> = match self.viewport_layout {
+                    ViewportLayout::Single => vec![(self.active_viewport, full_rect)],
+                    ViewportLayout::QuadFourView => {
+                        let split_gap = 2.0_f32;
+                        let half_w = ((full_rect.width() - split_gap) * 0.5).max(16.0);
+                        let half_h = ((full_rect.height() - split_gap) * 0.5).max(16.0);
+                        vec![
+                            (
+                                ViewportPane::Top,
+                                Rect::from_min_size(full_rect.min, Vec2::new(half_w, half_h)),
+                            ),
+                            (
+                                ViewportPane::Perspective,
+                                Rect::from_min_size(
+                                    Pos2::new(
+                                        full_rect.left() + half_w + split_gap,
+                                        full_rect.top(),
+                                    ),
+                                    Vec2::new(
+                                        (full_rect.width() - half_w - split_gap).max(16.0),
+                                        half_h,
+                                    ),
+                                ),
+                            ),
+                            (
+                                ViewportPane::Front,
+                                Rect::from_min_size(
+                                    Pos2::new(
+                                        full_rect.left(),
+                                        full_rect.top() + half_h + split_gap,
+                                    ),
+                                    Vec2::new(
+                                        half_w,
+                                        (full_rect.height() - half_h - split_gap).max(16.0),
+                                    ),
+                                ),
+                            ),
+                            (
+                                ViewportPane::Right,
+                                Rect::from_min_size(
+                                    Pos2::new(
+                                        full_rect.left() + half_w + split_gap,
+                                        full_rect.top() + half_h + split_gap,
+                                    ),
+                                    Vec2::new(
+                                        (full_rect.width() - half_w - split_gap).max(16.0),
+                                        (full_rect.height() - half_h - split_gap).max(16.0),
+                                    ),
+                                ),
+                            ),
+                        ]
                     }
-                }
+                };
 
-                // Primary click dispatches to active SketchUp tool (Select/Wall/Rect/Slab/Column)
-                if response.clicked_by(egui::PointerButton::Primary) {
-                    if let Some(pointer) = response.interact_pointer_pos() {
-                        if let Some(world_pt) = self.screen_to_ground_xy(pointer, rect) {
-                            self.cursor_world_mm = world_pt;
-                            self.handle_viewport_primary_click(world_pt);
-                        }
-                    }
-                }
-
-                // Middle-drag Orbit, Right-drag Pan, Scroll Zoom (and Left-drag when Orbit tool active)
-                let delta = response.drag_delta();
-                if response.dragged_by(egui::PointerButton::Middle)
-                    || (self.active_tool == ActiveTool::Orbit
-                        && response.dragged_by(egui::PointerButton::Primary))
-                {
-                    self.camera
-                        .orbit(f64::from(delta.x) * 0.008, f64::from(delta.y) * 0.008);
-                } else if response.dragged_by(egui::PointerButton::Secondary) {
-                    self.camera.pan(
-                        f64::from(delta.x),
-                        f64::from(delta.y),
-                        f64::from(rect.height().max(1.0)),
-                    );
-                }
-                if response.hovered() {
-                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll_y.abs() > 0.1 {
-                        let factor = (1.0 - f64::from(scroll_y) * 0.0018).clamp(0.7, 1.4);
-                        self.camera.zoom(factor);
-                    }
-                }
-
-                if let Some(renderer) = self.gl_renderer.clone() {
-                    let frame_data = ViewportFrameData {
-                        scene: Arc::clone(&self.cached_scene),
-                        camera: self.camera,
-                        style: self.style,
-                        section: self.doc.section_plane,
-                        show_grid: self.show_grid,
-                        sun_direction: self.sun_direction,
-                    };
-                    let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                        let vp = info.viewport_in_pixels();
-                        let clip = info.clip_rect_in_pixels();
-                        if let Ok(r) = renderer.lock() {
-                            r.paint(
-                                painter.gl(),
-                                [vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px],
-                                [
-                                    clip.left_px,
-                                    clip.from_bottom_px,
-                                    clip.width_px,
-                                    clip.height_px,
-                                ],
-                                &frame_data,
+                // Record actual viewport aspects for accurate zoom_extents framing
+                if full_rect.width() > 16.0 && full_rect.height() > 16.0 {
+                    let full_aspect = f64::from(full_rect.width()) / f64::from(full_rect.height());
+                    self.last_viewport_aspect = Some(full_aspect);
+                    if self.viewport_layout == ViewportLayout::QuadFourView {
+                        if let Some((_, first_rect)) = panes.first() {
+                            self.last_quad_pane_aspect = Some(
+                                f64::from(first_rect.width())
+                                    / f64::from(first_rect.height().max(1.0)),
                             );
                         }
-                    });
-                    ui.painter().add(egui::PaintCallback {
+                    }
+                }
+
+                // Draw splitter background when in QuadFourView
+                if self.viewport_layout == ViewportLayout::QuadFourView {
+                    ui.painter()
+                        .rect_filled(full_rect, 0.0, Color32::from_rgb(46, 52, 60));
+                }
+
+                let mut toggle_max_pane: Option<ViewportPane> = None;
+
+                for &(pane, rect) in &panes {
+                    // Register Rhino viewport title pill BEFORE primary viewport tool clicks so
+                    // clicking or double-clicking `[Top]`/`[Perspective]`/`[Front]`/`[Right]`
+                    // never leaks clicks into the underlying 3D tool!
+                    let pill_rect = viewport_pill_rect(pane, rect);
+                    let pill_resp = ui.interact(
+                        pill_rect,
+                        egui::Id::new(("mrarch_vp_pill", pane.index())),
+                        Sense::click(),
+                    );
+                    if pill_resp.double_clicked() {
+                        toggle_max_pane = Some(pane);
+                    } else if pill_resp.clicked() {
+                        self.set_active_viewport(pane);
+                    }
+
+                    let resp = ui.interact(
                         rect,
-                        callback: Arc::new(cb),
-                    });
-                } else {
-                    // Graceful software/headless fallback background when GL context is unavailable
-                    let pal = mrarch_render::StylePalette::for_style(self.style);
-                    ui.painter().rect_filled(
-                        rect,
-                        0.0,
-                        Color32::from_rgb(pal.background[0], pal.background[1], pal.background[2]),
+                        egui::Id::new(("mrarch_viewport_pane", pane.index())),
+                        Sense::click_and_drag(),
+                    );
+
+                    // Activate pane on click/drag
+                    if resp.clicked() || resp.dragged() {
+                        self.set_active_viewport(pane);
+                    }
+
+                    // Live pane-CPlane XYZ readout on hover (WorldXY / FrontXZ / RightYZ)
+                    if let Some(pointer) = resp.hover_pos() {
+                        if let Some(world_pt) = self.screen_to_cplane_for_pane(pointer, rect, pane)
+                        {
+                            self.cursor_world_mm = world_pt;
+                        }
+                    }
+
+                    // Primary click dispatches to active SketchUp tool (strictly excluding pill rect)
+                    if resp.clicked_by(egui::PointerButton::Primary)
+                        && !pill_resp.clicked()
+                        && !pill_resp.double_clicked()
+                    {
+                        if let Some(pointer) = resp.interact_pointer_pos() {
+                            if should_dispatch_pane_primary_click(pane, rect, pointer) {
+                                self.handle_viewport_primary_click_in_pane(pointer, rect, pane);
+                            }
+                        }
+                    }
+
+                    // Orbit / Pan / Zoom interactions scoped to this pane's camera
+                    let delta = resp.drag_delta();
+                    let cam_mut = if self.viewport_layout == ViewportLayout::Single {
+                        &mut self.camera
+                    } else {
+                        &mut self.quad_cameras[pane.index()]
+                    };
+                    if resp.dragged_by(egui::PointerButton::Middle)
+                        || (self.active_tool == ActiveTool::Orbit
+                            && resp.dragged_by(egui::PointerButton::Primary))
+                    {
+                        cam_mut.orbit(f64::from(delta.x) * 0.008, f64::from(delta.y) * 0.008);
+                    } else if resp.dragged_by(egui::PointerButton::Secondary)
+                        || (self.active_tool == ActiveTool::Pan
+                            && resp.dragged_by(egui::PointerButton::Primary))
+                    {
+                        cam_mut.pan(
+                            f64::from(delta.x),
+                            f64::from(delta.y),
+                            f64::from(rect.height().max(1.0)),
+                        );
+                    } else if self.active_tool == ActiveTool::Zoom
+                        && resp.dragged_by(egui::PointerButton::Primary)
+                    {
+                        let factor = (1.0 + f64::from(delta.y) * 0.006).clamp(0.7, 1.4);
+                        cam_mut.zoom(factor);
+                    }
+                    if resp.hovered() {
+                        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll_y.abs() > 0.1 {
+                            let factor = (1.0 - f64::from(scroll_y) * 0.0018).clamp(0.7, 1.4);
+                            cam_mut.zoom(factor);
+                        }
+                    }
+                    // Keep `self.camera` and `self.quad_cameras[active]` synchronized
+                    if self.viewport_layout == ViewportLayout::Single {
+                        self.quad_cameras[self.active_viewport.index()] = self.camera;
+                    } else if pane == self.active_viewport {
+                        self.camera = self.quad_cameras[pane.index()];
+                    }
+
+                    let pane_cam = self.viewport_camera(pane);
+                    let pane_painter = ui.painter().with_clip_rect(rect);
+
+                    if let Some(renderer) = self.gl_renderer.clone() {
+                        let frame_data = ViewportFrameData {
+                            scene: Arc::clone(&self.cached_scene),
+                            camera: pane_cam,
+                            style: self.style,
+                            section: self.doc.section_plane,
+                            show_grid: self.show_grid,
+                            cplane: pane.cplane(),
+                            sun_direction: self.sun_direction,
+                        };
+                        let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                            let vp = info.viewport_in_pixels();
+                            let clip = info.clip_rect_in_pixels();
+                            if let Ok(r) = renderer.lock() {
+                                r.paint(
+                                    painter.gl(),
+                                    [vp.left_px, vp.from_bottom_px, vp.width_px, vp.height_px],
+                                    [
+                                        clip.left_px,
+                                        clip.from_bottom_px,
+                                        clip.width_px,
+                                        clip.height_px,
+                                    ],
+                                    &frame_data,
+                                );
+                            }
+                        });
+                        pane_painter.add(egui::PaintCallback {
+                            rect,
+                            callback: Arc::new(cb),
+                        });
+                    } else {
+                        let pal = mrarch_render::StylePalette::for_style(self.style);
+                        pane_painter.rect_filled(
+                            rect,
+                            0.0,
+                            Color32::from_rgb(
+                                pal.background[0],
+                                pal.background[1],
+                                pal.background[2],
+                            ),
+                        );
+                    }
+
+                    // Active-viewport highlight border in 4-Viewport mode
+                    if self.viewport_layout == ViewportLayout::QuadFourView {
+                        let is_active = pane == self.active_viewport;
+                        let stroke = if is_active {
+                            Stroke::new(2.0_f32, Color32::from_rgb(74, 168, 240))
+                        } else {
+                            Stroke::new(1.0_f32, Color32::from_rgb(64, 70, 80))
+                        };
+                        pane_painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+                    }
+
+                    // Paint Rhino viewport title pill cleanly on top of this pane
+                    let is_active = pane == self.active_viewport;
+                    pane_painter.rect_filled(
+                        pill_rect,
+                        CornerRadius::same(4),
+                        if is_active {
+                            Color32::from_rgba_unmultiplied(36, 92, 138, 228)
+                        } else {
+                            Color32::from_rgba_unmultiplied(24, 28, 34, 210)
+                        },
+                    );
+                    pane_painter.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(
+                            1.0_f32,
+                            if is_active {
+                                Color32::from_rgb(102, 199, 244)
+                            } else {
+                                Color32::from_rgb(84, 92, 104)
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    pane_painter.text(
+                        pill_rect.center(),
+                        Align2::CENTER_CENTER,
+                        pane.label(),
+                        egui::FontId::monospace(11.0),
+                        Color32::from_rgb(242, 246, 250),
                     );
                 }
 
-                // Bottom-Right Floating VCB Dimension HUD + X/Y/Z Axis Lock Badge
-                draw_vcb_hud(ui.painter(), rect, &self.vcb_input, self.axis_lock);
+                if let Some(pane) = toggle_max_pane {
+                    self.toggle_maximize_viewport(pane);
+                }
+
+                // Bottom-Right Floating VCB Dimension HUD + X/Y/Z/Perp Axis Lock Badge
+                let vcb_hud_rect = draw_vcb_hud(
+                    ui.painter(),
+                    full_rect,
+                    &self.vcb_input,
+                    &self.vcb_ime_preedit,
+                    self.axis_lock,
+                );
+                // Enable OS IME input on the VCB HUD during focusless dimension entry so CJK
+                // suffixes (`米`, `毫米`, `厘米`, `公尺`) commit cleanly via `Event::Ime(Commit)`.
+                if !ctx.wants_keyboard_input()
+                    && !self.voice_ptt_active
+                    && (!self.vcb_input.is_empty() || self.vcb_ime_composing)
+                {
+                    ctx.output_mut(|o| {
+                        if o.ime.is_none() {
+                            o.ime = Some(egui::output::IMEOutput {
+                                rect: vcb_hud_rect,
+                                cursor_rect: vcb_hud_rect,
+                            });
+                        }
+                    });
+                }
 
                 // Interactive Floating Voice HUD with text utterance input bar
                 if self.voice_ptt_active {
                     let hud_pos = Pos2::new(
-                        (rect.center().x - 210.0).max(rect.left() + 8.0),
-                        rect.top() + 12.0,
+                        (full_rect.center().x - 210.0).max(full_rect.left() + 8.0),
+                        full_rect.top() + 12.0,
                     );
                     egui::Area::new(egui::Id::new("mrarch_voice_hud"))
                         .fixed_pos(hud_pos)
@@ -2916,7 +4534,13 @@ impl eframe::App for StudioApp {
     }
 }
 
-fn draw_vcb_hud(painter: &egui::Painter, vp_rect: Rect, vcb_input: &str, axis_lock: AxisLock) {
+fn draw_vcb_hud(
+    painter: &egui::Painter,
+    vp_rect: Rect,
+    vcb_input: &str,
+    ime_preedit: &str,
+    axis_lock: AxisLock,
+) -> Rect {
     let hud_size = Vec2::new(224.0, 34.0);
     let hud_rect = Rect::from_min_size(
         Pos2::new(
@@ -2948,10 +4572,12 @@ fn draw_vcb_hud(painter: &egui::Painter, vp_rect: Rect, vcb_input: &str, axis_lo
         Color32::WHITE,
     );
 
-    let dim_text = if vcb_input.is_empty() {
+    let dim_text = if vcb_input.is_empty() && ime_preedit.is_empty() {
         "VCB: type mm...".to_string()
-    } else {
+    } else if ime_preedit.is_empty() {
         format!("VCB: {vcb_input}")
+    } else {
+        format!("VCB: {vcb_input}[{ime_preedit}]")
     };
     painter.text(
         Pos2::new(badge_rect.right() + 10.0, hud_rect.center().y),
@@ -2960,27 +4586,44 @@ fn draw_vcb_hud(painter: &egui::Painter, vp_rect: Rect, vcb_input: &str, axis_lo
         egui::FontId::monospace(12.0),
         Color32::from_rgb(240, 244, 248),
     );
+    hud_rect
 }
 
-fn map_egui_key(key: Key) -> Option<StudioKey> {
+fn map_egui_key(key: Key, shift: bool) -> Option<StudioKey> {
     match key {
         Key::Num1 => Some(StudioKey::Digit1),
         Key::Num2 => Some(StudioKey::Digit2),
         Key::Num3 => Some(StudioKey::Digit3),
         Key::Num4 => Some(StudioKey::Digit4),
         Key::Space => Some(StudioKey::Space),
+        Key::L => Some(StudioKey::KeyL),
         Key::W => Some(StudioKey::KeyW),
         Key::R => Some(StudioKey::KeyR),
+        Key::C => Some(StudioKey::KeyC),
+        Key::A => Some(StudioKey::KeyA),
         Key::P => Some(StudioKey::KeyP),
-        Key::V => Some(StudioKey::KeyV),
-        Key::Z => Some(StudioKey::KeyZ),
+        Key::M => Some(StudioKey::KeyM),
+        Key::Q => Some(StudioKey::KeyQ),
         Key::S => Some(StudioKey::KeyS),
+        Key::F => Some(StudioKey::KeyF),
+        Key::T => Some(StudioKey::KeyT),
+        Key::E => Some(StudioKey::KeyE),
+        Key::B => Some(StudioKey::KeyB),
+        Key::O => Some(StudioKey::KeyO),
+        Key::H => Some(StudioKey::KeyH),
+        Key::Z => Some(StudioKey::KeyZ),
+        Key::V => Some(StudioKey::KeyV),
+        Key::K => Some(StudioKey::KeyK),
+        Key::Slash => Some(StudioKey::Slash),
+        Key::Colon => Some(StudioKey::Colon),
+        Key::Semicolon if shift => Some(StudioKey::Colon),
         Key::Enter => Some(StudioKey::Enter),
         Key::Escape => Some(StudioKey::Escape),
         Key::Backspace => Some(StudioKey::Backspace),
         Key::ArrowRight => Some(StudioKey::ArrowRight),
         Key::ArrowLeft => Some(StudioKey::ArrowLeft),
         Key::ArrowUp => Some(StudioKey::ArrowUp),
+        Key::ArrowDown => Some(StudioKey::ArrowDown),
         _ => None,
     }
 }
