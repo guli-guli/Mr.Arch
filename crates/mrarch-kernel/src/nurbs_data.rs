@@ -10,12 +10,15 @@ pub fn valid_axis(k: &[f64], p: usize, n: usize) -> bool {
         && k.iter().all(|x| x.is_finite())
         && k.windows(2).all(|x| x[0] <= x[1])
         && k[p] < k[n]
-        && (k[n] - k[p]).is_finite()
+        && (k[n + p] - k[0]).is_finite()
+        && k[n + p] - k[0] <= 1e18
+        && k.windows(2)
+            .all(|v| v[0] == v[1] || (v[1] - v[0]).recip().is_finite())
         && (0..n).all(|i| k[i] < k[i + p + 1])
         && (p + 1..n).all(|i| k[i] == k[p] || k[i] == k[n] || k[i] > k[i - p])
 }
 fn valid_point(p: &Vec3d, w: &f64) -> bool {
-    *w > 0. && w.is_normal() && (*p * *w).is_finite()
+    (1e-12..=1e12).contains(w) && p.is_finite() && p.abs().max_element() <= 1e15
 }
 pub fn valid_curve(c: &Curve) -> bool {
     c.is_valid_shape()
@@ -88,12 +91,13 @@ pub fn arc(
         control_points.push(center + (x * cx + y * cy) * radius);
         weights.push(w);
     }
-    Ok(Curve {
+    let c = Curve {
         degree: 2,
         control_points,
         weights,
         knots: bezier_knots(2, pieces),
-    })
+    };
+    valid_curve(&c).then_some(c).ok_or("invalid arc controls")
 }
 
 // Natural end conditions. Solve the tridiagonal C2 system for knot
@@ -131,12 +135,15 @@ pub fn interpolate(pts: &[Vec3d]) -> Result<Curve> {
         return Err("distinct consecutive interpolation points required");
     }
     let control_points = cubic_controls(pts);
-    Ok(Curve {
+    let c = Curve {
         degree: 3,
         weights: vec![1.; control_points.len()],
         control_points,
         knots: bezier_knots(3, pts.len() - 1),
-    })
+    };
+    valid_curve(&c)
+        .then_some(c)
+        .ok_or("invalid interpolation controls")
 }
 /// Section parameter is U. V interpolates equally spaced stations in homogeneous space.
 pub fn loft(curves: &[Curve], thickness_mm: f64) -> Result<Surface> {
@@ -150,23 +157,38 @@ pub fn loft(curves: &[Curve], thickness_mm: f64) -> Result<Surface> {
     {
         return Err("incompatible loft sections");
     }
-    let degree_v = if curves.len() == 2 { 1 } else { 3 };
+    if curves
+        .windows(2)
+        .any(|pair| pair[0].control_points == pair[1].control_points)
+    {
+        return Err("coincident loft sections");
+    }
+    // If a natural cubic overshoots the admissible weight range, switch
+    // the entire homogeneous surface to piecewise linear interpolation.
+    // This keeps each section exact and the numerator and weights in sync.
+    let mut weight_grid = (0..a.weights.len())
+        .map(|i| curves.iter().map(|c| c.weights[i]).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let mut degree_v = 1;
+    if curves.len() > 2 {
+        let cubic: Vec<_> = weight_grid.iter().map(|w| cubic_controls(w)).collect();
+        if cubic.iter().flatten().all(|w| (1e-12..=1e12).contains(w)) {
+            degree_v = 3;
+            weight_grid = cubic;
+        }
+    }
     let mut control_grid = vec![];
-    let mut weight_grid = vec![];
-    for i in 0..a.weights.len() {
-        let mut w: Vec<_> = curves.iter().map(|c| c.weights[i]).collect();
+    for (i, weights) in weight_grid.iter().enumerate() {
         let mut row: Vec<_> = curves.iter().map(|c| c.control_points[i]).collect();
         if degree_v == 3 {
-            for (p, &weight) in row.iter_mut().zip(&w) {
-                *p *= weight
+            for (p, section) in row.iter_mut().zip(curves) {
+                *p *= section.weights[i]
             }
-            w = cubic_controls(&w);
             row = cubic_controls(&row);
-            for (p, &weight) in row.iter_mut().zip(&w) {
+            for (p, &weight) in row.iter_mut().zip(weights) {
                 *p /= weight
             }
         }
-        weight_grid.push(w);
         control_grid.push(row);
     }
     let s = Surface {

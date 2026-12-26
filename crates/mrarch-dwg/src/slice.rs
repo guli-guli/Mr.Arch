@@ -129,8 +129,8 @@ impl Weld {
     fn id(&mut self, p: Vec2d) -> usize {
         let x = (p.x / EPS).floor() as i64;
         let y = (p.y / EPS).floor() as i64;
-        for i in x - 1..=x + 1 {
-            for j in y - 1..=y + 1 {
+        for i in x.saturating_sub(1)..=x.saturating_add(1) {
+            for j in y.saturating_sub(1)..=y.saturating_add(1) {
                 for &id in self.buckets.get(&(i, j)).into_iter().flatten() {
                     if self.points[id].distance(p) <= EPS {
                         return id;
@@ -209,7 +209,7 @@ pub(super) fn stitch(lines: Vec<Segment>, flat: Vec<Segment>) -> Vec<(Vec<Vec2d>
     }
     result
 }
-fn remove_coincident((a, b): Segment, seen: &[Segment]) -> Vec<Segment> {
+pub(super) fn remove_coincident((a, b): Segment, seen: &[Segment]) -> Vec<Segment> {
     let len = a.distance(b);
     if len <= EPS {
         return vec![];
@@ -293,7 +293,18 @@ fn surface_silhouettes(m: &BodyMesh, n: Vec3d) -> Vec<FeatureEdge> {
     }
     edges
 }
-fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> PlanDrawing2D {
+pub(super) enum CutMode {
+    Strokes,
+    FillLoops,
+}
+
+pub(super) fn slice(
+    doc: &Document,
+    bodies: &[BodyMesh],
+    plane: &Plane3d,
+    plan: bool,
+    mode: CutMode,
+) -> PlanDrawing2D {
     let n = plane.normal.try_normalize().unwrap_or(Vec3d::Z);
     let story = doc
         .stories
@@ -404,7 +415,13 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
                     cap.push((a, b));
                 }
                 for seg in remove_coincident((a, b), &contacts) {
-                    lines.extend(remove_coincident(seg, &seen));
+                    // Sheet fills need every exposed side, even along a flush
+                    // slab/wall contact. Deduplicate their strokes after stitching.
+                    if matches!(mode, CutMode::FillLoops) {
+                        lines.push(seg);
+                    } else {
+                        lines.extend(remove_coincident(seg, &seen));
+                    }
                 }
             }
         }
@@ -433,6 +450,15 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
         let mut segments = vec![];
         let outline = surface_silhouettes(m, n);
         for e in m.edges.iter().chain(&outline) {
+            // Smooth skin edges are silhouette candidates only. The indexed
+            // pass above already supplies the front/back transitions.
+            if m.category == ElementCategory::NurbsSurface
+                && e.kind == EdgeKind::SharpCrease
+                && matches!((e.normal_a, e.normal_b), (Some(a), Some(b))
+                    if a.dot(b) > 0.85 && (a.dot(n) > 0.) == (b.dot(n) > 0.))
+            {
+                continue;
+            }
             if m.category == ElementCategory::Column && (e.b.z - e.a.z).abs() > EPS {
                 if let (Some(a), Some(b)) = (e.normal_a, e.normal_b) {
                     let smooth = a.dot(b) > 0.94
@@ -471,14 +497,20 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
 }
 
 pub fn slice_horizontal_plan(doc: &Document, bodies: &[BodyMesh], cut_z_mm: f64) -> PlanDrawing2D {
-    slice(doc, bodies, &Plane3d::horizontal_at(cut_z_mm), true)
+    slice(
+        doc,
+        bodies,
+        &Plane3d::horizontal_at(cut_z_mm),
+        true,
+        CutMode::Strokes,
+    )
 }
 pub fn slice_vertical_section(
     doc: &Document,
     bodies: &[BodyMesh],
     plane: &Plane3d,
 ) -> PlanDrawing2D {
-    slice(doc, bodies, plane, false)
+    slice(doc, bodies, plane, false, CutMode::Strokes)
 }
 
 /// Choose a point strictly inside the widest horizontal interval of a

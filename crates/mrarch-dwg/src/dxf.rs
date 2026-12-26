@@ -238,9 +238,9 @@ pub(super) fn write_drawing(drawing: &PlanDrawing2D, paper: Option<(f64, f64)>) 
             w.pair(70, 1);
             w.pair(71, 0);
             w.pair(91, group.len());
-            for line in group {
-                let p = &line.points;
-                w.pair(92, 3);
+            for (i, line) in group.into_iter().enumerate() {
+                let p = sheet::ring(line);
+                w.pair(92, if i == 0 { 3 } else { 2 });
                 w.pair(72, 0);
                 w.pair(73, 1);
                 w.pair(93, p.len());
@@ -255,11 +255,17 @@ pub(super) fn write_drawing(drawing: &PlanDrawing2D, paper: Option<(f64, f64)>) 
             w.pair(98, 0);
         }
     }
-    for line in &drawing.polylines {
-        let mut p = line.points.as_slice();
-        if p.len() > 2 && p.first() == p.last() {
-            p = &p[..p.len() - 1]
-        }
+    let strokes = if paper.is_some() {
+        sheet::strokes(drawing)
+    } else {
+        drawing
+            .polylines
+            .iter()
+            .map(std::borrow::Cow::Borrowed)
+            .collect()
+    };
+    for line in strokes {
+        let p = sheet::ring(&line);
         if p.len() < 2 || p.iter().any(|p| !p.is_finite()) {
             continue;
         }
@@ -286,25 +292,27 @@ pub(super) fn write_drawing(drawing: &PlanDrawing2D, paper: Option<(f64, f64)>) 
         }
     }
     for a in &drawing.arcs {
-        if !a.center.is_finite()
-            || ![a.radius, a.start_deg, a.end_deg]
-                .iter()
-                .all(|x| x.is_finite())
-            || a.radius <= 0.
-        {
+        let Some(sweep) = sheet::sweep(a) else {
             continue;
-        }
-        w.entity("ARC", model, &a.layer, "AcDbCircle");
+        };
+        w.entity(
+            if sweep == 360. { "CIRCLE" } else { "ARC" },
+            model,
+            &a.layer,
+            "AcDbCircle",
+        );
         w.point(10, a.center);
         w.pair(40, a.radius);
-        w.pair(100, "AcDbArc");
-        w.pair(50, a.start_deg);
-        w.pair(51, a.end_deg);
+        if sweep != 360. {
+            w.pair(100, "AcDbArc");
+            w.pair(50, a.start_deg);
+            w.pair(51, a.end_deg);
+        }
         add(a.center - Vec2d::splat(a.radius));
         add(a.center + Vec2d::splat(a.radius));
     }
     for c in &drawing.circles {
-        if !c.center.is_finite() || !c.radius.is_finite() || c.radius <= 0. {
+        if !sheet::valid_circle(c.center, c.radius) {
             continue;
         }
         w.entity("CIRCLE", model, &c.layer, "AcDbCircle");
@@ -314,11 +322,7 @@ pub(super) fn write_drawing(drawing: &PlanDrawing2D, paper: Option<(f64, f64)>) 
         add(c.center + Vec2d::splat(c.radius));
     }
     for t in &drawing.texts {
-        if !t.position.is_finite()
-            || !t.rotation_deg.is_finite()
-            || !t.height.is_finite()
-            || t.height <= 0.
-        {
+        if !sheet::valid_text(t) {
             continue;
         }
         w.entity("TEXT", model, &t.layer, "AcDbText");

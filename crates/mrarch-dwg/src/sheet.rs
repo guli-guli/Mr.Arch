@@ -1,6 +1,7 @@
 //! A3 paper space. All primitives share one bottom-left origin and millimeter
 //! coordinates, including dimensions, plotting weights and text heights.
 use super::*;
+use crate::slice::{slice, CutMode};
 use std::fmt::Write;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20,7 +21,7 @@ impl Default for SheetOptions {
             author: String::new(),
             scale_label: "1:100".into(),
             cut_z_mm: 1500.,
-            section_y_mm: 4500.,
+            section_y_mm: 3600.,
         }
     }
 }
@@ -81,6 +82,14 @@ fn bounds(pts: impl Iterator<Item = P>) -> (P, P) {
     )
 }
 #[derive(Clone, Copy)]
+enum Viewport {
+    Plan,
+    Section,
+    Elevation,
+    Iso,
+}
+
+#[derive(Clone, Copy)]
 struct View {
     offset: P,
     scale: f64,
@@ -95,7 +104,7 @@ impl View {
     fn map(self, p: P) -> P {
         self.offset + p / self.scale
     }
-    fn place(self, d: &mut PlanDrawing2D, src: PlanDrawing2D, iso: bool) {
+    fn place(self, d: &mut PlanDrawing2D, src: PlanDrawing2D, viewport: Viewport) {
         // Joined walls omit internal contacts. Reconnect their exposed runs
         // in paper space so corner cuts receive the same poche as straight runs.
         let mut runs = vec![];
@@ -103,7 +112,7 @@ impl View {
             for p in &mut path.points {
                 *p = self.map(*p)
             }
-            if iso {
+            if matches!(viewport, Viewport::Iso) {
                 path.layer = ISO.into()
             }
             if path.layer == "A-WALL-CUT" && !path.closed {
@@ -117,7 +126,7 @@ impl View {
                 points,
                 closed,
                 class: LineClass::Cut,
-                element_id: 0,
+                element_id: ElementId::MAX - viewport as u64,
                 layer: "A-WALL-CUT".into(),
             })
         }
@@ -248,18 +257,29 @@ fn grid(d: &mut PlanDrawing2D, view: View, lo: P, hi: P, axes: [Vec<f64>; 2]) {
         let start = lo[1 - index];
         let end = hi[1 - index];
         let mut marks = vec![];
-        let mut prev = f64::NEG_INFINITY;
+        let mut prev = [f64::NEG_INFINITY; 3];
         for (i, &val) in values.iter().enumerate() {
             let x = view.offset[index] + val / view.scale;
             marks.push((x, val));
-            let stagger = if x - prev < 5.6 {
-                5.
-            } else {
-                prev = x;
-                0.
-            };
-            let center = xy(x, end + 5. + stagger);
+            let row = prev.iter().position(|&p| x - p >= 5.6).unwrap_or_else(|| {
+                prev.iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0
+            });
+            let stagger = [0., 5., 10.][row];
+            let label_x = x.max(prev[row] + 5.6);
+            prev[row] = label_x;
+            let center = xy(label_x, end + 5. + stagger);
             d.line(xy(x, start - 1.), xy(x, end + 2.6 + stagger), GRID);
+            if label_x != x {
+                d.line(
+                    xy(x, end + 2.6 + stagger),
+                    xy(label_x, end + 2.6 + stagger),
+                    GRID,
+                );
+            }
             d.circles.push(Circle2D {
                 center,
                 radius: 2.4,
@@ -289,9 +309,15 @@ fn section_line(d: &mut PlanDrawing2D, lo: P, hi: P, y: f64) {
     if y < lo.y - 0.1 || y > hi.y + 0.1 {
         return;
     }
-    for (x, sign) in [(lo.x - 3., 1.), (hi.x + 3., -1.)] {
+    let right = d
+        .circles
+        .iter()
+        .filter(|c| c.layer == BUBBLE && c.center.x > hi.x)
+        .map(|c| c.center.x + 5.5)
+        .fold(hi.x + 10.5, f64::max);
+    for (x, end) in [(lo.x - 3., lo.x + 4.), (right, hi.x - 4.)] {
         let p = P::new(x, y);
-        d.line(p, p + P::X * sign * 7., MARK);
+        d.line(p, P::new(end, y), MARK);
         d.line(p, p + P::Y * 3., MARK);
         polygon(
             d,
@@ -376,11 +402,13 @@ fn schedule(d: &mut PlanDrawing2D, doc: &Document, bodies: &[BodyMesh]) {
         label(d, P::new(x + 18.8, 155.4), value, 2.8, TITLE);
     }
 }
-fn fitted(d: &mut PlanDrawing2D, x: f64, y: f64, text: &str, height: f64, width: f64) {
-    let len: f64 = text
-        .chars()
+pub(super) fn label_units(text: &str) -> f64 {
+    text.chars()
         .map(|c| if c.is_ascii() { 0.62 } else { 1. })
-        .sum();
+        .sum()
+}
+fn fitted(d: &mut PlanDrawing2D, x: f64, y: f64, text: &str, height: f64, width: f64) {
+    let len = label_units(text);
     label(
         d,
         P::new(x, y),
@@ -504,7 +532,23 @@ pub fn compose_architectural_sheet(
             min: Vec3d::ZERO,
             max: Vec3d::new(10000., 6000., 3300.),
         });
-    let mut plan = slice_horizontal_plan(doc, bodies, opts.cut_z_mm);
+    let cut_z = if opts.cut_z_mm > bb.min.z + 10. && opts.cut_z_mm < bb.max.z - 10. {
+        opts.cut_z_mm
+    } else {
+        bb.min.z + bb.size().z * 0.45
+    };
+    let section_y = if opts.section_y_mm > bb.min.y + 50. && opts.section_y_mm < bb.max.y - 50. {
+        opts.section_y_mm
+    } else {
+        bb.center().y
+    };
+    let mut plan = slice(
+        doc,
+        bodies,
+        &Plane3d::horizontal_at(cut_z),
+        true,
+        CutMode::FillLoops,
+    );
     let (mut low, mut high) = (bb.min.truncate(), bb.max.truncate());
     for l in plan.lines.iter().filter(|l| l.class == LineClass::Symbol) {
         low = low.min(l.a).min(l.b);
@@ -520,8 +564,10 @@ pub fn compose_architectural_sheet(
         .split_once(':')
         .and_then(|(_, s)| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.);
-    let fit = (size.x / 155.)
-        .max(size.y / 102.)
+    // Reserve the third bubble row plus the section marker inside
+    // the 210 mm divider, and clear the plan title at y = 282 mm.
+    let fit = (size.x / 151.)
+        .max(size.y / 88.)
         .max(bb.size().z / 82.)
         .max(1.);
     let scale = requested.filter(|&v| v >= fit).unwrap_or_else(|| {
@@ -538,19 +584,25 @@ pub fn compose_architectural_sheet(
         };
     let pv = View::new(P::new(112., 219.), low.midpoint(high), scale);
     let (lo, hi) = (pv.map(low), pv.map(high));
-    grid(&mut d, pv, lo, hi, axes(doc, opts.cut_z_mm));
-    let cut_y = pv.map(P::Y * opts.section_y_mm).y;
+    grid(&mut d, pv, lo, hi, axes(doc, cut_z));
+    let cut_y = pv.map(P::Y * section_y).y;
     for t in &mut plan.texts {
         if (pv.map(t.position).y - cut_y).abs() < 2.5 {
             t.position.y += 3.5 * scale
         }
     }
-    pv.place(&mut d, plan, false);
+    pv.place(&mut d, plan, Viewport::Plan);
     section_line(&mut d, lo, hi, cut_y);
     let middle = P::new(bb.center().x, bb.center().z);
     let sv = View::new(P::new(305., 227.), middle, scale);
-    let sec = slice_vertical_section(doc, bodies, &Plane3d::vertical_y_at(opts.section_y_mm));
-    sv.place(&mut d, sec, false);
+    let sec = slice(
+        doc,
+        bodies,
+        &Plane3d::vertical_y_at(section_y),
+        false,
+        CutMode::FillLoops,
+    );
+    sv.place(&mut d, sec, Viewport::Section);
     levels(
         &mut d,
         doc,
@@ -561,7 +613,7 @@ pub fn compose_architectural_sheet(
     );
     let front = slice_vertical_section(doc, bodies, &Plane3d::vertical_y_at(bb.min.y - 100.));
     let ev = View::new(P::new(109., 85.), middle, scale);
-    ev.place(&mut d, front, false);
+    ev.place(&mut d, front, Viewport::Elevation);
     let ground = ev.map(P::ZERO).y;
     if (39.0..=129.).contains(&ground) {
         d.line(P::new(21., ground), P::new(197., ground), MARK)
@@ -582,18 +634,14 @@ pub fn compose_architectural_sheet(
             a.midpoint(b),
             (size.x / 180.).max(size.y / 92.).max(1.),
         )
-        .place(&mut d, iso, true);
+        .place(&mut d, iso, Viewport::Iso);
     }
     schedule(&mut d, doc, bodies);
     title_block(&mut d, doc, opts, scale, &scale_label);
     d.line(P::new(210., 34.), P::new(210., 290.), FRAME);
     d.line(P::new(7., 146.), P::new(413., 146.), FRAME);
     for (i, (x, y, title)) in [
-        (
-            109.,
-            282.,
-            format!("Floor Plan ({:+.3}m)", opts.cut_z_mm / 1000.),
-        ),
+        (109., 282., format!("Floor Plan ({:+.3}m)", cut_z / 1000.)),
         (311., 282., "Section A-A".into()),
         (109., 138., "South Elevation".into()),
         (311., 138., "Isometric 3D Technical View   /   NTS".into()),
@@ -636,22 +684,129 @@ fn escaped(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
-// Keep nested cut rings together for even-odd fills. A horizontal cut
-// through a thick cylindrical shell must leave the core unfilled.
+pub(super) fn ring(l: &Polyline2D) -> &[P] {
+    let p = l.points.as_slice();
+    if p.len() > 2 && p.first() == p.last() {
+        &p[..p.len() - 1]
+    } else {
+        p
+    }
+}
+
+fn encloses(outer: &[P], p: P) -> bool {
+    let mut inside = false;
+    for (&a, &b) in outer.iter().zip(outer.iter().cycle().skip(1)) {
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+// Each hatch has one external boundary and its immediate holes. Containment
+// also separates disconnected cuts of one element in different sheet views.
 pub(super) fn cut_groups(d: &PlanDrawing2D) -> Vec<Vec<&Polyline2D>> {
     let mut groups = std::collections::BTreeMap::new();
     for (i, l) in d.polylines.iter().enumerate() {
         if l.closed
             && l.class == LineClass::Cut
-            && l.points.len() >= 3
+            && ring(l).len() >= 3
             && l.points.iter().all(|p| p.is_finite())
         {
             let key = (&l.layer, l.element_id, if l.layer == MARK { i } else { 0 });
             groups.entry(key).or_insert_with(Vec::new).push(l);
         }
     }
-    groups.into_values().collect()
+    let mut result: Vec<Vec<&Polyline2D>> = vec![];
+    for mut loops in groups.into_values() {
+        loops.sort_by(|a, b| polygon_area_2d(ring(b)).total_cmp(&polygon_area_2d(ring(a))));
+        let mut owners: Vec<Option<usize>> = Vec::new();
+        for (i, &path) in loops.iter().enumerate() {
+            let parent = (0..i)
+                .rev()
+                .find(|&j| encloses(ring(loops[j]), path.points[0]));
+            if let Some(group) = parent.and_then(|j| owners[j]) {
+                result[group].push(path);
+                owners.push(None);
+            } else {
+                owners.push(Some(result.len()));
+                result.push(vec![path]);
+            }
+        }
+    }
+    result
+}
+
+// Fill paths stay intact. Only the stroke pass removes shared intervals,
+// retaining original polylines whenever no interval has been clipped.
+pub(super) fn strokes(d: &PlanDrawing2D) -> Vec<std::borrow::Cow<'_, Polyline2D>> {
+    use std::borrow::Cow;
+    let mut seen = vec![];
+    let mut out = vec![];
+    for l in &d.polylines {
+        if l.points.len() < 2 || !l.points.iter().all(|p| p.is_finite()) {
+            continue;
+        }
+        if l.class != LineClass::Cut || l.layer == MARK {
+            out.push(Cow::Borrowed(l));
+            continue;
+        }
+        let mut parts = vec![];
+        let mut clipped = false;
+        for (&a, &b) in l
+            .points
+            .iter()
+            .zip(l.points.iter().cycle().skip(1))
+            .take(l.points.len() - usize::from(!l.closed))
+        {
+            if a == b {
+                continue;
+            }
+            let visible = crate::slice::remove_coincident((a, b), &seen);
+            clipped |= visible.len() != 1
+                || visible[0].0.distance(a) > 1e-8
+                || visible[0].1.distance(b) > 1e-8;
+            parts.extend(visible);
+        }
+        seen.extend(&parts);
+        if clipped {
+            for (points, closed) in crate::slice::stitch(parts, vec![]) {
+                out.push(Cow::Owned(Polyline2D {
+                    points,
+                    closed,
+                    layer: l.layer.clone(),
+                    class: l.class,
+                    element_id: l.element_id,
+                }));
+            }
+        } else {
+            out.push(Cow::Borrowed(l));
+        }
+    }
+    out
+}
+
+pub(super) fn valid_circle(center: P, radius: f64) -> bool {
+    center.is_finite()
+        && radius.is_finite()
+        && radius > 0.
+        && (center.abs() + P::splat(2. * radius)).is_finite()
+}
+pub(super) fn sweep(a: &Arc2D) -> Option<f64> {
+    let raw = a.end_deg - a.start_deg;
+    if !valid_circle(a.center, a.radius) || !raw.is_finite() || raw.abs() <= 1e-9 {
+        return None;
+    }
+    Some(if raw.abs() >= 360. - 1e-9 {
+        360.
+    } else {
+        raw.rem_euclid(360.)
+    })
+}
+pub(super) fn valid_text(t: &Text2D) -> bool {
+    t.position.is_finite() && t.height.is_finite() && t.height > 0. && t.rotation_deg.is_finite()
 }
 pub fn export_sheet_svg(sheet: &Sheet2D) -> String {
     let (w, h) = (sheet.width_mm, sheet.height_mm);
@@ -660,6 +815,9 @@ pub fn export_sheet_svg(sheet: &Sheet2D) -> String {
     );
     let d = &sheet.drawing;
     for l in &d.lines {
+        if !l.a.is_finite() || !l.b.is_finite() {
+            continue;
+        }
         let dash = dash(&l.layer);
         let attr = if dash.is_empty() {
             String::new()
@@ -688,7 +846,7 @@ pub fn export_sheet_svg(sheet: &Sheet2D) -> String {
         }
         s.push_str("\"/>\n");
     }
-    for l in &d.polylines {
+    for l in strokes(d) {
         let tag = if l.closed { "polygon" } else { "polyline" };
         write!(
             s,
@@ -702,6 +860,9 @@ pub fn export_sheet_svg(sheet: &Sheet2D) -> String {
         s.push_str("\"/>\n");
     }
     for c in &d.circles {
+        if !valid_circle(c.center, c.radius) {
+            continue;
+        }
         writeln!(
             s,
             r#"<circle cx="{:.4}" cy="{:.4}" r="{}" stroke-width="0.2" fill="white"/>"#,
@@ -710,9 +871,19 @@ pub fn export_sheet_svg(sheet: &Sheet2D) -> String {
         .unwrap()
     }
     for a in &d.arcs {
+        let Some(sweep) = sweep(a) else { continue };
+        if sweep == 360. {
+            writeln!(
+                s,
+                r#"<circle cx="{:.4}" cy="{:.4}" r="{}" stroke-width="0.22"/>"#,
+                a.center.x, a.center.y, a.radius
+            )
+            .unwrap();
+            continue;
+        }
         let pt = |deg: f64| a.center + P::from_angle(deg.to_radians()) * a.radius;
         let (p, q) = (pt(a.start_deg), pt(a.end_deg));
-        let big = u8::from((a.end_deg - a.start_deg).rem_euclid(360.) > 180.);
+        let big = u8::from(sweep > 180.);
         writeln!(
             s,
             r#"<path d="M {:.4} {:.4} A {:.4} {:.4} 0 {big} 1 {:.4} {:.4}" stroke-width="0.22"/>"#,
@@ -724,6 +895,9 @@ pub fn export_sheet_svg(sheet: &Sheet2D) -> String {
         r##"</g><g font-family="Helvetica,Arial,sans-serif" text-anchor="middle" fill="#22272b">"##,
     );
     for t in &d.texts {
+        if !valid_text(t) {
+            continue;
+        }
         let bold = if t.layer == TITLE { 700 } else { 400 };
         writeln!(s,r#"<text transform="translate({:.4} {:.4}) rotate({})" font-weight="{bold}" font-size="{:.4}">{}</text>"#,t.position.x,h-t.position.y,-t.rotation_deg,t.height,escaped(&t.text)).unwrap()
     }

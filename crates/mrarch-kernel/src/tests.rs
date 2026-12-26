@@ -796,10 +796,26 @@ mod nurbs_checks {
         assert!(s.normal(0.4, 0.25).distance(Vec3d::Y) < 1e-10);
         let m = s.to_body_mesh(1, "rim", [255; 4], 3, 8).unwrap();
         assert!((m.volume_mm3() - 88. * PI).abs() < 1.);
-        assert!(!m
-            .edges
-            .iter()
-            .any(|e| e.kind == EdgeKind::SharpCrease && (e.a.z - e.b.z).abs() > 1e-7));
+        let mut seam = false;
+        for e in &m.edges {
+            assert_ne!(e.kind, EdgeKind::Boundary);
+            if (e.a.z - e.b.z).abs() < 1e-7 {
+                continue;
+            }
+            if e.kind == EdgeKind::SharpCrease {
+                let (a, b) = (e.normal_a.unwrap(), e.normal_b.unwrap());
+                assert!(a.dot(b) > 0.85);
+                if e.a.x > 4.99 && e.a.y.abs() < 1e-8 {
+                    assert!(a.y * b.y < 0.);
+                    seam = true;
+                }
+            }
+        }
+        assert!(seam);
+        assert!(m.edges.iter().any(|e| e.kind == EdgeKind::Isocurve
+            && e.a.x == 5.
+            && e.b.x == 5.
+            && e.normal_a.unwrap().x < -0.99));
     }
     #[test]
     fn open_surface_is_not_a_solid() {
@@ -861,5 +877,171 @@ mod nurbs_checks {
         let m = s.to_body_mesh(1, "S", [255; 4], 1, 1).unwrap();
         assert!(m.vertices.iter().any(|v| v.z > 0.5));
         assert!(m.vertices.iter().any(|v| v.z < -0.5));
+    }
+    #[test]
+    fn reject_extreme_homogeneous_inputs_before_evaluation() {
+        let mut c = NurbsCurveData {
+            degree: 2,
+            control_points: vec![Vec3d::ZERO, Vec3d::X, Vec3d::Y],
+            weights: vec![1.; 3],
+            knots: vec![-1.5e308, -1.5e308, -0.5e308, 0.5e308, 1.5e308, 1.5e308],
+        };
+        assert!(NurbsCurve3d::new(c.clone()).is_err());
+        c.knots = nurbs_data::bezier_knots(2, 1);
+        for w in [1e-13, f64::MAX] {
+            c.weights.fill(w);
+            assert!(NurbsCurve3d::new(c.clone()).is_err());
+        }
+        c.weights.fill(1.);
+        c.control_points[1].x = 1e16;
+        assert!(NurbsCurve3d::new(c).is_err());
+        assert!(nurbs_data::interpolate(&[Vec3d::splat(f64::NAN); 2]).is_err());
+        let mut tiny = line(0.).into_data();
+        tiny.knots = vec![-1e-305, 0., 1e10, 1e10];
+        assert_eq!(NurbsCurve3d::new(tiny).unwrap().eval(5e9), Vec3d::X * 1000.);
+        let mut s = NurbsSurface3d::extrude(&circle(), Vec3d::Z, 0.)
+            .unwrap()
+            .into_data();
+        s.knots_v = vec![-1e308, 0., 1., 1e308];
+        assert!(NurbsSurface3d::new(s).is_err());
+    }
+    #[test]
+    fn loft_rejects_coincident_profiles_and_preserves_positive_sections() {
+        assert!(NurbsSurface3d::loft([circle(), circle()], 0.).is_err());
+        let profiles: Vec<_> = [10., 0.1, 10., 10.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let mut c = line(i as f64).into_data();
+                c.weights[0] = w;
+                NurbsCurve3d::new(c).unwrap()
+            })
+            .collect();
+        let s = NurbsSurface3d::loft(&profiles, 0.).unwrap();
+        assert!(s.data().weight_grid.iter().flatten().all(|w| *w > 0.));
+        for (i, c) in profiles.iter().enumerate() {
+            assert!(s.eval(0.3, i as f64 / 3.).distance(c.eval(0.3)) < 1e-9);
+        }
+    }
+    #[test]
+    fn plane_intersection_resolves_flat_inflections_and_distant_tangencies() {
+        for shift in [-1.9e-10, 1.9e-10] {
+            let c = NurbsCurve3d::new(NurbsCurveData {
+                degree: 3,
+                control_points: [-10000., 10000., -10000., 10000.]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, z)| Vec3d::new(i as f64 * 10000. / 3., 0., z + shift))
+                    .collect(),
+                weights: vec![1.; 4],
+                knots: nurbs_data::bezier_knots(3, 1),
+            })
+            .unwrap();
+            let hits = c.intersect_plane(&Plane3d::horizontal_at(0.));
+            assert_eq!(hits.len(), 1);
+            assert!((hits[0].0 - (1. - (shift / 10000.).cbrt()) * 0.5).abs() < 1e-6);
+        }
+        // This shallow extremum is inside eps but above roundoff: both
+        // sides still have a genuine crossing.
+        let shallow = NurbsCurve3d::new(NurbsCurveData {
+            degree: 2,
+            control_points: [-1., 1., -1.]
+                .into_iter()
+                .enumerate()
+                .map(|(i, z)| Vec3d::new(i as f64, 0., z + 1.9e-14))
+                .collect(),
+            weights: vec![1.; 3],
+            knots: nurbs_data::bezier_knots(2, 1),
+        })
+        .unwrap();
+        let hits = shallow.intersect_plane(&Plane3d::horizontal_at(0.));
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].0 < 0.5 && hits[1].0 > 0.5);
+        let o = Vec3d::X * 1e6;
+        let c = NurbsCurve3d::circle(o, Vec3d::Z, 2500.).unwrap();
+        let n = Vec3d::new(1., 2., 0.).normalize();
+        let hits = c.intersect_plane(&Plane3d::new(o + n * 2500., n).unwrap());
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.distance(o + n * 2500.) < 1e-6);
+        assert!(c
+            .intersect_plane(&Plane3d {
+                origin: o,
+                normal: Vec3d::ZERO
+            })
+            .is_empty());
+        let l = NurbsCurve3d::polyline([Vec3d::Z * 10000., Vec3d::Z * 1e-11, Vec3d::NEG_Z * 0.01])
+            .unwrap();
+        assert_eq!(l.intersect_plane(&Plane3d::horizontal_at(0.)).len(), 1);
+    }
+    #[test]
+    fn poles_form_nondegenerate_fans_on_disks_cones_domes_and_spheres() {
+        let c = circle().into_data();
+        let disk = NurbsSurface3d::new(NurbsSurfaceData {
+            degree_u: 2,
+            degree_v: 1,
+            knots_u: c.knots,
+            knots_v: vec![0., 0., 1., 1.],
+            control_grid: c
+                .control_points
+                .iter()
+                .map(|p| vec![*p, Vec3d::ZERO])
+                .collect(),
+            weight_grid: c.weights.iter().map(|w| vec![*w, *w]).collect(),
+            thickness_mm: 0.,
+        })
+        .unwrap();
+        let mut surfaces = vec![disk];
+        for profile in [
+            NurbsCurve3d::line(Vec3d::X * 3000., Vec3d::Z * 3000.).unwrap(),
+            NurbsCurve3d::arc_center_sweep(Vec3d::ZERO, Vec3d::NEG_Y, Vec3d::X, 3000., PI / 2.)
+                .unwrap(),
+            NurbsCurve3d::arc_center_sweep(Vec3d::ZERO, Vec3d::NEG_Y, Vec3d::NEG_Z, 3000., PI)
+                .unwrap(),
+        ] {
+            surfaces
+                .push(NurbsSurface3d::revolve(&profile, Vec3d::ZERO, Vec3d::Z, TAU, 150.).unwrap());
+        }
+        for s in surfaces {
+            let m = s.to_body_mesh(1, "fan", [255; 4], 4, 8).unwrap();
+            assert!(!m.triangles.is_empty());
+            assert!(m.normals.iter().all(|n| (n.length() - 1.).abs() < 1e-9));
+            assert_eq!(m.triangles.len(), m.faces.len());
+            for t in &m.triangles {
+                let [a, b, c] = t.map(|i| m.vertices[i as usize]);
+                assert!((b - a).cross(c - a).length() > 1e-6);
+            }
+            assert_eq!(
+                m.edges.iter().any(|e| e.kind == EdgeKind::Boundary),
+                !m.is_closed_solid
+            );
+        }
+    }
+    #[test]
+    fn shell_corners_have_two_rim_normals_and_isocurves_on_both_skins() {
+        for n in [15, 16] {
+            let s = NurbsSurface3d::extrude(&line(0.), Vec3d::Y * 500., 100.).unwrap();
+            let m = s.to_body_mesh(1, "deck", [255; 4], n, n).unwrap();
+            let vertical: Vec<_> = m
+                .edges
+                .iter()
+                .filter(|e| (e.b.z - e.a.z).abs() > 1.)
+                .collect();
+            assert_eq!(vertical.len(), 4);
+            for e in vertical {
+                let (a, b) = (e.normal_a.unwrap(), e.normal_b.unwrap());
+                assert!(a.z.abs() + b.z.abs() + a.dot(b).abs() < 1e-9);
+            }
+            for z in [0., 100.] {
+                let lines: Vec<_> = m
+                    .edges
+                    .iter()
+                    .filter(|e| e.kind == EdgeKind::Isocurve && (e.a.z - z).abs() < 1e-8)
+                    .collect();
+                assert_eq!(lines.len(), 14 * n);
+                assert!(lines
+                    .iter()
+                    .all(|e| (e.normal_a.unwrap().z > 0.) == (z > 0.)));
+            }
+        }
     }
 }

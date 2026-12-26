@@ -667,7 +667,7 @@ mod sheets {
         let s = std::str::from_utf8(&bytes).unwrap();
         assert!(s.starts_with("%PDF-1.4\n") && s.ends_with("%%EOF\n"));
         assert!(s.contains("/BaseFont /Helvetica ") && s.contains("/Subtype /Type1"));
-        assert!(s.contains(r"\(1\)") && s.contains("+/-0.000"));
+        assert!(s.contains(r"\(1\)") && s.contains(r"\2610.000"));
         let length: usize = s
             .split_once("/Length ")
             .unwrap()
@@ -790,6 +790,215 @@ mod sheets {
         assert!(svg.contains("ZM"));
         let pdf = String::from_utf8(export_sheet_pdf(&sheet)).unwrap();
         assert_eq!(pdf.matches("f*\n").count(), 1);
-        assert!(export_sheet_dxf_r2000(&sheet).contains("91\n2\n92\n"));
+        sheet.drawing.polylines.reverse();
+        for l in &mut sheet.drawing.polylines {
+            l.points.push(l.points[0]);
+        }
+        let dxf = export_sheet_dxf_r2000(&sheet);
+        assert!(dxf.contains("91\n2\n92\n3\n"));
+        assert!(dxf.contains("92\n2\n72\n0\n73\n1\n93\n4\n"));
+        assert_eq!(dxf.matches("93\n4\n").count(), 2);
+    }
+    #[test]
+    fn flush_section_retains_fills_and_strokes_contacts_once() {
+        let make = |id, kind, x, lo, hi| {
+            BodyMesh::from_box(
+                id,
+                "cut",
+                kind,
+                [255; 4],
+                Vec3d::new(x, 0., lo),
+                Vec3d::new(6000. - x, 4000., hi),
+            )
+        };
+        let bodies = [
+            make(1, ElementCategory::Slab, 0., -200., 0.),
+            make(2, ElementCategory::Wall, 1000., 0., 3300.),
+            make(3, ElementCategory::Roof, 0., 3300., 3500.),
+        ];
+        let mut s = compose_architectural_sheet(
+            &Document::default(),
+            &bodies,
+            &SheetOptions {
+                section_y_mm: 9000.,
+                cut_z_mm: f64::NAN,
+                ..SheetOptions::default()
+            },
+        );
+        assert!(s
+            .drawing
+            .texts
+            .iter()
+            .any(|t| t.text.contains("Floor Plan (+1.465m)")));
+        assert_eq!(s.drawing.texts.iter().filter(|t| t.text == "A").count(), 2);
+        // Keep only the actual model cuts to count their exported fills.
+        s.drawing
+            .polylines
+            .retain(|p| p.class == LineClass::Cut && p.layer != "A-MARK");
+        assert_eq!(s.drawing.polylines.len(), 4);
+        assert!(s.drawing.polylines.iter().all(|p| p.closed));
+        let groups = sheet::cut_groups(&s.drawing);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(
+            groups.iter().filter(|g| g[0].layer == "A-WALL-CUT").count(),
+            2
+        );
+        let length: f64 = sheet::strokes(&s.drawing)
+            .iter()
+            .map(|p| {
+                p.points
+                    .iter()
+                    .zip(p.points.iter().cycle().skip(1))
+                    .take(p.points.len() - usize::from(!p.closed))
+                    .map(|(a, b)| a.distance(*b))
+                    .sum::<f64>()
+            })
+            .sum();
+        // Plan 160, slab and roof 124 each, wall 146 less two 40 mm contacts.
+        assert!((length - 474.).abs() < 1e-8, "{length}");
+        assert_eq!(
+            export_sheet_svg(&s)
+                .matches("fill-rule=\"evenodd\"")
+                .count(),
+            4
+        );
+        assert_eq!(
+            String::from_utf8(export_sheet_pdf(&s))
+                .unwrap()
+                .matches("f*\n")
+                .count(),
+            4
+        );
+        assert_eq!(export_sheet_dxf_r2000(&s).matches("0\nHATCH\n").count(), 4);
+    }
+
+    #[test]
+    fn crowded_bubbles_clear_each_other_title_and_section_marker() {
+        let mut doc = Document::default();
+        for i in 0..4 {
+            let mut post = example().elements[&3].clone();
+            if let BimElement::Column { center, id, .. } = &mut post {
+                *id = i + 1;
+                *center = Vec2d::new(2500. + 200. * i as f64, 3600. + 200. * i as f64);
+            }
+            doc.elements.insert(post.id(), post);
+        }
+        let m = BodyMesh::from_box(
+            10,
+            "floor",
+            ElementCategory::Slab,
+            [255; 4],
+            Vec3d::ZERO,
+            Vec3d::new(6000., 8800., 3000.),
+        );
+        let s = compose_architectural_sheet(&doc, &[m], &SheetOptions::default());
+        assert_eq!(s.drawing.circles.len(), 8);
+        let marker = s
+            .drawing
+            .texts
+            .iter()
+            .find(|t| t.text == "A" && t.layer == "A-MARK" && t.position.x > 112.)
+            .unwrap();
+        for (i, c) in s.drawing.circles.iter().enumerate() {
+            assert!(c.center.y + c.radius < 282.);
+            assert!(marker.position.x > c.center.x + c.radius);
+            for other in &s.drawing.circles[..i] {
+                assert!(c.center.distance(other.center) >= c.radius + other.radius);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_primitives_are_skipped_and_full_arcs_are_drawn() {
+        let mut s = sample();
+        let d = &mut s.drawing;
+        *d = PlanDrawing2D::default();
+        let bad = Vec2d::splat(f64::NAN);
+        d.line(bad, Vec2d::ZERO, "A-NOTE");
+        d.text(Vec2d::ZERO, "discard".into(), 1., f64::INFINITY, "A-TITLE");
+        d.circles.push(Circle2D {
+            center: bad,
+            radius: 1.,
+            layer: "A-NOTE".into(),
+        });
+        for points in [vec![], vec![Vec2d::ONE], vec![Vec2d::ZERO, bad]] {
+            d.polylines.push(Polyline2D {
+                points,
+                closed: false,
+                layer: "A-ROOF".into(),
+                class: LineClass::Projection,
+                element_id: 1,
+            });
+        }
+        for end_deg in [0., 360., f64::NAN] {
+            d.arcs.push(Arc2D {
+                center: Vec2d::ONE,
+                radius: 1.,
+                start_deg: 0.,
+                end_deg,
+                layer: "A-NOTE".into(),
+            });
+        }
+        let svg = export_sheet_svg(&s);
+        let pdf = String::from_utf8(export_sheet_pdf(&s)).unwrap();
+        for out in [&svg, &pdf] {
+            for forbidden in ["NaN", "inf", "discard", "<polyline", "<line "] {
+                assert!(!out.contains(forbidden));
+            }
+        }
+        assert_eq!(svg.matches("<circle ").count(), 1);
+        assert!(!svg.contains("<path "));
+        assert_eq!(pdf.matches(" c\n").count(), 4);
+        assert_eq!(pdf.matches(" m\n").count(), 1);
+        assert!(!pdf.contains(" w\nS\n"));
+    }
+
+    #[test]
+    fn winansi_and_fallback_labels_fit_original_width() {
+        let mut s = sample();
+        s.drawing = PlanDrawing2D::default();
+        s.drawing
+            .text(Vec2d::ONE, "Müller's".into(), 4., 0., "A-TITLE");
+        s.drawing.text(Vec2d::ONE, "张工".into(), 4., 0., "A-TITLE");
+        assert!(export_sheet_svg(&s).contains("Müller&apos;s"));
+        let pdf = String::from_utf8(export_sheet_pdf(&s)).unwrap();
+        assert!(pdf.contains(r"M\374ller's"));
+        let label = pdf.lines().find(|l| l.contains("[label]")).unwrap();
+        let height: f64 = label.split_whitespace().nth(2).unwrap().parse().unwrap();
+        assert!(height > 0. && height < 4.);
+    }
+    #[test]
+    fn stitched_wall_hatches_are_scoped_to_the_viewport() {
+        let mut walls = vec![];
+        for i in 0..2 {
+            let x = 3000. * i as f64;
+            let mut m = BodyMesh::from_box(
+                i + 1,
+                "joined",
+                ElementCategory::Wall,
+                [255; 4],
+                Vec3d::new(x, 0., 0.),
+                Vec3d::new(x + 3000., 200., 3300.),
+            );
+            let contact = m
+                .faces
+                .iter_mut()
+                .find(|f| f.outer_loop.iter().all(|p| p.x == 3000.))
+                .unwrap();
+            contact.internal_contact = true;
+            walls.push(m);
+        }
+        let s = compose_architectural_sheet(&Document::default(), &walls, &SheetOptions::default());
+        let cuts: Vec<_> = s
+            .drawing
+            .polylines
+            .iter()
+            .filter(|p| p.layer == "A-WALL-CUT")
+            .collect();
+        assert_eq!(cuts.len(), 2);
+        assert!(cuts.iter().all(|p| p.closed && p.points.len() == 4));
+        assert_ne!(cuts[0].element_id, cuts[1].element_id);
+        let dxf = export_sheet_dxf_r2000(&s);
+        assert_eq!(dxf.matches("8\nA-WALL-CUT\n100\nAcDbHatch\n").count(), 2);
     }
 }

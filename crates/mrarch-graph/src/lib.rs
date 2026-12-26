@@ -600,12 +600,10 @@ impl NodeGraph {
         }
         stale.sort_by_key(|e| !matches!(e, BimElement::Opening { .. }));
         ops.extend(stale.into_iter().map(|e| Op::RemoveElement { id: e.id() }));
-        let report = if ops.is_empty() {
-            if amend_base.is_some() {
-                doc.undo()?
-            } else {
-                doc.build_report(vec![], vec![], vec![])
-            }
+        // An empty amendment still replaces the drag transaction. Undoing
+        // here would pop its base snapshot and invalidate the next tick.
+        let report = if ops.is_empty() && amend_base.is_none() {
+            doc.build_report(vec![], vec![], vec![])
         } else {
             let op = Op::Batch { ops };
             let result = if amend_base.is_some() {

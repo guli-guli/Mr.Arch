@@ -166,11 +166,11 @@ pub fn preset_nurbs_vault_pavilion_graph() -> NodeGraph {
         &mut g,
         ColumnGridNode,
         vec![
-            ("origin", P(Vec2d::new(700., 0.))),
+            ("origin", P(Vec2d::new(700., 150.))),
             ("nx", I(5)),
             ("ny", I(2)),
             ("dx", N(3150.)),
-            ("dy", N(9000.)),
+            ("dy", N(8700.)),
             ("width", N(300.)),
             ("circular", PortValue::Bool(true)),
             ("name", T("Cedar".into())),

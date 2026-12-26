@@ -109,7 +109,10 @@ pub(super) fn evaluate(
     mut inputs: Inputs,
     stories: &BTreeMap<StoryId, Story>,
 ) -> Result<V> {
-    if kind == Polygon2D && matches!(inputs.get("points"),Some(V::List(l)) if l.is_empty()) {
+    let empty = |port: &str| matches!(inputs.get(port), Some(V::List(l)) if l.is_empty());
+    if (matches!(kind, Polygon2D | NurbsInterpCrvNode) && empty("points"))
+        || (kind == NurbsLoftNode && empty("curves"))
+    {
         return Ok(V::List(vec![]));
     }
     // Aggregate ports consume the collection itself. All other ports lace.

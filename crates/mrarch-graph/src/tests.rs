@@ -559,3 +559,45 @@ fn arc_and_interpolation_are_curve_values() {
     g.set_input(arc, "radius", PortValue::Number(-2.)).unwrap();
     assert!(g.evaluate().is_err());
 }
+
+#[test]
+fn vault_drag_crosses_initial_value_and_remains_one_undo_step() {
+    let mut g = preset_nurbs_vault_pavilion_graph();
+    let mut doc = Document::default();
+    g.bake_to_document(&mut doc).unwrap();
+    let initial = doc.elements.clone();
+    for e in initial.values() {
+        if let BimElement::Column {
+            center, width_mm, ..
+        } = e
+        {
+            assert!(center.y >= width_mm / 2. && center.y + width_mm / 2. <= 9000.);
+        }
+    }
+    g.set_slider(1, 3500.).unwrap();
+    g.bake_to_document(&mut doc).unwrap();
+    for h in [3600., 3300., 3400.] {
+        g.set_slider(1, h).unwrap();
+        let rev = doc.revision;
+        g.amend_bake_to_document(&mut doc, rev).unwrap();
+        assert_eq!(doc.elements == initial, h == 3300.);
+    }
+    let final_state = doc.elements.clone();
+    doc.undo().unwrap();
+    assert_eq!(doc.elements, initial);
+    doc.redo().unwrap();
+    assert_eq!(doc.elements, final_state);
+}
+
+#[test]
+fn empty_nurbs_aggregates_absorb_inputs() {
+    let mut g = NodeGraph::new("empty");
+    let c = g.add_node(NurbsInterpCrvNode);
+    g.set_input(c, "points", V::List(vec![])).unwrap();
+    let loft = g.add_node(NurbsLoftNode);
+    g.connect(c, loft, "curves").unwrap();
+    let result = g.evaluate().unwrap();
+    for id in [c, loft] {
+        assert_eq!(result.outputs[&id], V::List(vec![]));
+    }
+}

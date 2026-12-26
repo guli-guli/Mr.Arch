@@ -3,6 +3,7 @@
 use crate::{nurbs_data as data, Geometry, KernelError};
 use mrarch_core::{BodyMesh, EdgeKind, ElementCategory, ElementId, FeatureEdge, Plane3d, Vec3d};
 pub use mrarch_core::{NurbsCurveData, NurbsSurfaceData};
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 type Result<T> = std::result::Result<T, KernelError>;
@@ -29,7 +30,9 @@ fn basis(k: &[f64], p: usize, u: f64) -> (usize, Vec<[f64; 3]>) {
             let i = first + j;
             let mut a = [0.; 3];
             for (idx, lo, hi, sign) in [(j, i, i + d, 1.), (j + 1, i + 1, i + d + 1, -1.)] {
-                if idx > p || k[lo] == k[hi] {
+                // Only the previous degree's support contributes. Outside it
+                // a tiny inactive span could evaluate as infinity times zero.
+                if idx <= p - d || idx > p || k[lo] == k[hi] {
                     continue;
                 }
                 let t = if sign > 0. { u - k[lo] } else { k[hi] - u };
@@ -201,13 +204,18 @@ impl NurbsCurve3d {
     }
     // Polar form on a single knot span. Repeating the two endpoints in
     // different proportions yields all Bezier controls without global insertion.
-    fn bezier(&self, a: f64, b: f64) -> Vec<H> {
+    fn bezier(&self, a: f64, b: f64, origin: Vec3d) -> Vec<H> {
         let c = &self.0;
         let p = c.degree;
         let k = c.knots.partition_point(|&t| t <= a) - 1;
         (0..=p)
             .map(|r| {
-                let mut d: Vec<_> = (k - p..=k).map(|i| self.h(i)).collect();
+                let mut d: Vec<_> = (k - p..=k)
+                    .map(|i| {
+                        let w = c.weights[i];
+                        H((c.control_points[i] - origin) * w, w)
+                    })
+                    .collect();
                 for j in 1..=p {
                     let u = if j <= r { b } else { a };
                     for i in (j..=p).rev() {
@@ -259,8 +267,8 @@ impl NurbsCurve3d {
         let mut best = (self.domain().0, Vec3d::ZERO, f64::INFINITY);
         for (a, b) in self.spans() {
             // Stationarity numerator (X-pW) dot (X'W-XW') in Bernstein form.
-            let h = self.bezier(a, b);
-            let x: Vec<_> = h.iter().map(|q| q.0 - p * q.1).collect();
+            let h = self.bezier(a, b, p);
+            let x: Vec<_> = h.iter().map(|q| q.0).collect();
             let w: Vec<_> = h.iter().map(|q| q.1).collect();
             let dx: Vec<_> = x.windows(2).map(|v| v[1] - v[0]).collect();
             let dw: Vec<_> = w.windows(2).map(|v| v[1] - v[0]).collect();
@@ -270,7 +278,7 @@ impl NurbsCurve3d {
             }
             for t in [0., 1.]
                 .into_iter()
-                .chain(roots(&product(&x, &d, Vec3d::dot)))
+                .chain(roots(&product(&x, &d, Vec3d::dot), 0.))
             {
                 let u = a + (b - a) * t;
                 let q = self.eval(u);
@@ -285,23 +293,41 @@ impl NurbsCurve3d {
     /// Coplanar spans contribute endpoints. Coincident closed-curve seam
     /// hits are returned once at the start parameter.
     pub fn intersect_plane(&self, plane: &Plane3d) -> Vec<(f64, Vec3d)> {
+        let Some(n) = plane.normal.try_normalize() else {
+            return vec![];
+        };
+        if !plane.origin.is_finite() {
+            return vec![];
+        }
         let mut hits = vec![];
+        // Subtraction before blossoming avoids survey-origin cancellation,
+        // but the supplied plane origin itself is rounded to world precision.
+        let uncertainty = n.abs().dot(plane.origin.abs()) * f64::EPSILON;
         for (a, b) in self.spans() {
-            let f: Vec<_> = self
-                .bezier(a, b)
-                .iter()
-                .map(|h| plane.normal.dot(h.0 - plane.origin * h.1))
-                .collect();
-            for t in roots(&f) {
+            let controls = self.bezier(a, b, plane.origin);
+            let weight = controls.iter().map(|h| h.1).fold(0., f64::max);
+            let f: Vec<_> = controls.iter().map(|h| n.dot(h.0)).collect();
+            for t in roots(&f, uncertainty * weight) {
                 let u = a + (b - a) * t;
                 hits.push((u, self.eval(u)));
             }
         }
         let (lo, hi) = self.domain();
-        hits.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-12 * (hi - lo));
+        let near = 1e-8 * (hi - lo);
+        // Adjacent spans can bracket the same crossing at different scales.
+        // Keep the better residual without merging distant self-intersections.
+        hits.dedup_by(|a, b| {
+            if (a.0 - b.0).abs() > near || a.1.distance(b.1) > 1e-7 {
+                return false;
+            }
+            if n.dot(a.1 - plane.origin).abs() < n.dot(b.1 - plane.origin).abs() {
+                *b = *a;
+            }
+            true
+        });
         if hits.len() > 1
-            && hits[0].0 == lo
-            && hits.last().unwrap().0 == hi
+            && hits[0].0 - lo <= near
+            && hi - hits.last().unwrap().0 <= near
             && hits[0].1.distance(hits.last().unwrap().1) < 1e-8
         {
             hits.pop();
@@ -311,7 +337,12 @@ impl NurbsCurve3d {
     pub fn tessellate_adaptive(&self, chord_tol_mm: f64) -> Vec<Vec3d> {
         let mut out = vec![self.eval(self.domain().0)];
         for (a, b) in self.spans() {
-            flatten(self.bezier(a, b), chord_tol_mm.max(1e-9), 20, &mut out)
+            flatten(
+                self.bezier(a, b, Vec3d::ZERO),
+                chord_tol_mm.max(1e-9),
+                20,
+                &mut out,
+            )
         }
         out
     }
@@ -363,7 +394,7 @@ where
 }
 // Derivative roots partition a Bernstein polynomial into monotone intervals.
 // Testing the partition points also finds even-multiplicity tangencies.
-fn roots(f: &[f64]) -> Vec<f64> {
+fn roots(f: &[f64], uncertainty: f64) -> Vec<f64> {
     let scale = f.iter().map(|v| v.abs()).fold(0., f64::max);
     if scale == 0. {
         return vec![0., 1.];
@@ -382,29 +413,46 @@ fn roots(f: &[f64]) -> Vec<f64> {
         c[0]
     };
     let mut out = vec![];
-    let mut last = 0.;
     let eps = scale * 2e-14;
-    for t in std::iter::once(0.)
-        .chain(roots(&d).into_iter().filter(|&x| x > 0. && x < 1.))
+    let mut breaks: Vec<_> = std::iter::once(0.)
+        .chain(roots(&d, 0.).into_iter().filter(|&x| x > 0. && x < 1.))
         .chain([1.])
-    {
-        let (l, r) = (eval(last), eval(t));
-        if l.abs() > eps && r.abs() > eps && l.signum() != r.signum() {
-            let (mut lo, mut hi) = (last, t);
+        .map(|t| (t, eval(t)))
+        .collect();
+    // A near-zero extremum with the same sign on both sides is a
+    // tangency to working precision. A flat inflection still brackets a
+    // crossing on one side: keep its sign until we bisect that interval.
+    let roundoff = uncertainty.min(eps).max(scale * (4. * f64::EPSILON));
+    for i in 1..breaks.len() - 1 {
+        if breaks[i].1.abs() <= roundoff && breaks[i - 1].1.signum() == breaks[i + 1].1.signum() {
+            breaks[i].1 = 0.;
+        }
+    }
+    for (i, &(t, r)) in breaks.iter().enumerate() {
+        if r == 0. {
+            out.push(t);
+            continue;
+        }
+        let crossing = |v: f64| v != 0. && v.signum() != r.signum();
+        if i > 0 && crossing(breaks[i - 1].1) {
+            let (mut lo, mut hi) = (breaks[i - 1].0, t);
             for _ in 0..55 {
                 let mid = (lo + hi) * 0.5;
-                if eval(mid).signum() == l.signum() {
+                let value = eval(mid);
+                if value == 0. {
+                    lo = mid;
+                    hi = mid;
+                    break;
+                } else if crossing(value) {
                     lo = mid
                 } else {
                     hi = mid
                 }
             }
             out.push((lo + hi) * 0.5);
-        }
-        if r.abs() <= eps {
+        } else if r.abs() <= eps && !breaks.get(i + 1).is_some_and(|&(_, v)| crossing(v)) {
             out.push(t)
         }
-        last = t;
     }
     out
 }
@@ -496,7 +544,8 @@ impl NurbsSurface3d {
         )
     }
     /// Interpolate compatible profiles (same degree and knot vector) at
-    /// equal V stations, using natural cubic interpolation for 3+ profiles.
+    /// equal V stations. Three or more profiles use a natural cubic unless
+    /// weight overshoot requires a piecewise linear homogeneous loft.
     pub fn loft(curves: impl AsRef<[NurbsCurve3d]>, thickness_mm: f64) -> Result<Self> {
         let sections: Vec<_> = curves.as_ref().iter().map(|c| c.0.clone()).collect();
         data::loft(&sections, thickness_mm)
@@ -632,19 +681,67 @@ impl NurbsSurface3d {
         for &v in &vs {
             for &u in &us {
                 let (p, du, dv) = self.jet(u, v);
-                let n = du
+                mesh.vertices.push(p);
+                mesh.normals.push(du.cross(dv).normalize_or_zero());
+            }
+        }
+        // A whole parameter edge may represent one pole. Even a mathematically
+        // zero derivative can have a noisy direction after rational evaluation.
+        let mut canonical: Vec<_> = (0..count).collect();
+        for (start, step, len, inward) in [
+            (0, 1, w, w),
+            (count - w, 1, w, count - 2 * w),
+            (0, w, h, 1),
+            (w - 1, w, h, w - 2),
+        ] {
+            let strip = (0..len).map(|i| start + step * i);
+            if !strip
+                .clone()
+                .all(|i| mesh.vertices[i].distance(mesh.vertices[start]) < 1e-7)
+            {
+                continue;
+            }
+            let mut sum = Vec3d::ZERO;
+            for i in strip.clone() {
+                let j = inward + (i - start);
+                let u = us[i % w] + (us[j % w] - us[i % w]) * 1e-5;
+                let v = vs[i / w] + (vs[j / w] - vs[i / w]) * 1e-5;
+                let n = self.normal(u, v);
+                mesh.normals[i] = if n == Vec3d::ZERO { mesh.normals[j] } else { n };
+                // Trapezoidal weights avoid double-counting the seam.
+                let t = if step == 1 { &us } else { &vs };
+                let k = (i - start) / step;
+                sum += mesh.normals[i] * (t[(k + 1).min(len - 1)] - t[k.saturating_sub(1)]);
+            }
+            // Give both skins a single apex, including non-smooth cone tips.
+            let n = sum
+                .try_normalize()
+                .ok_or(Geometry("singular surface normal"))?;
+            for i in strip {
+                canonical[i] = start;
+                mesh.vertices[i] = mesh.vertices[start];
+                mesh.normals[i] = n;
+            }
+        }
+        for i in 0..count {
+            if mesh.normals[i] == Vec3d::ZERO {
+                let (x, y) = (i % w, i / w);
+                let du = mesh.vertices[y * w + (x + 1).min(w - 1)]
+                    - mesh.vertices[y * w + x.saturating_sub(1)];
+                let dv = mesh.vertices[(y + 1).min(h - 1) * w + x]
+                    - mesh.vertices[y.saturating_sub(1) * w + x];
+                mesh.normals[i] = du
                     .cross(dv)
                     .try_normalize()
                     .ok_or(Geometry("singular surface normal"))?;
-                mesh.vertices.push(p);
-                mesh.normals.push(if solid { -n } else { n });
             }
         }
         if solid {
             for i in 0..count {
                 mesh.vertices
-                    .push(mesh.vertices[i] - thickness * mesh.normals[i]);
-                mesh.normals.push(-mesh.normals[i]);
+                    .push(mesh.vertices[i] + thickness * mesh.normals[i]);
+                mesh.normals.push(mesh.normals[i]);
+                mesh.normals[i] = -mesh.normals[i];
             }
         }
         let joined = |a: usize, b: usize| {
@@ -653,75 +750,142 @@ impl NurbsSurface3d {
         };
         let closed_u = (0..h).all(|j| joined(j * w, j * w + w - 1));
         let closed_v = (0..w).all(|i| joined(i, i + w * (h - 1)));
-        let top = if solid { count } else { 0 };
-        for j in 0..h {
+        if closed_u {
+            for j in 0..h {
+                canonical[j * w + w - 1] = canonical[j * w];
+            }
+        }
+        if closed_v {
             for i in 0..w {
+                canonical[count - w + i] = canonical[i];
+            }
+        }
+        let iso_u = iso_stations(&us, closed_u);
+        let iso_v = iso_stations(&vs, closed_v);
+        let top = if solid { count } else { 0 };
+        let mut adjacent = BTreeMap::new();
+        for (j, &show_v) in iso_v.iter().enumerate() {
+            for (i, &show_u) in iso_u.iter().enumerate() {
                 let a = j * w + i;
                 if i + 1 < w && j + 1 < h {
-                    panel(&mut mesh, [a, a + 1, a + w + 1, a + w].map(|x| x + top));
+                    let cell = [a, a + 1, a + w + 1, a + w].map(|x| canonical[x]);
+                    panel(&mut mesh, &mut adjacent, cell.map(|x| x + top), false);
                     if solid {
-                        panel(&mut mesh, [a, a + w, a + w + 1, a + 1])
+                        let [a, b, c, d] = cell;
+                        panel(&mut mesh, &mut adjacent, [a, d, c, b], false);
                     }
                 }
-                // Orient each exposed edge CCW around the upper skin.
-                for (step, pos, limit, closed, reverse) in
-                    [(1, j, h, closed_v, j == h - 1), (w, i, w, closed_u, i == 0)]
-                {
+                for (step, pos, limit, closed, reverse, iso) in [
+                    (1, j, h, closed_v, j == h - 1, show_v),
+                    (w, i, w, closed_u, i == 0, show_u),
+                ] {
                     if (step == 1 && i + 1 == w) || (step == w && j + 1 == h) {
                         continue;
                     }
-                    let boundary = pos == 0 || pos + 1 == limit;
-                    if boundary && closed {
-                        continue;
-                    }
-                    if !boundary && !pos.is_multiple_of(((limit - 1) / 8).max(1)) {
-                        continue;
-                    }
                     let (x, y) = if reverse {
-                        (a + step, a)
+                        (canonical[a + step], canonical[a])
                     } else {
-                        (a, a + step)
+                        (canonical[a], canonical[a + step])
                     };
-                    let kind = if boundary {
-                        EdgeKind::SharpCrease
-                    } else {
-                        EdgeKind::Isocurve
-                    };
-                    let mut side = None;
-                    if boundary && solid {
-                        let pts = [x, y, y + top, x + top].map(|k| mesh.vertices[k]);
-                        let n = crate::normal(&pts);
-                        let base = mesh.vertices.len();
-                        mesh.vertices.extend(pts);
-                        mesh.normals.extend([n; 4]);
-                        panel(&mut mesh, [base, base + 1, base + 2, base + 3]);
-                        side = Some(n);
-                        feature(&mut mesh, x, y, kind, side);
+                    if x == y {
+                        continue;
                     }
-                    feature(&mut mesh, x + top, y + top, kind, side);
+                    if solid && !closed && (pos == 0 || pos + 1 == limit) {
+                        panel(&mut mesh, &mut adjacent, [x, y, y + top, x + top], true);
+                    }
+                    if iso {
+                        for offset in [0, count].into_iter().take(if solid { 2 } else { 1 }) {
+                            mesh.edges.push(FeatureEdge {
+                                a: mesh.vertices[x + offset],
+                                b: mesh.vertices[y + offset],
+                                kind: EdgeKind::Isocurve,
+                                normal_a: Some(mesh.normals[x + offset]),
+                                normal_b: None,
+                            });
+                        }
+                    }
                 }
             }
         }
-        if solid && !closed_u && !closed_v {
-            for corner in [0, w - 1, count - w, count - 1] {
-                feature(&mut mesh, corner, corner + top, EdgeKind::SharpCrease, None);
-            }
+        for ((x, y), n) in adjacent {
+            mesh.edges.push(FeatureEdge {
+                a: mesh.vertices[x],
+                b: mesh.vertices[y],
+                kind: EdgeKind::Boundary,
+                normal_a: Some(n),
+                normal_b: None,
+            });
         }
         Ok(mesh)
     }
 }
-fn feature(m: &mut BodyMesh, x: usize, y: usize, kind: EdgeKind, normal_b: Option<Vec3d>) {
-    m.edges.push(FeatureEdge {
-        a: m.vertices[x],
-        b: m.vertices[y],
-        kind,
-        normal_a: Some(m.normals[x]),
-        normal_b,
-    })
+
+// Pick the nearest sampled station to each uniform parameter target.
+// The denser adaptive strips must not attract more drafting lines.
+fn iso_stations(ts: &[f64], closed: bool) -> Vec<bool> {
+    let mut show = vec![false; ts.len()];
+    show[0] = closed;
+    let last = ts.len() - 1;
+    let steps = ts.len().div_ceil(2).min(8);
+    for i in 1..steps {
+        let target = ts[0] + (ts[last] - ts[0]) * i as f64 / steps as f64;
+        let r = ts.partition_point(|&x| x < target).clamp(1, last);
+        let k = if target - ts[r - 1] < ts[r] - target {
+            r - 1
+        } else {
+            r
+        };
+        if k > 0 && k < last {
+            show[k] = true;
+        }
+    }
+    show
 }
-fn panel(m: &mut BodyMesh, [a, b, c, d]: [usize; 4]) {
-    for t in [[a, b, c], [a, c, d]] {
-        m.triangles.push(t.map(|i| i as u32));
-        crate::face(m, t.map(|i| m.vertices[i]).to_vec());
+
+// Pair triangle edges by welded skin indices, including rims. Rim vertices
+// retain separate shading normals, but share topology for feature extraction.
+fn panel(
+    m: &mut BodyMesh,
+    adjacent: &mut BTreeMap<(usize, usize), Vec3d>,
+    ids: [usize; 4],
+    rim: bool,
+) {
+    let points = ids.map(|i| m.vertices[i]);
+    let base = m.vertices.len();
+    if rim {
+        let n = crate::normal(&points);
+        m.vertices.extend(points);
+        m.normals.extend([n; 4]);
+    }
+    for tri in [[0, 1, 2], [0, 2, 3]] {
+        let p = tri.map(|i| points[i]);
+        let Some(n) = (p[1] - p[0]).cross(p[2] - p[0]).try_normalize() else {
+            continue;
+        };
+        m.triangles.push(tri.map(|i| {
+            if rim {
+                (base + i) as u32
+            } else {
+                ids[i] as u32
+            }
+        }));
+        crate::face(m, p.to_vec());
+        let [a, b, c] = tri.map(|i| ids[i]);
+        for (x, y) in [(a, b), (b, c), (c, a)] {
+            let key = (x.min(y), x.max(y));
+            if let Some(other) = adjacent.remove(&key) {
+                if n.dot(other) < 1. - 1e-12 {
+                    m.edges.push(FeatureEdge {
+                        a: m.vertices[x],
+                        b: m.vertices[y],
+                        kind: EdgeKind::SharpCrease,
+                        normal_a: Some(other),
+                        normal_b: Some(n),
+                    });
+                }
+            } else {
+                adjacent.insert(key, n);
+            }
+        }
     }
 }

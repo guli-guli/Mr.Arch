@@ -4,7 +4,7 @@ use super::*;
 use std::fmt::Write;
 const PT: f64 = 72. / 25.4;
 
-fn ascii(text: &str) -> String {
+fn win_ansi(text: &str) -> String {
     let s = text
         .replace("岚·建筑设计 (Mist Architect)", "Mist Architect")
         .replace("Mist Architect · 岚·建筑设计", "Mist Architect")
@@ -12,14 +12,11 @@ fn ascii(text: &str) -> String {
         .replace("云栖庭院茶亭", "Courtyard Tea Pavilion")
         .replace("茶室", "Tea room")
         .replace("岚", "Mist Architect")
-        .replace('±', "+/-")
-        .replace('²', "2")
-        .replace('³', "3")
-        .replace(['·', '–', '—'], "-");
+        .replace(['–', '—'], "-");
     let mut result = String::new();
     let mut unknown = false;
     for c in s.chars() {
-        if c.is_ascii() {
+        if c as u32 <= 255 {
             result.push(if c.is_control() { ' ' } else { c });
             unknown = false;
         } else if !unknown {
@@ -30,7 +27,10 @@ fn ascii(text: &str) -> String {
     result
 }
 fn text(out: &mut String, t: &Text2D) {
-    let s = ascii(&t.text);
+    if !sheet::valid_text(t) {
+        return;
+    }
+    let s = win_ansi(&t.text);
     let font = if t.layer == "A-TITLE" { "F2" } else { "F1" };
     let width: f64 = s
         .chars()
@@ -42,16 +42,33 @@ fn text(out: &mut String, t: &Text2D) {
             _ => 0.55,
         })
         .sum();
-    let escaped = s
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)");
+    // Refit expanded fallback labels to the paper width reserved by fitted().
+    let height = if s == t.text {
+        t.height
+    } else {
+        t.height * (sheet::label_units(&t.text).max(1.) / width.max(1.)).min(1.)
+    };
+    let mut escaped = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' | '(' | ')' => {
+                escaped.push('\\');
+                escaped.push(c);
+            }
+            // Three-digit octal preserves WinAnsi bytes and ASCII PDF offsets.
+            '\u{a0}'..='\u{ff}' => write!(escaped, "\\{:03o}", c as u8).unwrap(),
+            _ => escaped.push(c),
+        }
+    }
     let (sin, cos) = t.rotation_deg.to_radians().sin_cos();
-    let p = t.position - Vec2d::new(cos, sin) * (t.height * width / 2.);
+    let p = t.position - Vec2d::new(cos, sin) * (height * width / 2.);
+    if !p.is_finite() {
+        return;
+    }
     writeln!(
         out,
         "BT /{font} {:.5} Tf {cos:.6} {sin:.6} {:.6} {cos:.6} {:.5} {:.5} Tm ({escaped}) Tj ET",
-        t.height, -sin, p.x, p.y
+        height, -sin, p.x, p.y
     )
     .unwrap();
 }
@@ -78,9 +95,9 @@ fn arc(out: &mut String, c: Vec2d, r: f64, start: f64, sweep: f64) {
 }
 fn path(out: &mut String, l: &Polyline2D) {
     for (i, p) in l.points.iter().enumerate() {
-        writeln!(
+        write!(
             out,
-            "{:.5} {:.5} {}",
+            "{:.5} {:.5} {} ",
             p.x,
             p.y,
             if i == 0 { "m" } else { "l" }
@@ -95,6 +112,9 @@ fn content(sheet: &Sheet2D) -> String {
     let mut out = format!("q\n{PT:.10} 0 0 {PT:.10} 0 0 cm\n1 j 0.14 G 0.14 g\n");
     let d = &sheet.drawing;
     for l in &d.lines {
+        if !l.a.is_finite() || !l.b.is_finite() {
+            continue;
+        }
         writeln!(
             out,
             "[{}] 0 d {} w {:.5} {:.5} m {:.5} {:.5} l S",
@@ -114,26 +134,30 @@ fn content(sheet: &Sheet2D) -> String {
         }
         out.push_str("f*\n");
     }
-    for l in &d.polylines {
+    for l in sheet::strokes(d) {
         writeln!(out, "{} w", sheet::weight(&l.layer, l.class)).unwrap();
-        path(&mut out, l);
+        path(&mut out, &l);
         out.push_str("S\n");
     }
     for c in &d.circles {
+        if !sheet::valid_circle(c.center, c.radius) {
+            continue;
+        }
         out.push_str("q 1 g 0.2 w\n");
         arc(&mut out, c.center, c.radius, 0., 360.);
         out.push_str("h B Q\n");
     }
     for a in &d.arcs {
+        let Some(sweep) = sheet::sweep(a) else {
+            continue;
+        };
         out.push_str("0.22 w\n");
-        arc(
-            &mut out,
-            a.center,
-            a.radius,
-            a.start_deg,
-            (a.end_deg - a.start_deg).rem_euclid(360.),
-        );
-        out.push_str("S\n");
+        arc(&mut out, a.center, a.radius, a.start_deg, sweep);
+        if sweep == 360. {
+            out.push_str("h S\n");
+        } else {
+            out.push_str("S\n");
+        }
     }
     for t in &d.texts {
         text(&mut out, t)
