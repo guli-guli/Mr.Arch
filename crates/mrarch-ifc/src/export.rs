@@ -1,16 +1,21 @@
 //! ISO 10303-21 STEP `IFC4` (`ReferenceView_V1.2`) exporter compatible with
 //! Archicad 27/29 and Autodesk Revit.
 
-use crate::nurbs_tess::tessellate_nurbs_surface;
+use crate::nurbs_tess::{
+    is_shell_topologically_closed, polygon_newell_unnormalized, tessellate_nurbs_surface,
+};
 use crate::step::{encode_step_string, IfcError};
 use mrarch_core::{
     deterministic_ifc_guid, polygon_area_2d, BimElement, BodyMesh, Document, ElementId,
     OpeningKind, RoofKind, Story, StoryId, Vec2d, Vec3d, WallJustification,
 };
-use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static IFC_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Formats an `f64` as a valid ISO 10303-21 STEP `REAL` literal (always containing `.`).
 fn fmt_real(v: f64) -> String {
@@ -225,64 +230,137 @@ impl StepBuilder {
     }
 
     fn emit_polygonal_face_set(&mut self, mesh: &BodyMesh, local_offset: Vec3d) -> Option<u64> {
-        // Prefer planar `mesh.faces` (preserving quads and voided faces); fall back to `mesh.triangles`.
-        let mut coords: Vec<Vec3d> = Vec::new();
-        let mut vert_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
-        let mut intern_pt = |world_pt: Vec3d| -> usize {
+        fn intern_raw(
+            world_pt: Vec3d,
+            local_offset: Vec3d,
+            raw_coords: &mut Vec<Vec3d>,
+            raw_vert_map: &mut BTreeMap<[i64; 3], usize>,
+        ) -> Option<usize> {
+            if !world_pt.is_finite() {
+                return None;
+            }
             let p = world_pt - local_offset;
             let key = [
                 (p.x * 1_000.0).round() as i64,
                 (p.y * 1_000.0).round() as i64,
                 (p.z * 1_000.0).round() as i64,
             ];
-            if let Some(&idx_1based) = vert_map.get(&key) {
-                idx_1based
+            if let Some(&idx_1based) = raw_vert_map.get(&key) {
+                Some(idx_1based)
             } else {
-                coords.push(p);
-                let idx_1based = coords.len();
-                vert_map.insert(key, idx_1based);
-                idx_1based
+                raw_coords.push(p);
+                let idx_1based = raw_coords.len();
+                raw_vert_map.insert(key, idx_1based);
+                Some(idx_1based)
             }
-        };
+        }
 
-        let mut face_step_ids = Vec::new();
+        let mut raw_coords: Vec<Vec3d> = Vec::new();
+        let mut raw_vert_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+
+        let validate_welded_ring =
+            |mut ring: Vec<usize>, coords: &[Vec3d]| -> Option<(Vec<usize>, Vec3d)> {
+                ring.dedup();
+                while ring.len() >= 2 && ring.first() == ring.last() {
+                    ring.pop();
+                }
+                if ring.len() < 3 {
+                    return None;
+                }
+                // IFC4 IfcIndexedPolygonalFace requires distinct vertex indices within each loop
+                let distinct: BTreeSet<usize> = ring.iter().copied().collect();
+                if distinct.len() != ring.len() {
+                    return None;
+                }
+                let pts: Vec<Vec3d> = ring.iter().map(|&idx| coords[idx - 1]).collect();
+                let area_vec = polygon_newell_unnormalized(&pts);
+                let double_area = area_vec.length();
+                if !double_area.is_finite() || double_area <= 2e-6 {
+                    return None;
+                }
+                let unit_n = area_vec / double_area;
+                if pts.len() > 3 {
+                    let plane_tol = (double_area.sqrt() * 0.02).max(0.5);
+                    let o = pts[0];
+                    if pts.iter().any(|&p| (p - o).dot(unit_n).abs() > plane_tol) {
+                        return None;
+                    }
+                }
+                Some((ring, unit_n))
+            };
+
+        struct ValidFace {
+            outer: Vec<usize>,
+            holes: Vec<Vec<usize>>,
+        }
+
+        let mut valid_faces: Vec<ValidFace> = Vec::new();
+        let mut dropped_any_face = false;
+
         if !mesh.faces.is_empty() {
             for fp in &mesh.faces {
-                if fp.outer_loop.len() < 3 {
+                if fp.internal_contact {
                     continue;
                 }
-                let outer_idx: Vec<usize> = fp.outer_loop.iter().map(|&p| intern_pt(p)).collect();
-                let outer_str = outer_idx
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if fp.holes.is_empty() {
-                    face_step_ids
-                        .push(self.push("IFCINDEXEDPOLYGONALFACE", &format!("({outer_str})")));
-                } else {
-                    let mut inner_strs = Vec::new();
-                    for hole in &fp.holes {
-                        if hole.len() < 3 {
-                            continue;
-                        }
-                        let h_str = hole
-                            .iter()
-                            .map(|&p| intern_pt(p).to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        inner_strs.push(format!("({h_str})"));
-                    }
-                    if inner_strs.is_empty() {
-                        face_step_ids
-                            .push(self.push("IFCINDEXEDPOLYGONALFACE", &format!("({outer_str})")));
-                    } else {
-                        face_step_ids.push(self.push(
-                            "IFCINDEXEDPOLYGONALFACEWITHVOIDS",
-                            &format!("({outer_str}),({})", inner_strs.join(",")),
-                        ));
-                    }
+                if fp.outer_loop.len() < 3 {
+                    dropped_any_face = true;
+                    continue;
                 }
+                let Some(raw_outer) = fp
+                    .outer_loop
+                    .iter()
+                    .map(|&p| intern_raw(p, local_offset, &mut raw_coords, &mut raw_vert_map))
+                    .collect::<Option<Vec<usize>>>()
+                else {
+                    dropped_any_face = true;
+                    continue;
+                };
+                let Some((outer, outer_n)) = validate_welded_ring(raw_outer, &raw_coords) else {
+                    dropped_any_face = true;
+                    continue;
+                };
+                let outer_origin = raw_coords[outer[0] - 1];
+                let mut valid_holes = Vec::new();
+                let mut hole_invalid = false;
+                for hole in &fp.holes {
+                    if hole.len() < 3 {
+                        hole_invalid = true;
+                        break;
+                    }
+                    let Some(raw_hole) = hole
+                        .iter()
+                        .map(|&p| intern_raw(p, local_offset, &mut raw_coords, &mut raw_vert_map))
+                        .collect::<Option<Vec<usize>>>()
+                    else {
+                        hole_invalid = true;
+                        break;
+                    };
+                    let Some((mut h_ring, hole_n)) = validate_welded_ring(raw_hole, &raw_coords)
+                    else {
+                        hole_invalid = true;
+                        break;
+                    };
+                    let coplanar_tol = 0.5;
+                    if h_ring.iter().any(|&idx| {
+                        (raw_coords[idx - 1] - outer_origin).dot(outer_n).abs() > coplanar_tol
+                    }) {
+                        hole_invalid = true;
+                        break;
+                    }
+                    // Inner void loops must have opposite winding to their enclosing outer loop
+                    if hole_n.dot(outer_n) > 0.0 {
+                        h_ring.reverse();
+                    }
+                    valid_holes.push(h_ring);
+                }
+                if hole_invalid {
+                    dropped_any_face = true;
+                    continue;
+                }
+                valid_faces.push(ValidFace {
+                    outer,
+                    holes: valid_holes,
+                });
             }
         } else {
             for &[i0, i1, i2] in &mesh.triangles {
@@ -291,18 +369,73 @@ impl StepBuilder {
                     mesh.vertices.get(i1 as usize),
                     mesh.vertices.get(i2 as usize),
                 ) else {
+                    dropped_any_face = true;
                     continue;
                 };
-                let (a, b, c) = (intern_pt(p0), intern_pt(p1), intern_pt(p2));
-                if a == b || b == c || a == c {
+                let (Some(a), Some(b), Some(c)) = (
+                    intern_raw(p0, local_offset, &mut raw_coords, &mut raw_vert_map),
+                    intern_raw(p1, local_offset, &mut raw_coords, &mut raw_vert_map),
+                    intern_raw(p2, local_offset, &mut raw_coords, &mut raw_vert_map),
+                ) else {
+                    dropped_any_face = true;
                     continue;
-                }
-                face_step_ids.push(self.push("IFCINDEXEDPOLYGONALFACE", &format!("({a},{b},{c})")));
+                };
+                let Some((tri_ring, _)) = validate_welded_ring(vec![a, b, c], &raw_coords) else {
+                    dropped_any_face = true;
+                    continue;
+                };
+                valid_faces.push(ValidFace {
+                    outer: tri_ring,
+                    holes: Vec::new(),
+                });
             }
         }
 
-        if coords.is_empty() || face_step_ids.is_empty() {
+        if valid_faces.is_empty() {
             return None;
+        }
+
+        // Compact emitted coordinate table strictly to vertices referenced by valid faces
+        let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut coords: Vec<Vec3d> = Vec::new();
+        let mut map_idx = |old_1based: usize| -> usize {
+            *remap.entry(old_1based).or_insert_with(|| {
+                coords.push(raw_coords[old_1based - 1]);
+                coords.len()
+            })
+        };
+
+        let mut face_step_ids = Vec::with_capacity(valid_faces.len());
+        let mut topology_loops: Vec<Vec<usize>> = Vec::with_capacity(valid_faces.len());
+
+        for vf in valid_faces {
+            let outer_mapped: Vec<usize> = vf.outer.into_iter().map(&mut map_idx).collect();
+            topology_loops.push(outer_mapped.clone());
+            let outer_str = outer_mapped
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+
+            if vf.holes.is_empty() {
+                face_step_ids.push(self.push("IFCINDEXEDPOLYGONALFACE", &format!("({outer_str})")));
+            } else {
+                let mut inner_strs = Vec::with_capacity(vf.holes.len());
+                for h in vf.holes {
+                    let h_mapped: Vec<usize> = h.into_iter().map(&mut map_idx).collect();
+                    let h_str = h_mapped
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    topology_loops.push(h_mapped);
+                    inner_strs.push(format!("({h_str})"));
+                }
+                face_step_ids.push(self.push(
+                    "IFCINDEXEDPOLYGONALFACEWITHVOIDS",
+                    &format!("({outer_str}),({})", inner_strs.join(",")),
+                ));
+            }
         }
 
         let coords_str = coords
@@ -311,7 +444,13 @@ impl StepBuilder {
             .collect::<Vec<_>>()
             .join(",");
         let pt_list = self.push("IFCCARTESIANPOINTLIST3D", &format!("({coords_str})"));
-        let closed_flag = if mesh.is_closed_solid { ".T." } else { ".F." };
+        let topologically_closed = !dropped_any_face
+            && is_shell_topologically_closed(face_step_ids.len(), &topology_loops);
+        let closed_flag = if mesh.is_closed_solid && topologically_closed {
+            ".T."
+        } else {
+            ".F."
+        };
         let faces_str = face_step_ids
             .iter()
             .map(|id| format!("#{id}"))
@@ -917,7 +1056,7 @@ pub fn export_ifc4_step(doc: &Document, bodies: &[BodyMesh]) -> String {
                 );
 
                 let footprint_json = serde_json::to_string(footprint).unwrap_or_default();
-                let p_pitch = b.prop_real("Slope", "IFCPLANEANGLEMEASURE", pitch_deg);
+                let p_pitch = b.prop_real("Slope", "IFCPLANEANGLEMEASURE", pitch_deg.to_radians());
                 let p_over = b.prop_real("OverhangMm", "IFCLENGTHMEASURE", overhang_mm);
                 let p_thick = b.prop_real("ThicknessMm", "IFCLENGTHMEASURE", *thickness_mm);
                 let p_ridge = b.prop_bool("RidgeAlongX", ridge_along_x);
@@ -1307,7 +1446,7 @@ pub fn export_ifc4_step(doc: &Document, bodies: &[BodyMesh]) -> String {
             &format!(
                 ".AREA.,$,#{void_prof_pos},{},{}",
                 fmt_real(*width_mm),
-                fmt_real(host.thickness_mm)
+                fmt_real(host.thickness_mm + 20.0)
             ),
         );
         let void_solid = b.push(
@@ -1511,28 +1650,54 @@ pub fn export_ifc4_step(doc: &Document, bodies: &[BodyMesh]) -> String {
     out
 }
 
-/// Atomically writes `export_ifc4_step(doc, bodies)` to `path` on disk.
+fn create_unique_ifc_temp_file(path: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.ifc");
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let nonce = IFC_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{fname}.tmp-{pid}-{nonce}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "exhausted unique IFC temp filenames",
+    ))
+}
+
+/// Atomically writes `export_ifc4_step(doc, bodies)` to `path` on disk using an
+/// exclusively-created sibling temporary file without ever unlinking an existing destination.
 pub fn export_ifc4_file(path: &Path, doc: &Document, bodies: &[BodyMesh]) -> Result<(), IfcError> {
     let step = export_ifc4_step(doc, bodies);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = path.with_extension(format!("ifc.tmp-{}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(step.as_bytes())?;
-        f.sync_all()?;
+    let (tmp_path, mut file) = create_unique_ifc_temp_file(path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(step.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     if let Err(err) = fs::rename(&tmp_path, path) {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp_path, path)?;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }

@@ -1,21 +1,60 @@
 //! Authoritative Teamwork project store, exclusive wall + hosted-opening lock
-//! grouping, disjoint concurrent `send` rebase engine, and Windows-safe atomic persistence.
+//! grouping, disjoint concurrent `send` rebase engine, and crash-safe atomic persistence.
 
 use crate::protocol::{
     ChangeLogEntry, JoinResponse, ProjectSummary, PublishProjectResponse, ReceiveResponse,
     ReleaseRequest, ReleaseResponse, ReserveRequest, ReserveResponse, SendRequest, SendResponse,
     TeamworkError,
 };
-use mrarch_core::{BimElement, Document, ElementId, Op, StoryId};
+use mrarch_core::{BimElement, CoreError, Document, ElementId, Op, Story, StoryId};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaultPoint {
+    AtomicWrite,
+    AtomicSync,
+    AtomicReplace,
+    ChangelogWrite,
+    ChangelogSync,
+    CommitReplace,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static INJECTED_FAULT: std::cell::Cell<Option<FaultPoint>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_injected_fault(fp: Option<FaultPoint>) {
+    INJECTED_FAULT.with(|c| c.set(fp));
+}
+
+#[cfg(test)]
+fn check_fault(fp: FaultPoint) -> std::io::Result<()> {
+    let hit = INJECTED_FAULT.with(|c| {
+        if c.get() == Some(fp) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        Err(std::io::Error::other(format!("injected fault at {fp:?}")))
+    } else {
+        Ok(())
+    }
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -24,35 +63,126 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Thread-safe, Windows-safe atomic file replacement (`write -> sync_all -> rename` with
-/// Windows existing-destination fallback).
-pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn create_exclusive_sibling_temp(path: &Path) -> std::io::Result<(PathBuf, fs::File)> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let nonce = TMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("teamwork");
-    let tmp_path = parent.join(format!(".{fname}.tmp-{}-{nonce}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let nonce = TMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{fname}.tmp-{pid}-{nonce}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            if let Err(retry_err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(retry_err);
-            }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "exhausted unique temp file attempts",
+    ))
+}
+
+/// Thread-safe, cross-platform atomic file replacement:
+/// creates a unique exclusively-owned sibling temp file, writes & `sync_all`s,
+/// and performs a single atomic `fs::rename` without EVER unlinking an existing destination.
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_bytes_impl(path, bytes, false)
+}
+
+fn write_atomic_bytes_impl(
+    path: &Path,
+    bytes: &[u8],
+    #[allow(unused_variables)] is_commit_pointer: bool,
+) -> std::io::Result<()> {
+    let (tmp_path, mut file) = create_exclusive_sibling_temp(path)?;
+
+    let write_and_sync = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        check_fault(FaultPoint::AtomicWrite)?;
+        file.write_all(bytes)?;
+        #[cfg(test)]
+        check_fault(FaultPoint::AtomicSync)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_and_sync {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(test)]
+    {
+        let fault = if is_commit_pointer {
+            check_fault(FaultPoint::CommitReplace)
         } else {
+            Ok(())
+        }
+        .and_then(|()| check_fault(FaultPoint::AtomicReplace));
+        if let Err(err) = fault {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
     }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+
     Ok(())
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn canonical_project_key(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
 }
 
 fn validate_project_slug(id: &str) -> Result<String, TeamworkError> {
@@ -69,6 +199,11 @@ fn validate_project_slug(id: &str) -> Result<String, TeamworkError> {
     {
         return Err(TeamworkError::BadRequest(format!(
             "invalid project_id '{trimmed}' (use ASCII alphanumeric, '-', or '_')"
+        )));
+    }
+    if is_windows_reserved_device_name(trimmed) {
+        return Err(TeamworkError::BadRequest(format!(
+            "invalid project_id '{trimmed}': reserved device name"
         )));
     }
     Ok(trimmed.to_string())
@@ -133,6 +268,104 @@ fn expand_wall_opening_group(
     Ok(expanded)
 }
 
+/// Ensures every `(Wall, hosted Openings)` group in `doc` is either completely unreserved
+/// or wholly owned by a single architect.
+fn normalize_wall_opening_reservations(
+    doc: &Document,
+    reservations: &mut BTreeMap<ElementId, String>,
+) -> Result<(), TeamworkError> {
+    reservations.retain(|eid, _| doc.elements.contains_key(eid));
+    let wall_ids: Vec<ElementId> = doc
+        .elements
+        .iter()
+        .filter_map(|(&id, el)| matches!(el, BimElement::Wall { .. }).then_some(id))
+        .collect();
+
+    for wid in wall_ids {
+        let mut group = vec![wid];
+        for (&oid, oel) in &doc.elements {
+            if matches!(oel, BimElement::Opening { host_wall_id, .. } if *host_wall_id == wid) {
+                group.push(oid);
+            }
+        }
+        let mut distinct_owners: BTreeSet<String> = BTreeSet::new();
+        let mut conflicts = BTreeMap::new();
+        for &gid in &group {
+            if let Some(owner) = reservations.get(&gid) {
+                distinct_owners.insert(owner.clone());
+                conflicts.insert(gid, owner.clone());
+            }
+        }
+        if distinct_owners.len() > 1 {
+            return Err(TeamworkError::UnauthorizedReservation {
+                message: format!("Conflicting reservation owners across wall #{wid} group"),
+                unreserved_ids: Vec::new(),
+                conflicts,
+            });
+        }
+        if let Some(owner) = distinct_owners.into_iter().next() {
+            for gid in group {
+                reservations.insert(gid, owner.clone());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates complete element ID integrity, story references, and host-wall graph invariants.
+fn validate_document_graph(doc: &Document) -> Result<(), TeamworkError> {
+    for (&key_id, el) in &doc.elements {
+        if el.id() != key_id {
+            return Err(TeamworkError::Core(CoreError::InvalidGeometry(format!(
+                "element map key #{key_id} mismatches payload id #{}",
+                el.id()
+            ))));
+        }
+        match el {
+            BimElement::Opening {
+                id, host_wall_id, ..
+            } => {
+                if *host_wall_id == *id
+                    || !matches!(
+                        doc.elements.get(host_wall_id),
+                        Some(BimElement::Wall { .. })
+                    )
+                {
+                    return Err(TeamworkError::Core(CoreError::InvalidHostWall(
+                        *host_wall_id,
+                    )));
+                }
+            }
+            BimElement::DirectSolid {
+                id, story_id, mesh, ..
+            } => {
+                if !doc.stories.contains_key(story_id) {
+                    return Err(TeamworkError::Core(CoreError::StoryNotFound(*story_id)));
+                }
+                if mesh.element_id != *id {
+                    return Err(TeamworkError::Core(CoreError::InvalidGeometry(format!(
+                        "DirectSolid #{id} mesh.element_id #{} mismatch",
+                        mesh.element_id
+                    ))));
+                }
+            }
+            BimElement::Wall { story_id, .. }
+            | BimElement::Slab { story_id, .. }
+            | BimElement::Column { story_id, .. }
+            | BimElement::Roof { story_id, .. }
+            | BimElement::Stair { story_id, .. }
+            | BimElement::Room { story_id, .. }
+            | BimElement::NurbsSurface { story_id, .. } => {
+                if !doc.stories.contains_key(story_id) {
+                    return Err(TeamworkError::Core(CoreError::StoryNotFound(*story_id)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn flatten_ops(ops: &[Op], out: &mut Vec<Op>) {
     for op in ops {
         match op {
@@ -159,9 +392,56 @@ fn rewrite_element_id(el: &mut BimElement, new_id: ElementId) {
     }
 }
 
+fn normalize_element_internal_ids(el: &mut BimElement) {
+    if let BimElement::DirectSolid { id, mesh, .. } = el {
+        mesh.element_id = *id;
+    }
+}
+
+fn rewrite_element_story_id(el: &mut BimElement, story_remap: &BTreeMap<StoryId, StoryId>) {
+    if story_remap.is_empty() {
+        return;
+    }
+    match el {
+        BimElement::Wall { story_id, .. }
+        | BimElement::Slab { story_id, .. }
+        | BimElement::Column { story_id, .. }
+        | BimElement::Roof { story_id, .. }
+        | BimElement::Stair { story_id, .. }
+        | BimElement::Room { story_id, .. }
+        | BimElement::DirectSolid { story_id, .. }
+        | BimElement::NurbsSurface { story_id, .. } => {
+            if let Some(&mapped_st) = story_remap.get(story_id) {
+                *story_id = mapped_st;
+            }
+        }
+        BimElement::Opening { .. } => {}
+    }
+}
+
+fn stories_equivalent(a: &Story, b: &Story) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.elevation_mm.is_finite()
+        && b.elevation_mm.is_finite()
+        && a.height_mm.is_finite()
+        && b.height_mm.is_finite()
+        && (a.elevation_mm - b.elevation_mm).abs() <= 1e-9
+        && (a.height_mm - b.height_mm).abs() <= 1e-9
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CommitPointer {
+    generation: u64,
+    revision: u64,
+    snapshot_file: String,
+    reservations_file: String,
+}
+
 struct ProjectState {
     project_id: String,
     dir: PathBuf,
+    generation: u64,
     doc: Document,
     reservations: BTreeMap<ElementId, String>,
     changelog: Vec<ChangeLogEntry>,
@@ -169,87 +449,344 @@ struct ProjectState {
 }
 
 impl ProjectState {
-    fn snapshot_path(&self) -> PathBuf {
-        self.dir.join("snapshot.mrarch.json")
+    fn snapshot_path(dir: &Path) -> PathBuf {
+        dir.join("snapshot.mrarch.json")
     }
 
-    fn reservations_path(&self) -> PathBuf {
-        self.dir.join("reservations.json")
+    fn reservations_path(dir: &Path) -> PathBuf {
+        dir.join("reservations.json")
     }
 
-    fn changelog_path(&self) -> PathBuf {
-        self.dir.join("changelog.jsonl")
+    fn changelog_path(dir: &Path) -> PathBuf {
+        dir.join("changelog.jsonl")
     }
 
-    fn persist_snapshot_and_reservations(&mut self) -> Result<(), TeamworkError> {
-        fs::create_dir_all(&self.dir)?;
-        self.doc.teamwork_project_id = Some(self.project_id.clone());
-        self.doc.reservations = self.reservations.clone();
-        self.doc.writer_nonce = self.doc.writer_nonce.wrapping_add(1);
-
-        let res_bytes = serde_json::to_vec_pretty(&self.reservations)?;
-        write_atomic_bytes(&self.reservations_path(), &res_bytes)?;
-
-        let doc_bytes = serde_json::to_vec_pretty(&self.doc)?;
-        write_atomic_bytes(&self.snapshot_path(), &doc_bytes)?;
-        Ok(())
+    fn commit_pointer_path(dir: &Path) -> PathBuf {
+        dir.join(".teamwork-commit.json")
     }
 
-    fn append_changelog_disk(&self, entry: &ChangeLogEntry) -> Result<(), TeamworkError> {
-        fs::create_dir_all(&self.dir)?;
+    fn gen_snapshot_name(gen_num: u64) -> String {
+        format!(".gen-{gen_num}.snapshot.json")
+    }
+
+    fn gen_reservations_name(gen_num: u64) -> String {
+        format!(".gen-{gen_num}.reservations.json")
+    }
+
+    /// Stages `(next_doc, next_reservations)` and optional `changelog_entry`, commits
+    /// via a single atomic replacement of `.teamwork-commit.json`, and materializes
+    /// `snapshot.mrarch.json` and `reservations.json` without ever leaving split-brain state.
+    fn commit_durable_state(
+        dir: &Path,
+        project_id: &str,
+        prev_generation: u64,
+        mut next_doc: Document,
+        next_reservations: &BTreeMap<ElementId, String>,
+        changelog_entry: Option<&ChangeLogEntry>,
+    ) -> Result<(u64, Document), TeamworkError> {
+        let next_gen = prev_generation + 1;
+        next_doc.teamwork_project_id = Some(project_id.to_string());
+        next_doc.reservations = next_reservations.clone();
+        next_doc.writer_nonce = next_doc.writer_nonce.wrapping_add(1);
+
+        let snap_bytes = serde_json::to_vec_pretty(&next_doc)?;
+        let res_bytes = serde_json::to_vec_pretty(next_reservations)?;
+
+        let gen_snap_name = Self::gen_snapshot_name(next_gen);
+        let gen_res_name = Self::gen_reservations_name(next_gen);
+        let gen_snap_path = dir.join(&gen_snap_name);
+        let gen_res_path = dir.join(&gen_res_name);
+
+        if let Err(err) = write_atomic_bytes(&gen_snap_path, &snap_bytes) {
+            let _ = fs::remove_file(&gen_snap_path);
+            return Err(TeamworkError::Io(err));
+        }
+        if let Err(err) = write_atomic_bytes(&gen_res_path, &res_bytes) {
+            let _ = fs::remove_file(&gen_snap_path);
+            let _ = fs::remove_file(&gen_res_path);
+            return Err(TeamworkError::Io(err));
+        }
+
+        let log_path = Self::changelog_path(dir);
+        let prev_log_len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(entry) = changelog_entry {
+            if let Err(err) = Self::append_changelog_file(&log_path, prev_log_len, entry) {
+                let _ = fs::remove_file(&gen_snap_path);
+                let _ = fs::remove_file(&gen_res_path);
+                return Err(err);
+            }
+        } else if !log_path.exists() {
+            if let Err(err) = write_atomic_bytes(&log_path, b"") {
+                let _ = fs::remove_file(&gen_snap_path);
+                let _ = fs::remove_file(&gen_res_path);
+                return Err(TeamworkError::Io(err));
+            }
+        }
+
+        let pointer = CommitPointer {
+            generation: next_gen,
+            revision: next_doc.revision,
+            snapshot_file: gen_snap_name,
+            reservations_file: gen_res_name,
+        };
+        let pointer_bytes = serde_json::to_vec(&pointer)?;
+        if let Err(err) =
+            write_atomic_bytes_impl(&Self::commit_pointer_path(dir), &pointer_bytes, true)
+        {
+            if changelog_entry.is_some() {
+                if let Ok(f) = OpenOptions::new().write(true).open(&log_path) {
+                    let _ = f.set_len(prev_log_len);
+                    let _ = f.sync_data();
+                }
+            }
+            let _ = fs::remove_file(&gen_snap_path);
+            let _ = fs::remove_file(&gen_res_path);
+            return Err(TeamworkError::Io(err));
+        }
+
+        // Single durable commit point succeeded! Materialize canonical views and retire old generations.
+        let _ = write_atomic_bytes(&Self::reservations_path(dir), &res_bytes);
+        let _ = write_atomic_bytes(&Self::snapshot_path(dir), &snap_bytes);
+        if prev_generation > 0 {
+            let _ = fs::remove_file(dir.join(Self::gen_snapshot_name(prev_generation)));
+            let _ = fs::remove_file(dir.join(Self::gen_reservations_name(prev_generation)));
+        }
+
+        Ok((next_gen, next_doc))
+    }
+
+    fn append_changelog_file(
+        log_path: &Path,
+        prev_len: u64,
+        entry: &ChangeLogEntry,
+    ) -> Result<(), TeamworkError> {
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.changelog_path())?;
-        file.write_all(&line)?;
-        file.sync_data()?;
+            .open(log_path)?;
+
+        let res = (|| -> std::io::Result<()> {
+            #[cfg(test)]
+            check_fault(FaultPoint::ChangelogWrite)?;
+            file.write_all(&line)?;
+            #[cfg(test)]
+            check_fault(FaultPoint::ChangelogSync)?;
+            file.sync_data()?;
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            let _ = file.set_len(prev_len);
+            let _ = file.sync_data();
+            return Err(TeamworkError::Io(err));
+        }
         Ok(())
+    }
+
+    fn read_and_recover_changelog(
+        log_path: &Path,
+    ) -> Result<(Vec<ChangeLogEntry>, bool), TeamworkError> {
+        if !log_path.is_file() {
+            return Ok((Vec::new(), false));
+        }
+        let raw = fs::read(log_path)?;
+        let mut entries = Vec::new();
+        let mut truncated_tail = false;
+        let mut offset = 0usize;
+
+        while offset < raw.len() {
+            match raw[offset..].iter().position(|&b| b == b'\n') {
+                Some(rel_nl) => {
+                    let end = offset + rel_nl + 1;
+                    let line_bytes = &raw[offset..offset + rel_nl];
+                    let line_str = std::str::from_utf8(line_bytes).map_err(|e| {
+                        TeamworkError::Protocol(format!("corrupted UTF-8 in changelog.jsonl: {e}"))
+                    })?;
+                    let trimmed = line_str.trim();
+                    if !trimmed.is_empty() {
+                        let entry: ChangeLogEntry = serde_json::from_str(trimmed).map_err(|e| {
+                            TeamworkError::Protocol(format!(
+                                "corrupted changelog entry at byte {offset}: {e}"
+                            ))
+                        })?;
+                        entries.push(entry);
+                    }
+                    offset = end;
+                }
+                None => {
+                    // Trailing bytes without newline terminator at EOF
+                    let tail_bytes = &raw[offset..];
+                    let tail_ok = std::str::from_utf8(tail_bytes)
+                        .ok()
+                        .map(str::trim)
+                        .and_then(|t| {
+                            if t.is_empty() {
+                                None
+                            } else {
+                                serde_json::from_str::<ChangeLogEntry>(t).ok()
+                            }
+                        });
+                    if let Some(valid_entry) = tail_ok {
+                        entries.push(valid_entry);
+                        // Normalize missing trailing newline on disk
+                        if let Ok(mut f) = OpenOptions::new().append(true).open(log_path) {
+                            let _ = f.write_all(b"\n");
+                            let _ = f.sync_data();
+                        }
+                    } else {
+                        // Incomplete tail write -> truncate cleanly back to last complete newline
+                        let f = OpenOptions::new().write(true).open(log_path)?;
+                        f.set_len(offset as u64)?;
+                        f.sync_data()?;
+                        truncated_tail = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Reject interior gaps, duplicates, or out-of-order revisions
+        for pair in entries.windows(2) {
+            if pair[1].revision != pair[0].revision + 1 {
+                return Err(TeamworkError::Protocol(format!(
+                    "inconsistent changelog history: revision {} followed by {}",
+                    pair[0].revision, pair[1].revision
+                )));
+            }
+        }
+
+        Ok((entries, truncated_tail))
     }
 
     fn load_from_project_dir(
         project_id: String,
         dir: PathBuf,
     ) -> Result<Option<Self>, TeamworkError> {
-        let snap_path = dir.join("snapshot.mrarch.json");
-        if !snap_path.is_file() {
-            return Ok(None);
-        }
-        let mut doc = Document::load(&snap_path)?;
-        let res_path = dir.join("reservations.json");
-        let mut reservations: BTreeMap<ElementId, String> = if res_path.is_file() {
-            let bytes = fs::read(&res_path)?;
-            serde_json::from_slice(&bytes)?
+        let snap_path = Self::snapshot_path(&dir);
+        let res_path = Self::reservations_path(&dir);
+        let ptr_path = Self::commit_pointer_path(&dir);
+
+        let mut generation = 0u64;
+        let (mut doc, mut reservations) = if ptr_path.is_file() {
+            let ptr_bytes = fs::read(&ptr_path)?;
+            let ptr: CommitPointer = serde_json::from_slice(&ptr_bytes).map_err(|e| {
+                TeamworkError::Protocol(format!(
+                    "corrupted commit pointer in {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            generation = ptr.generation;
+            let gen_snap = dir.join(&ptr.snapshot_file);
+            let chosen_snap = if gen_snap.is_file() {
+                gen_snap
+            } else if snap_path.is_file() {
+                snap_path.clone()
+            } else {
+                return Err(TeamworkError::Protocol(format!(
+                    "missing committed snapshot '{}' in {}",
+                    ptr.snapshot_file,
+                    dir.display()
+                )));
+            };
+            let loaded_doc = Document::load(&chosen_snap)?;
+            let gen_res = dir.join(&ptr.reservations_file);
+            let loaded_res: BTreeMap<ElementId, String> = if gen_res.is_file() {
+                serde_json::from_slice(&fs::read(&gen_res)?)?
+            } else if res_path.is_file() {
+                serde_json::from_slice(&fs::read(&res_path)?)?
+            } else {
+                loaded_doc.reservations.clone()
+            };
+            (loaded_doc, loaded_res)
         } else {
-            doc.reservations.clone()
+            if !snap_path.is_file() {
+                return Ok(None);
+            }
+            let loaded_doc = Document::load(&snap_path)?;
+            let loaded_res: BTreeMap<ElementId, String> = if res_path.is_file() {
+                serde_json::from_slice(&fs::read(&res_path)?)?
+            } else {
+                loaded_doc.reservations.clone()
+            };
+            (loaded_doc, loaded_res)
         };
-        // Prune reservations pointing to non-existent elements
+
+        let log_path = Self::changelog_path(&dir);
+        let (changelog, truncated_tail) = Self::read_and_recover_changelog(&log_path)?;
+
+        if let Some(first) = changelog.first() {
+            let last = changelog.last().unwrap();
+            if first.revision > doc.revision + 1 {
+                return Err(TeamworkError::Protocol(format!(
+                    "changelog gap: snapshot is at revision {} while first log entry is {}",
+                    doc.revision, first.revision
+                )));
+            }
+            if last.revision < doc.revision {
+                return Err(TeamworkError::Protocol(format!(
+                    "changelog behind snapshot: log ends at revision {} while snapshot is at {}",
+                    last.revision, doc.revision
+                )));
+            }
+        }
+
+        let mut replayed_any = false;
+        let mut active_users: BTreeSet<String> = reservations.values().cloned().collect();
+        for entry in &changelog {
+            active_users.insert(entry.user.clone());
+            if entry.revision > doc.revision {
+                if entry.revision != doc.revision + 1 {
+                    return Err(TeamworkError::Protocol(format!(
+                        "non-contiguous replay revision {} after {}",
+                        entry.revision, doc.revision
+                    )));
+                }
+                if entry.ops.is_empty() {
+                    return Err(TeamworkError::Protocol(format!(
+                        "empty ops in changelog revision {}",
+                        entry.revision
+                    )));
+                }
+                let op = if entry.ops.len() == 1 {
+                    entry.ops[0].clone()
+                } else {
+                    Op::Batch {
+                        ops: entry.ops.clone(),
+                    }
+                };
+                doc.apply_op(op)?;
+                validate_document_graph(&doc)?;
+                reservations.retain(|eid, _| doc.elements.contains_key(eid));
+                normalize_wall_opening_reservations(&doc, &mut reservations)?;
+                replayed_any = true;
+            }
+        }
+
         reservations.retain(|eid, _| doc.elements.contains_key(eid));
+        normalize_wall_opening_reservations(&doc, &mut reservations)?;
+        validate_document_graph(&doc)?;
         doc.reservations = reservations.clone();
         doc.teamwork_project_id = Some(project_id.clone());
 
-        let mut changelog = Vec::new();
-        let mut active_users: BTreeSet<String> = reservations.values().cloned().collect();
-        let log_path = dir.join("changelog.jsonl");
-        if log_path.is_file() {
-            let f = fs::File::open(&log_path)?;
-            let reader = BufReader::new(f);
-            for line_res in reader.lines() {
-                let line = line_res?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let entry: ChangeLogEntry = serde_json::from_str(trimmed)?;
-                active_users.insert(entry.user.clone());
-                changelog.push(entry);
-            }
+        if replayed_any || truncated_tail || !snap_path.is_file() || !res_path.is_file() {
+            let (new_gen, synced_doc) = Self::commit_durable_state(
+                &dir,
+                &project_id,
+                generation,
+                doc,
+                &reservations,
+                None,
+            )?;
+            generation = new_gen;
+            doc = synced_doc;
         }
 
         Ok(Some(Self {
             project_id,
             dir,
+            generation,
             doc,
             reservations,
             changelog,
@@ -310,12 +847,26 @@ impl ProjectState {
             });
         }
 
-        self.active_users.insert(user.clone());
         let reserved_ids: Vec<ElementId> = expanded.into_iter().collect();
+        let mut next_reservations = self.reservations.clone();
         for &eid in &reserved_ids {
-            self.reservations.insert(eid, user.clone());
+            next_reservations.insert(eid, user.clone());
         }
-        self.persist_snapshot_and_reservations()?;
+
+        // Persist durably from cloned state BEFORE mutating live maps in memory.
+        let (next_gen, committed_doc) = Self::commit_durable_state(
+            &self.dir,
+            &self.project_id,
+            self.generation,
+            self.doc.clone(),
+            &next_reservations,
+            None,
+        )?;
+
+        self.generation = next_gen;
+        self.doc = committed_doc;
+        self.reservations = next_reservations;
+        self.active_users.insert(user.clone());
 
         Ok(ReserveResponse {
             project_id: self.project_id.clone(),
@@ -328,15 +879,15 @@ impl ProjectState {
     fn handle_release(&mut self, req: ReleaseRequest) -> Result<ReleaseResponse, TeamworkError> {
         let user = validate_user(&req.user)?;
         let mut released_ids = Vec::new();
+        let mut next_reservations = self.reservations.clone();
 
         if req.element_ids.is_empty() {
-            let owned: Vec<ElementId> = self
-                .reservations
+            let owned: Vec<ElementId> = next_reservations
                 .iter()
                 .filter_map(|(&eid, owner)| (owner == &user).then_some(eid))
                 .collect();
             for eid in owned {
-                self.reservations.remove(&eid);
+                next_reservations.remove(&eid);
                 released_ids.push(eid);
             }
         } else {
@@ -357,15 +908,25 @@ impl ProjectState {
                 });
             }
             for eid in expanded {
-                if self.reservations.get(&eid).is_some_and(|o| o == &user) {
-                    self.reservations.remove(&eid);
+                if next_reservations.get(&eid).is_some_and(|o| o == &user) {
+                    next_reservations.remove(&eid);
                     released_ids.push(eid);
                 }
             }
         }
 
         if !released_ids.is_empty() {
-            self.persist_snapshot_and_reservations()?;
+            let (next_gen, committed_doc) = Self::commit_durable_state(
+                &self.dir,
+                &self.project_id,
+                self.generation,
+                self.doc.clone(),
+                &next_reservations,
+                None,
+            )?;
+            self.generation = next_gen;
+            self.doc = committed_doc;
+            self.reservations = next_reservations;
         }
 
         Ok(ReleaseResponse {
@@ -394,7 +955,7 @@ impl ProjectState {
             ));
         }
 
-        // Gather all IDs added, modified, or removed by teammates since `req.base_revision`
+        // 1. Gather all IDs added, modified, or removed by teammates since `req.base_revision`
         let mut intervening_added = BTreeSet::new();
         let mut intervening_mutated_or_removed = BTreeSet::new();
         let mut intervening_stories = BTreeSet::new();
@@ -418,10 +979,95 @@ impl ProjectState {
             }
         }
 
-        let mut probe_doc = self.doc.clone();
+        // 2. Pre-pass: validate incoming creations, reserve all incoming IDs alongside server IDs,
+        // and allocate a one-to-one `id_remap` & `story_remap` outside both occupied sets.
+        let mut incoming_add_ids = BTreeSet::new();
+        let mut incoming_story_ids = BTreeSet::new();
+        for op in &leaf_ops {
+            match op {
+                Op::AddElement { element } => {
+                    let orig_id = element.id();
+                    if !incoming_add_ids.insert(orig_id) {
+                        return Err(TeamworkError::BadRequest(format!(
+                            "duplicate creation of element #{orig_id} in send batch"
+                        )));
+                    }
+                    if self.doc.elements.contains_key(&orig_id)
+                        && !(req.base_revision < current_rev
+                            && intervening_added.contains(&orig_id))
+                    {
+                        return Err(TeamworkError::BadRequest(format!(
+                            "cannot create element #{orig_id}: element already exists (use UpdateElement)"
+                        )));
+                    }
+                }
+                Op::AddStory { story } => {
+                    incoming_story_ids.insert(story.id);
+                }
+                _ => {}
+            }
+        }
+
+        let mut server_occupied_elements: BTreeSet<ElementId> =
+            self.doc.elements.keys().copied().collect();
+        server_occupied_elements.extend(intervening_added.iter().copied());
+        server_occupied_elements.extend(intervening_mutated_or_removed.iter().copied());
+
+        let mut reserved_element_pool = server_occupied_elements.clone();
+        reserved_element_pool.extend(incoming_add_ids.iter().copied());
+
         let mut id_remap: BTreeMap<ElementId, ElementId> = BTreeMap::new();
+        let mut next_el_alloc = self.doc.next_element_id.max(1);
+        for &orig_id in &incoming_add_ids {
+            if server_occupied_elements.contains(&orig_id) {
+                while reserved_element_pool.contains(&next_el_alloc) {
+                    next_el_alloc = next_el_alloc.checked_add(1).ok_or_else(|| {
+                        TeamworkError::BadRequest("ElementId allocation overflow".into())
+                    })?;
+                }
+                reserved_element_pool.insert(next_el_alloc);
+                id_remap.insert(orig_id, next_el_alloc);
+                next_el_alloc = next_el_alloc.saturating_add(1);
+            }
+        }
+
+        let mut reserved_story_pool: BTreeSet<StoryId> = self.doc.stories.keys().copied().collect();
+        reserved_story_pool.extend(intervening_stories.iter().copied());
+        reserved_story_pool.extend(incoming_story_ids.iter().copied());
+
         let mut story_remap: BTreeMap<StoryId, StoryId> = BTreeMap::new();
-        let mut batch_created_ids: BTreeSet<ElementId> = BTreeSet::new();
+        let mut next_story_alloc = self.doc.next_story_id.max(1);
+        for op in &leaf_ops {
+            if let Op::AddStory { story } = op {
+                if story_remap.contains_key(&story.id) {
+                    continue;
+                }
+                if req.base_revision < current_rev && intervening_stories.contains(&story.id) {
+                    let is_same = self
+                        .doc
+                        .stories
+                        .get(&story.id)
+                        .is_some_and(|existing| stories_equivalent(existing, story));
+                    if !is_same {
+                        while reserved_story_pool.contains(&next_story_alloc) {
+                            next_story_alloc =
+                                next_story_alloc.checked_add(1).ok_or_else(|| {
+                                    TeamworkError::BadRequest("StoryId allocation overflow".into())
+                                })?;
+                        }
+                        reserved_story_pool.insert(next_story_alloc);
+                        story_remap.insert(story.id, next_story_alloc);
+                        next_story_alloc = next_story_alloc.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 3. Apply remaps consistently across all ops, check reservations on both old and
+        // proposed wall/opening groups, and probe transaction validity.
+        let mut probe_doc = self.doc.clone();
+        let mut batch_created_orig_ids: BTreeSet<ElementId> = BTreeSet::new();
+        let mut batch_created_final_ids: BTreeSet<ElementId> = BTreeSet::new();
         let mut rebased_ops: Vec<Op> = Vec::with_capacity(leaf_ops.len());
 
         let mut unreserved_ids = Vec::new();
@@ -444,19 +1090,28 @@ impl ProjectState {
             }
         };
 
+        let check_existing_group_owned = |seed_id: ElementId,
+                                          base_doc: &Document,
+                                          reservations: &BTreeMap<ElementId, String>,
+                                          unreserved: &mut Vec<ElementId>,
+                                          conflicts: &mut BTreeMap<ElementId, String>|
+         -> Result<(), TeamworkError> {
+            if base_doc.elements.contains_key(&seed_id) {
+                let group = expand_wall_opening_group(base_doc, &[seed_id], false)?;
+                for gid in group {
+                    check_owned(gid, reservations, unreserved, conflicts);
+                }
+            } else {
+                check_owned(seed_id, reservations, unreserved, conflicts);
+            }
+            Ok(())
+        };
+
         for op in leaf_ops {
             match op {
                 Op::AddStory { mut story } => {
-                    if intervening_stories.contains(&story.id)
-                        && probe_doc
-                            .stories
-                            .get(&story.id)
-                            .is_some_and(|existing| existing.name != story.name)
-                    {
-                        let old_sid = story.id;
-                        let new_sid = probe_doc.alloc_story_id();
-                        story.id = new_sid;
-                        story_remap.insert(old_sid, new_sid);
+                    if let Some(&mapped_sid) = story_remap.get(&story.id) {
+                        story.id = mapped_sid;
                     }
                     probe_doc.apply_op(Op::AddStory {
                         story: story.clone(),
@@ -465,75 +1120,47 @@ impl ProjectState {
                 }
 
                 Op::AddElement { mut element } => {
-                    // Remap story_id if rebased in this batch
-                    if !story_remap.is_empty() {
-                        match &mut element {
-                            BimElement::Wall { story_id, .. }
-                            | BimElement::Slab { story_id, .. }
-                            | BimElement::Column { story_id, .. }
-                            | BimElement::Roof { story_id, .. }
-                            | BimElement::Stair { story_id, .. }
-                            | BimElement::Room { story_id, .. }
-                            | BimElement::DirectSolid { story_id, .. }
-                            | BimElement::NurbsSurface { story_id, .. } => {
-                                if let Some(&mapped_st) = story_remap.get(story_id) {
-                                    *story_id = mapped_st;
-                                }
-                            }
-                            BimElement::Opening { .. } => {}
-                        }
+                    let orig_id = element.id();
+                    if let Some(&mapped_id) = id_remap.get(&orig_id) {
+                        rewrite_element_id(&mut element, mapped_id);
                     }
+                    normalize_element_internal_ids(&mut element);
+                    rewrite_element_story_id(&mut element, &story_remap);
 
-                    // Remap or validate `host_wall_id` for newly added Openings
                     if let BimElement::Opening { host_wall_id, .. } = &mut element {
-                        if let Some(&mapped_wall) = id_remap.get(host_wall_id) {
-                            *host_wall_id = mapped_wall;
-                        } else if !batch_created_ids.contains(host_wall_id) {
-                            // Adding an opening onto an existing wall punches that wall ->
-                            // sender must own the reservation on the host wall!
-                            if !probe_doc.elements.contains_key(host_wall_id)
-                                && intervening_mutated_or_removed.contains(host_wall_id)
+                        let orig_host = *host_wall_id;
+                        if incoming_add_ids.contains(&orig_host) {
+                            if let Some(&mapped_wall) = id_remap.get(&orig_host) {
+                                *host_wall_id = mapped_wall;
+                            }
+                        } else {
+                            if batch_created_final_ids.contains(&orig_host) {
+                                return Err(TeamworkError::Core(CoreError::InvalidHostWall(
+                                    orig_host,
+                                )));
+                            }
+                            if !probe_doc.elements.contains_key(&orig_host)
+                                && intervening_mutated_or_removed.contains(&orig_host)
                             {
                                 return Err(TeamworkError::RebaseConflict(format!(
-                                    "Host wall #{} was deleted in a newer revision",
-                                    *host_wall_id
+                                    "Host wall #{orig_host} was deleted in a newer revision"
                                 )));
                             }
-                            check_owned(
-                                *host_wall_id,
-                                &self.reservations,
-                                &mut unreserved_ids,
-                                &mut auth_conflicts,
-                            );
-                        }
-                    }
-
-                    let orig_id = element.id();
-                    if probe_doc.elements.contains_key(&orig_id) {
-                        if req.base_revision < current_rev && intervening_added.contains(&orig_id) {
-                            // Disjoint concurrent allocation collision -> rebase to fresh ElementId!
-                            let new_id = probe_doc.alloc_element_id();
-                            rewrite_element_id(&mut element, new_id);
-                            id_remap.insert(orig_id, new_id);
-                        } else if !batch_created_ids.contains(&orig_id) {
-                            // Overwriting an already-existing element requires reservation & clean rebase
-                            if intervening_mutated_or_removed.contains(&orig_id) {
-                                return Err(TeamworkError::RebaseConflict(format!(
-                                    "Element #{orig_id} was modified or deleted since base_revision {}",
-                                    req.base_revision
-                                )));
+                            if self.doc.elements.contains_key(&orig_host) {
+                                check_existing_group_owned(
+                                    orig_host,
+                                    &self.doc,
+                                    &self.reservations,
+                                    &mut unreserved_ids,
+                                    &mut auth_conflicts,
+                                )?;
                             }
-                            check_owned(
-                                orig_id,
-                                &self.reservations,
-                                &mut unreserved_ids,
-                                &mut auth_conflicts,
-                            );
                         }
                     }
 
                     let final_id = element.id();
-                    batch_created_ids.insert(final_id);
+                    batch_created_orig_ids.insert(orig_id);
+                    batch_created_final_ids.insert(final_id);
                     probe_doc.apply_op(Op::AddElement {
                         element: element.clone(),
                     })?;
@@ -542,29 +1169,77 @@ impl ProjectState {
 
                 Op::UpdateElement { mut element } => {
                     let orig_id = element.id();
-                    if let Some(&mapped) = id_remap.get(&orig_id) {
-                        rewrite_element_id(&mut element, mapped);
+                    let created_in_batch = batch_created_orig_ids.contains(&orig_id);
+                    if created_in_batch {
+                        if let Some(&mapped_id) = id_remap.get(&orig_id) {
+                            rewrite_element_id(&mut element, mapped_id);
+                        }
+                    } else if batch_created_final_ids.contains(&orig_id) {
+                        return Err(TeamworkError::ElementNotFound(orig_id));
                     }
+                    normalize_element_internal_ids(&mut element);
+                    rewrite_element_story_id(&mut element, &story_remap);
+
+                    let mut host_created_in_batch = false;
                     if let BimElement::Opening { host_wall_id, .. } = &mut element {
-                        if let Some(&mapped_wall) = id_remap.get(host_wall_id) {
-                            *host_wall_id = mapped_wall;
+                        let orig_host = *host_wall_id;
+                        if incoming_add_ids.contains(&orig_host) {
+                            host_created_in_batch = true;
+                            if let Some(&mapped_wall) = id_remap.get(&orig_host) {
+                                *host_wall_id = mapped_wall;
+                            }
+                        } else if batch_created_final_ids.contains(&orig_host) {
+                            return Err(TeamworkError::Core(CoreError::InvalidHostWall(orig_host)));
                         }
                     }
 
                     let target_id = element.id();
-                    if !batch_created_ids.contains(&target_id) {
-                        if intervening_mutated_or_removed.contains(&target_id) {
+                    if !created_in_batch {
+                        if intervening_mutated_or_removed.contains(&target_id)
+                            || intervening_added.contains(&target_id)
+                        {
                             return Err(TeamworkError::RebaseConflict(format!(
                                 "Element #{target_id} was modified or deleted since base_revision {}",
                                 req.base_revision
                             )));
                         }
-                        check_owned(
+                        if !probe_doc.elements.contains_key(&target_id) {
+                            return Err(TeamworkError::ElementNotFound(target_id));
+                        }
+                        // Validate ownership of target AND its existing host-wall group
+                        check_existing_group_owned(
                             target_id,
+                            &self.doc,
                             &self.reservations,
                             &mut unreserved_ids,
                             &mut auth_conflicts,
-                        );
+                        )?;
+                    }
+
+                    // If updating/rehosting an Opening, ALSO validate ownership of the proposed host wall group!
+                    if let BimElement::Opening {
+                        host_wall_id: new_host_id,
+                        ..
+                    } = &element
+                    {
+                        if !host_created_in_batch {
+                            if !probe_doc.elements.contains_key(new_host_id)
+                                && intervening_mutated_or_removed.contains(new_host_id)
+                            {
+                                return Err(TeamworkError::RebaseConflict(format!(
+                                    "Host wall #{new_host_id} was deleted in a newer revision"
+                                )));
+                            }
+                            if self.doc.elements.contains_key(new_host_id) {
+                                check_existing_group_owned(
+                                    *new_host_id,
+                                    &self.doc,
+                                    &self.reservations,
+                                    &mut unreserved_ids,
+                                    &mut auth_conflicts,
+                                )?;
+                            }
+                        }
                     }
 
                     probe_doc.apply_op(Op::UpdateElement {
@@ -574,32 +1249,46 @@ impl ProjectState {
                 }
 
                 Op::RemoveElement { id: orig_id } => {
-                    let target_id = id_remap.get(&orig_id).copied().unwrap_or(orig_id);
-                    if !batch_created_ids.contains(&target_id) {
-                        if intervening_mutated_or_removed.contains(&target_id) {
+                    let created_in_batch = batch_created_orig_ids.contains(&orig_id);
+                    let target_id = if created_in_batch {
+                        id_remap.get(&orig_id).copied().unwrap_or(orig_id)
+                    } else if batch_created_final_ids.contains(&orig_id) {
+                        return Err(TeamworkError::ElementNotFound(orig_id));
+                    } else {
+                        orig_id
+                    };
+                    if !created_in_batch {
+                        if intervening_mutated_or_removed.contains(&target_id)
+                            || intervening_added.contains(&target_id)
+                        {
                             return Err(TeamworkError::RebaseConflict(format!(
                                 "Element #{target_id} was modified or deleted since base_revision {}",
                                 req.base_revision
                             )));
                         }
-                        check_owned(
+                        if !probe_doc.elements.contains_key(&target_id) {
+                            return Err(TeamworkError::ElementNotFound(target_id));
+                        }
+                        check_existing_group_owned(
                             target_id,
+                            &self.doc,
                             &self.reservations,
                             &mut unreserved_ids,
                             &mut auth_conflicts,
-                        );
-                        // Ensure any openings hosted on a removed wall are not locked by another user
+                        )?;
+                        // Also check any openings hosted on `target_id` in `probe_doc`
                         for (&oid, oel) in &probe_doc.elements {
                             if matches!(
                                 oel,
                                 BimElement::Opening { host_wall_id, .. } if *host_wall_id == target_id
-                            ) && !batch_created_ids.contains(&oid)
+                            ) && !batch_created_final_ids.contains(&oid)
                             {
-                                if let Some(owner) = self.reservations.get(&oid) {
-                                    if owner != &user {
-                                        auth_conflicts.insert(oid, owner.clone());
-                                    }
-                                }
+                                check_owned(
+                                    oid,
+                                    &self.reservations,
+                                    &mut unreserved_ids,
+                                    &mut auth_conflicts,
+                                );
                             }
                         }
                     }
@@ -638,8 +1327,8 @@ impl ProjectState {
             });
         }
 
-        // Apply all rebased ops as a single atomic transaction on a clean clone so `revision` increments by +1
-        let mut committed_doc = self.doc.clone();
+        // 4. Apply all rebased ops as a single atomic transaction on a clean clone and validate final host graph.
+        let mut staged_doc = self.doc.clone();
         let batch_op = if rebased_ops.len() == 1 {
             rebased_ops[0].clone()
         } else {
@@ -647,33 +1336,23 @@ impl ProjectState {
                 ops: rebased_ops.clone(),
             }
         };
-        let delta_report = committed_doc.apply_op(batch_op)?;
+        let delta_report = staged_doc.apply_op(batch_op)?;
+        validate_document_graph(&staged_doc)?;
         let rebased = req.base_revision < current_rev;
 
-        // Clean up reservations for removed elements & maintain wall/opening group lock invariant
+        // 5. Rebuild reservations preserving indivisible wall + hosted-opening groups.
         let mut next_reservations = self.reservations.clone();
         for rid in &delta_report.removed_ids {
             next_reservations.remove(rid);
         }
+        next_reservations.retain(|eid, _| staged_doc.elements.contains_key(eid));
         if req.release_after_send {
             next_reservations.retain(|_, owner| owner != &user);
-        } else {
-            for &aid in &delta_report.added_ids {
-                if let Some(BimElement::Opening { host_wall_id, .. }) =
-                    committed_doc.elements.get(&aid)
-                {
-                    if next_reservations
-                        .get(host_wall_id)
-                        .is_some_and(|o| o == &user)
-                    {
-                        next_reservations.insert(aid, user.clone());
-                    }
-                }
-            }
         }
+        normalize_wall_opening_reservations(&staged_doc, &mut next_reservations)?;
 
         let entry = ChangeLogEntry {
-            revision: committed_doc.revision,
+            revision: staged_doc.revision,
             base_revision: req.base_revision,
             rebased,
             user: user.clone(),
@@ -682,13 +1361,21 @@ impl ProjectState {
             delta_report: delta_report.clone(),
         };
 
-        // Persist changelog first, then commit in-memory + atomic snapshot & reservations
-        self.append_changelog_disk(&entry)?;
+        // 6. Persist durably with a single commit point BEFORE mutating `self.*` in memory.
+        let (next_gen, committed_doc) = Self::commit_durable_state(
+            &self.dir,
+            &self.project_id,
+            self.generation,
+            staged_doc,
+            &next_reservations,
+            Some(&entry),
+        )?;
+
+        self.generation = next_gen;
         self.active_users.insert(user);
         self.reservations = next_reservations;
         self.doc = committed_doc;
         self.changelog.push(entry);
-        self.persist_snapshot_and_reservations()?;
 
         Ok(SendResponse {
             project_id: self.project_id.clone(),
@@ -697,6 +1384,7 @@ impl ProjectState {
             rebased,
             delta_report,
             reservations: self.reservations.clone(),
+            id_remap,
         })
     }
 
@@ -726,6 +1414,7 @@ impl ProjectState {
 /// Multi-project thread-safe Teamwork repository backed by `<data_dir>/<project_id>/`.
 pub struct TeamworkStore {
     data_dir: PathBuf,
+    /// Keyed by canonical ASCII-lowercased project key to prevent case-insensitive FS collisions.
     projects: RwLock<BTreeMap<String, Mutex<ProjectState>>>,
     next_seq: AtomicU64,
 }
@@ -754,13 +1443,19 @@ impl TeamworkStore {
             if dir_name.starts_with('.') {
                 continue;
             }
-            if let Some(num_str) = dir_name.strip_prefix("proj-") {
+            let canonical_key = canonical_project_key(&dir_name);
+            if let Some(num_str) = canonical_key.strip_prefix("proj-") {
                 if let Ok(n) = num_str.parse::<u64>() {
                     max_seq = max_seq.max(n);
                 }
             }
             if let Some(proj) = ProjectState::load_from_project_dir(dir_name.clone(), path)? {
-                map.insert(dir_name, Mutex::new(proj));
+                if map.contains_key(&canonical_key) {
+                    return Err(TeamworkError::BadRequest(format!(
+                        "case-colliding project directories for '{dir_name}'"
+                    )));
+                }
+                map.insert(canonical_key, Mutex::new(proj));
             }
         }
 
@@ -782,55 +1477,103 @@ impl TeamworkStore {
             .len()
     }
 
+    fn has_case_insensitive_disk_collision(&self, canonical_key: &str) -> std::io::Result<bool> {
+        for entry_res in fs::read_dir(&self.data_dir)? {
+            let entry = entry_res?;
+            if let Some(name) = entry.file_name().to_str() {
+                if canonical_project_key(name) == canonical_key {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn publish_project(
         &self,
         requested_id: Option<String>,
         mut doc: Document,
     ) -> Result<PublishProjectResponse, TeamworkError> {
+        validate_document_graph(&doc)?;
+        fs::create_dir_all(&self.data_dir)?;
         let mut projects = self.projects.write().unwrap_or_else(|e| e.into_inner());
-        let project_id = match requested_id {
+
+        let (project_id, canonical_key, dir) = match requested_id {
             Some(raw) if !raw.trim().is_empty() => {
                 let slug = validate_project_slug(&raw)?;
-                if projects.contains_key(&slug) {
+                let key = canonical_project_key(&slug);
+                if projects.contains_key(&key) || self.has_case_insensitive_disk_collision(&key)? {
                     return Err(TeamworkError::BadRequest(format!(
                         "project_id '{slug}' already exists"
                     )));
                 }
-                slug
+                let target_dir = self.data_dir.join(&slug);
+                match fs::create_dir(&target_dir) {
+                    Ok(()) => (slug, key, target_dir),
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                        return Err(TeamworkError::BadRequest(format!(
+                            "project_id '{slug}' already exists"
+                        )));
+                    }
+                    Err(err) => return Err(TeamworkError::Io(err)),
+                }
             }
             _ => loop {
                 let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
                 let candidate = format!("proj-{seq}");
-                if !projects.contains_key(&candidate) {
-                    break candidate;
+                let key = canonical_project_key(&candidate);
+                if projects.contains_key(&key) || self.has_case_insensitive_disk_collision(&key)? {
+                    continue;
+                }
+                let target_dir = self.data_dir.join(&candidate);
+                match fs::create_dir(&target_dir) {
+                    Ok(()) => break (candidate, key, target_dir),
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(TeamworkError::Io(err)),
                 }
             },
         };
 
-        let dir = self.data_dir.join(&project_id);
         let mut reservations = doc.reservations.clone();
         reservations.retain(|eid, _| doc.elements.contains_key(eid));
+        if let Err(err) = normalize_wall_opening_reservations(&doc, &mut reservations) {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(err);
+        }
         doc.reservations = reservations.clone();
         doc.teamwork_project_id = Some(project_id.clone());
 
-        let mut state = ProjectState {
+        let (generation, committed_doc) = match ProjectState::commit_durable_state(
+            &dir,
+            &project_id,
+            0,
+            doc,
+            &reservations,
+            None,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(err);
+            }
+        };
+
+        let state = ProjectState {
             project_id: project_id.clone(),
             dir,
-            doc,
+            generation,
+            doc: committed_doc,
             reservations,
             changelog: Vec::new(),
             active_users: BTreeSet::new(),
         };
-        // Create empty changelog.jsonl alongside snapshot.mrarch.json and reservations.json
-        state.persist_snapshot_and_reservations()?;
-        write_atomic_bytes(&state.changelog_path(), b"")?;
 
         let resp = PublishProjectResponse {
             project_id: project_id.clone(),
             project_name: state.doc.metadata.project_name.clone(),
             revision: state.doc.revision,
         };
-        projects.insert(project_id, Mutex::new(state));
+        projects.insert(canonical_key, Mutex::new(state));
         Ok(resp)
     }
 
@@ -843,9 +1586,10 @@ impl TeamworkStore {
     }
 
     pub fn join(&self, project_id: &str, user: &str) -> Result<JoinResponse, TeamworkError> {
+        let key = canonical_project_key(project_id);
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let mutex = projects
-            .get(project_id)
+            .get(&key)
             .ok_or_else(|| TeamworkError::ProjectNotFound(project_id.to_string()))?;
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.handle_join(user)
@@ -856,9 +1600,10 @@ impl TeamworkStore {
         project_id: &str,
         req: ReserveRequest,
     ) -> Result<ReserveResponse, TeamworkError> {
+        let key = canonical_project_key(project_id);
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let mutex = projects
-            .get(project_id)
+            .get(&key)
             .ok_or_else(|| TeamworkError::ProjectNotFound(project_id.to_string()))?;
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.handle_reserve(req)
@@ -869,18 +1614,20 @@ impl TeamworkStore {
         project_id: &str,
         req: ReleaseRequest,
     ) -> Result<ReleaseResponse, TeamworkError> {
+        let key = canonical_project_key(project_id);
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let mutex = projects
-            .get(project_id)
+            .get(&key)
             .ok_or_else(|| TeamworkError::ProjectNotFound(project_id.to_string()))?;
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.handle_release(req)
     }
 
     pub fn send(&self, project_id: &str, req: SendRequest) -> Result<SendResponse, TeamworkError> {
+        let key = canonical_project_key(project_id);
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let mutex = projects
-            .get(project_id)
+            .get(&key)
             .ok_or_else(|| TeamworkError::ProjectNotFound(project_id.to_string()))?;
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.handle_send(req)
@@ -891,18 +1638,20 @@ impl TeamworkStore {
         project_id: &str,
         since_rev: u64,
     ) -> Result<ReceiveResponse, TeamworkError> {
+        let key = canonical_project_key(project_id);
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let mutex = projects
-            .get(project_id)
+            .get(&key)
             .ok_or_else(|| TeamworkError::ProjectNotFound(project_id.to_string()))?;
         let state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.handle_receive(since_rev))
     }
 
     pub fn snapshot(&self, project_id: &str) -> Result<Document, TeamworkError> {
+        let key = canonical_project_key(project_id);
         let projects = self.projects.read().unwrap_or_else(|e| e.into_inner());
         let mutex = projects
-            .get(project_id)
+            .get(&key)
             .ok_or_else(|| TeamworkError::ProjectNotFound(project_id.to_string()))?;
         let state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         Ok(state.snapshot())

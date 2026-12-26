@@ -1,7 +1,9 @@
 //! Synchronous pure-Rust HTTP/1.1 JSON [`TeamworkClient`] over `std::net::TcpStream`
 //! with configurable timeouts and full `Content-Length` / `Transfer-Encoding: chunked` support.
 
-use crate::http::{percent_encode_segment, read_http_response, HttpResponse};
+use crate::http::{
+    percent_encode_segment, read_http_response_with_deadline, DeadlineStream, HttpResponse,
+};
 use crate::protocol::{
     ErrorPayload, HealthResponse, JoinRequest, JoinResponse, ListProjectsResponse, ProjectSummary,
     PublishProjectRequest, PublishProjectResponse, ReceiveResponse, ReleaseRequest,
@@ -12,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct TeamworkClient {
@@ -21,9 +23,69 @@ pub struct TeamworkClient {
     timeout: Duration,
 }
 
+fn normalize_host_authority(authority: String) -> Result<String, TeamworkError> {
+    if authority.is_empty() {
+        return Err(TeamworkError::BadRequest("empty server authority".into()));
+    }
+    if authority.starts_with('[') {
+        if let Some(inner) = authority.strip_suffix(']') {
+            if inner.len() <= 1 {
+                return Err(TeamworkError::BadRequest("empty IPv6 authority".into()));
+            }
+            return Ok(format!("{authority}:80"));
+        }
+        if let Some((ipv6_part, port_part)) = authority.rsplit_once("]:") {
+            if ipv6_part.len() <= 1 || port_part.is_empty() || port_part.parse::<u16>().is_err() {
+                return Err(TeamworkError::BadRequest(format!(
+                    "invalid IPv6 authority '{authority}'"
+                )));
+            }
+            return Ok(authority);
+        }
+        return Err(TeamworkError::BadRequest(format!(
+            "malformed bracketed IPv6 authority '{authority}'"
+        )));
+    }
+
+    if let Some((host_part, port_part)) = authority.rsplit_once(':') {
+        if host_part.is_empty()
+            || host_part.contains(':')
+            || port_part.is_empty()
+            || port_part.parse::<u16>().is_err()
+        {
+            return Err(TeamworkError::BadRequest(format!(
+                "invalid authority '{authority}'"
+            )));
+        }
+        Ok(authority)
+    } else {
+        Ok(format!("{authority}:80"))
+    }
+}
+
+fn unwrap_project_not_found_id(msg: &str) -> String {
+    msg.strip_prefix("Project '")
+        .and_then(|s| s.strip_suffix("' not found"))
+        .unwrap_or(msg)
+        .to_string()
+}
+
+fn extract_element_not_found_id(msg: &str) -> Option<ElementId> {
+    let (_, after_hash) = msg.split_once('#')?;
+    let digits: String = after_hash
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<ElementId>().ok()
+    }
+}
+
 impl TeamworkClient {
-    /// Creates a synchronous HTTP/1.1 client targeting `base_url` (e.g., `"http://127.0.0.1:7878"`
-    /// or `"127.0.0.1:7878"`).
+    /// Creates a synchronous HTTP/1.1 client targeting `base_url` (e.g., `"http://127.0.0.1:7878"`,
+    /// `"http://localhost:7878"`, or `"http://[::1]"`).
     pub fn new(base_url: impl Into<String>) -> Result<Self, TeamworkError> {
         let raw = base_url.into();
         let trimmed = raw.trim().trim_end_matches('/');
@@ -42,15 +104,7 @@ impl TeamworkClient {
             None => (without_scheme.to_string(), String::new()),
         };
 
-        if authority.is_empty() {
-            return Err(TeamworkError::BadRequest("empty server authority".into()));
-        }
-
-        let host_authority = if authority.contains(':') || authority.ends_with(']') {
-            authority
-        } else {
-            format!("{authority}:80")
-        };
+        let host_authority = normalize_host_authority(authority)?;
 
         Ok(Self {
             host_authority,
@@ -76,15 +130,61 @@ impl TeamworkClient {
         self.timeout
     }
 
-    fn connect(&self) -> Result<TcpStream, TeamworkError> {
-        let mut addrs = self.host_authority.to_socket_addrs()?;
-        let first = addrs.next().ok_or_else(|| {
-            TeamworkError::Protocol(format!("could not resolve '{}'", self.host_authority))
-        })?;
-        let stream = TcpStream::connect_timeout(&first, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        Ok(stream)
+    pub fn host_authority(&self) -> &str {
+        &self.host_authority
+    }
+
+    fn connect_with_deadline(&self, deadline: Instant) -> Result<TcpStream, TeamworkError> {
+        let addrs: Vec<SocketAddr> = self.host_authority.to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(TeamworkError::Protocol(format!(
+                "could not resolve '{}'",
+                self.host_authority
+            )));
+        }
+
+        let total = addrs.len();
+        let mut last_err: Option<std::io::Error> = None;
+
+        for (idx, addr) in addrs.into_iter().enumerate() {
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                break;
+            };
+            let rem_addrs = (total - idx) as u32;
+            let attempt_timeout = if rem_addrs > 1 {
+                (remaining / rem_addrs)
+                    .max(Duration::from_millis(25))
+                    .min(remaining)
+            } else {
+                remaining
+            };
+
+            match TcpStream::connect_timeout(&addr, attempt_timeout) {
+                Ok(stream) => {
+                    stream.set_nonblocking(false)?;
+                    let post_rem = deadline
+                        .checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::from_millis(1))
+                        .max(Duration::from_millis(1));
+                    stream.set_read_timeout(Some(post_rem))?;
+                    stream.set_write_timeout(Some(post_rem))?;
+                    return Ok(stream);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(TeamworkError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out connecting to '{}'", self.host_authority),
+            )
+        })))
     }
 
     fn request_raw(
@@ -93,7 +193,8 @@ impl TeamworkClient {
         path_and_query: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, TeamworkError> {
-        let mut stream = self.connect()?;
+        let deadline = Instant::now() + self.timeout.max(Duration::from_millis(1));
+        let mut stream = self.connect_with_deadline(deadline)?;
         let full_target = format!("{}{}", self.base_prefix, path_and_query);
         let payload = body.unwrap_or(&[]);
 
@@ -118,13 +219,16 @@ impl TeamworkClient {
             )
         };
 
-        stream.write_all(req_head.as_bytes())?;
-        if !payload.is_empty() {
-            stream.write_all(payload)?;
+        {
+            let mut ds = DeadlineStream::new(&mut stream, deadline);
+            ds.write_all(req_head.as_bytes())?;
+            if !payload.is_empty() {
+                ds.write_all(payload)?;
+            }
+            ds.flush()?;
         }
-        stream.flush()?;
 
-        read_http_response(&mut stream)
+        read_http_response_with_deadline(&mut stream, deadline)
     }
 
     fn decode_response<T: DeserializeOwned>(&self, resp: HttpResponse) -> Result<T, TeamworkError> {
@@ -134,8 +238,16 @@ impl TeamworkClient {
 
         if let Ok(err_payload) = serde_json::from_slice::<ErrorPayload>(&resp.body) {
             return Err(match err_payload.code.as_str() {
-                "project_not_found" => TeamworkError::ProjectNotFound(err_payload.message),
-                "element_not_found" => TeamworkError::BadRequest(err_payload.message),
+                "project_not_found" => TeamworkError::ProjectNotFound(unwrap_project_not_found_id(
+                    &err_payload.message,
+                )),
+                "element_not_found" => match extract_element_not_found_id(&err_payload.message) {
+                    Some(eid) => TeamworkError::ElementNotFound(eid),
+                    None => TeamworkError::HttpStatus {
+                        status: resp.status,
+                        message: err_payload.message,
+                    },
+                },
                 "bad_request" | "invalid_json" => TeamworkError::BadRequest(err_payload.message),
                 "reservation_conflict" => TeamworkError::ReservationConflict {
                     message: err_payload.message,

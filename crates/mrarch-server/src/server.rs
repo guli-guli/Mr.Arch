@@ -1,7 +1,9 @@
 //! Multi-threaded HTTP/1.1 Teamwork server handle (`TeamworkServer::bind`) with
-//! instant wake-up graceful `.shutdown()`.
+//! bounded worker concurrency, overall request deadlines, and deadlock-free `.shutdown()` / `.wait()`.
 
-use crate::http::{percent_decode, read_http_request, write_http_response, HttpRequest};
+use crate::http::{
+    percent_decode, read_http_request_with_deadline, write_http_response_with_deadline, HttpRequest,
+};
 use crate::protocol::{
     ErrorPayload, HealthResponse, JoinRequest, ListProjectsResponse, PublishProjectRequest,
     ReleaseRequest, ReserveRequest, SendRequest, TeamworkError,
@@ -11,18 +13,89 @@ use mrarch_core::Document;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 64;
+const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const WORKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ServerLifecycle {
+    shutting_down: bool,
+    stopped: bool,
+    active_workers: usize,
+    peak_workers: usize,
+}
+
+struct AcceptExitGuard {
+    lifecycle: Arc<(Mutex<ServerLifecycle>, Condvar)>,
+}
+
+impl Drop for AcceptExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.lifecycle;
+        let mut lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+        lc.stopped = true;
+        cvar.notify_all();
+    }
+}
+
+struct WorkerPermit {
+    lifecycle: Arc<(Mutex<ServerLifecycle>, Condvar)>,
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.lifecycle;
+        let mut lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+        lc.active_workers = lc.active_workers.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+fn try_acquire_worker_permit(
+    lifecycle: &Arc<(Mutex<ServerLifecycle>, Condvar)>,
+    shutdown_flag: &AtomicBool,
+    max_workers: usize,
+    wait_budget: Duration,
+) -> Option<WorkerPermit> {
+    let cap = max_workers.max(1);
+    let deadline = Instant::now() + wait_budget;
+    let (lock, cvar) = &**lifecycle;
+    let mut lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if lc.shutting_down || shutdown_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        if lc.active_workers < cap {
+            lc.active_workers += 1;
+            lc.peak_workers = lc.peak_workers.max(lc.active_workers);
+            return Some(WorkerPermit {
+                lifecycle: Arc::clone(lifecycle),
+            });
+        }
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        let (next_lc, _) = cvar
+            .wait_timeout(lc, rem)
+            .unwrap_or_else(|e| e.into_inner());
+        lc = next_lc;
+    }
+}
 
 /// Running multi-threaded Teamwork BIM HTTP/1.1 server handle.
 pub struct TeamworkServer {
     addr: SocketAddr,
     store: Arc<TeamworkStore>,
     shutdown_flag: Arc<AtomicBool>,
+    lifecycle: Arc<(Mutex<ServerLifecycle>, Condvar)>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -33,17 +106,47 @@ impl TeamworkServer {
         addr: impl ToSocketAddrs,
         data_dir: impl Into<PathBuf>,
     ) -> Result<Self, TeamworkError> {
+        Self::bind_with_options(
+            addr,
+            data_dir,
+            DEFAULT_MAX_CONCURRENT_WORKERS,
+            DEFAULT_REQUEST_DEADLINE,
+        )
+    }
+
+    pub(crate) fn bind_with_options(
+        addr: impl ToSocketAddrs,
+        data_dir: impl Into<PathBuf>,
+        max_workers: usize,
+        request_deadline: Duration,
+    ) -> Result<Self, TeamworkError> {
         let store = Arc::new(TeamworkStore::open(data_dir)?);
         let listener = TcpListener::bind(addr)?;
+        listener.set_nonblocking(true)?;
         let bound_addr = listener.local_addr()?;
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let lifecycle = Arc::new((
+            Mutex::new(ServerLifecycle {
+                shutting_down: false,
+                stopped: false,
+                active_workers: 0,
+                peak_workers: 0,
+            }),
+            Condvar::new(),
+        ));
 
         let store_bg = Arc::clone(&store);
         let flag_bg = Arc::clone(&shutdown_flag);
+        let lifecycle_bg = Arc::clone(&lifecycle);
+        let max_workers = max_workers.max(1);
+        let req_timeout = request_deadline.max(Duration::from_millis(10));
 
         let accept_handle = thread::Builder::new()
             .name(format!("mrarch-server-{bound_addr}"))
             .spawn(move || {
+                let _exit_guard = AcceptExitGuard {
+                    lifecycle: Arc::clone(&lifecycle_bg),
+                };
                 let mut workers: Vec<JoinHandle<()>> = Vec::new();
                 while !flag_bg.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -51,24 +154,70 @@ impl TeamworkServer {
                             if flag_bg.load(Ordering::Acquire) {
                                 break;
                             }
-                            // Prune completed worker handles
+                            // Reset blocking mode explicitly (macOS/BSD inherit O_NONBLOCK from listener).
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
                             workers.retain(|h| !h.is_finished());
+
+                            let Some(permit) = try_acquire_worker_permit(
+                                &lifecycle_bg,
+                                &flag_bg,
+                                max_workers,
+                                WORKER_ACQUIRE_TIMEOUT,
+                            ) else {
+                                if flag_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                let _ = write_http_response_with_deadline(
+                                    &mut stream,
+                                    deadline,
+                                    503,
+                                    "Service Unavailable",
+                                    br#"{"code":"server_busy","message":"Server worker concurrency limit reached"}"#,
+                                );
+                                continue;
+                            };
+
                             let st = Arc::clone(&store_bg);
-                            if let Ok(worker) = thread::Builder::new()
+                            match thread::Builder::new()
                                 .name("mrarch-http-worker".into())
                                 .spawn(move || {
-                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                                    handle_connection(&mut stream, &st);
+                                    let _permit = permit;
+                                    let deadline = Instant::now() + req_timeout;
+                                    if stream.set_read_timeout(Some(req_timeout)).is_err()
+                                        || stream.set_write_timeout(Some(req_timeout)).is_err()
+                                    {
+                                        return;
+                                    }
+                                    handle_connection(&mut stream, &st, deadline);
                                 })
                             {
-                                workers.push(worker);
+                                Ok(worker) => workers.push(worker),
+                                Err(_) => {
+                                    // `permit` dropped automatically if thread spawn failed.
+                                }
                             }
+                        }
+                        Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                            let (lock, cvar) = &*lifecycle_bg;
+                            let lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if lc.shutting_down || flag_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = cvar.wait_timeout(lc, ACCEPT_POLL_INTERVAL);
                         }
                         Err(_) => {
                             if flag_bg.load(Ordering::Acquire) {
                                 break;
                             }
+                            let (lock, cvar) = &*lifecycle_bg;
+                            let lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if lc.shutting_down || flag_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = cvar.wait_timeout(lc, ACCEPT_POLL_INTERVAL);
                         }
                     }
                 }
@@ -81,6 +230,7 @@ impl TeamworkServer {
             addr: bound_addr,
             store,
             shutdown_flag,
+            lifecycle,
             accept_thread: Mutex::new(Some(accept_handle)),
         })
     }
@@ -100,34 +250,80 @@ impl TeamworkServer {
         self.store.data_dir()
     }
 
-    /// Gracefully stops accepting new connections and waits for all in-flight HTTP
-    /// worker threads to finish flushing atomic disk persistence.
-    pub fn shutdown(&self) {
+    #[cfg(test)]
+    pub(crate) fn peak_workers(&self) -> usize {
+        self.lifecycle
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peak_workers
+    }
+
+    fn signal_and_wake(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        let mut guard = self.accept_thread.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = guard.take() {
-            // Wake blocking `listener.accept()` immediately via a loopback poke
-            let wake_ip = match self.addr.ip() {
-                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-                other => other,
-            };
-            let wake_addr = SocketAddr::new(wake_ip, self.addr.port());
-            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(100));
-            let _ = handle.join();
+        {
+            let (lock, cvar) = &*self.lifecycle;
+            let mut lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+            lc.shutting_down = true;
+            cvar.notify_all();
+        }
+        // Best-effort loopback poke independent of join-handle ownership.
+        let port = self.addr.port();
+        match self.addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => {
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    Duration::from_millis(25),
+                );
+            }
+            IpAddr::V6(ip) if ip.is_unspecified() => {
+                if TcpStream::connect_timeout(
+                    &SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+                    Duration::from_millis(25),
+                )
+                .is_err()
+                {
+                    let _ = TcpStream::connect_timeout(
+                        &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                        Duration::from_millis(25),
+                    );
+                }
+            }
+            other => {
+                let _ = TcpStream::connect_timeout(
+                    &SocketAddr::new(other, port),
+                    Duration::from_millis(25),
+                );
+            }
         }
     }
 
-    /// Blocks until the server accept thread exits (used by standalone CLI `mrarch-server`).
-    pub fn wait(&self) {
+    fn wait_for_stop(&self) {
+        let (lock, cvar) = &*self.lifecycle;
+        let mut lc = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !lc.stopped {
+            lc = cvar.wait(lc).unwrap_or_else(|e| e.into_inner());
+        }
         let handle_opt = self
             .accept_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(h) = handle_opt {
-            let _ = h.join();
+        if let Some(handle) = handle_opt {
+            let _ = handle.join();
         }
+    }
+
+    /// Gracefully stops accepting new connections and waits for all in-flight HTTP
+    /// worker threads to finish flushing atomic disk persistence.
+    pub fn shutdown(&self) {
+        self.signal_and_wake();
+        self.wait_for_stop();
+    }
+
+    /// Blocks until the server accept thread and all active workers exit.
+    pub fn wait(&self) {
+        self.wait_for_stop();
     }
 }
 
@@ -380,10 +576,20 @@ fn route_request(req: HttpRequest, store: &TeamworkStore) -> (u16, &'static str,
     )
 }
 
-fn handle_connection(stream: &mut TcpStream, store: &TeamworkStore) {
-    let (status, reason, body) = match read_http_request(stream) {
+fn handle_connection(stream: &mut TcpStream, store: &TeamworkStore, deadline: Instant) {
+    let (status, reason, body) = match read_http_request_with_deadline(stream, deadline) {
         Ok(req) => route_request(req, store),
+        Err(TeamworkError::Io(ref io_err))
+            if matches!(io_err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+        {
+            (
+                408,
+                "Request Timeout",
+                br#"{"code":"request_timeout","message":"HTTP request timed out"}"#.to_vec(),
+            )
+        }
         Err(err) => error_response(&TeamworkError::BadRequest(err.to_string())),
     };
-    let _ = write_http_response(stream, status, reason, &body);
+    let reply_deadline = deadline.max(Instant::now() + Duration::from_millis(200));
+    let _ = write_http_response_with_deadline(stream, reply_deadline, status, reason, &body);
 }

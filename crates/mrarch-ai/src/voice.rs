@@ -980,117 +980,290 @@ fn trim_leading_ws(chars: &[char]) -> &[char] {
     &chars[i..]
 }
 
-fn classify_length_role(chars: &[char], spans: &[ScannedSpan], idx: usize) -> DimRole {
-    let pre = bounded_prefix(chars, spans, idx, 10);
-    let suf = bounded_suffix(chars, spans, idx, 10);
-    let suf_trimmed = trim_leading_ws(suf);
-
-    // 1. Sill check BEFORE general height so "窗台高150毫米" never overwrites opening height
-    if chars_contains_any(pre, &["窗台", "底标高", "离地", "sill"])
-        || chars_starts_with_ci(suf_trimmed, "sill")
-        || chars_starts_with_ci(suf, "窗台")
-    {
-        return DimRole::Sill;
+fn match_leading_suffix_role(raw: &[char]) -> Option<(DimRole, usize, bool)> {
+    let mut ws = 0;
+    while ws < raw.len() && raw[ws].is_whitespace() {
+        ws += 1;
+    }
+    let s = &raw[ws..];
+    if s.is_empty() {
+        return None;
     }
 
-    // 2. Immediate post-modifier attached right after this number
-    //    (e.g., "6m long", "240mm thick", "3.3m high", "2.4米宽", "240厚")
-    if chars_starts_with_ci(suf, "挑檐")
-        || chars_starts_with_ci(suf, "出挑")
-        || chars_starts_with_ci(suf_trimmed, "overhang")
-    {
-        return DimRole::Overhang;
+    // Returns `(role, consumed_chars_in_raw, forced_left_post_modifier)`
+    let table: &[(&str, DimRole, bool)] = &[
+        ("window sill", DimRole::Sill, false),
+        ("sill", DimRole::Sill, false),
+        ("窗台", DimRole::Sill, false),
+        ("overhang", DimRole::Overhang, false),
+        ("挑檐", DimRole::Overhang, false),
+        ("出挑", DimRole::Overhang, false),
+        ("thickness", DimRole::Thickness, false),
+        ("thick", DimRole::Thickness, true),
+        ("厚", DimRole::Thickness, false),
+        ("wide", DimRole::Width, true),
+        ("width", DimRole::Width, false),
+        ("宽", DimRole::Width, false),
+        ("deep", DimRole::Depth, true),
+        ("depth", DimRole::Depth, false),
+        ("进深", DimRole::Depth, false),
+        ("深", DimRole::Depth, false),
+        ("rise", DimRole::Rise, false),
+        ("矢高", DimRole::Rise, false),
+        ("拱高", DimRole::Rise, false),
+        ("elevation", DimRole::Elevation, false),
+        ("标高", DimRole::Elevation, false),
+        ("high", DimRole::Height, true),
+        ("tall", DimRole::Height, true),
+        ("height", DimRole::Height, false),
+        ("高", DimRole::Height, false),
+        ("long", DimRole::Length, true),
+        ("length", DimRole::Length, false),
+        ("span", DimRole::Length, false),
+        ("跨度", DimRole::Length, false),
+        ("长", DimRole::Length, false),
+        ("left", DimRole::OffsetLeft, true),
+        ("right", DimRole::OffsetRight, true),
+    ];
+
+    for &(kw, role, forced_post) in table {
+        if chars_starts_with_ci(s, kw) {
+            let kw_len = kw.chars().count();
+            if kw.is_ascii() && s.get(kw_len).is_some_and(|c| c.is_ascii_alphabetic()) {
+                continue;
+            }
+            return Some((role, ws + kw_len, forced_post));
+        }
     }
-    if chars_starts_with_ci(suf, "厚") || chars_starts_with_ci(suf_trimmed, "thick") {
-        return DimRole::Thickness;
+    None
+}
+
+fn match_trailing_prefix_role(pre: &[char]) -> Option<DimRole> {
+    if pre.is_empty() {
+        return None;
     }
-    if chars_starts_with_ci(suf, "宽")
-        || chars_starts_with_ci(suf_trimmed, "wide")
-        || chars_starts_with_ci(suf_trimmed, "width")
-    {
-        return DimRole::Width;
+    // Check explicit trailing keyword closest to the upcoming number first
+    let mut end = pre.len();
+    while end > 0 && matches!(pre[end - 1], ' ' | '\t' | ':' | '=' | '：' | '为' | '是') {
+        end -= 1;
     }
-    if chars_starts_with_ci(suf, "深")
-        || chars_starts_with_ci(suf, "进深")
-        || chars_starts_with_ci(suf_trimmed, "deep")
-        || chars_starts_with_ci(suf_trimmed, "depth")
-    {
-        return DimRole::Depth;
-    }
-    if chars_starts_with_ci(suf, "矢高")
-        || chars_starts_with_ci(suf, "拱高")
-        || chars_starts_with_ci(suf_trimmed, "rise")
-    {
-        return DimRole::Rise;
-    }
-    if chars_starts_with_ci(suf, "标高") || chars_starts_with_ci(suf_trimmed, "elevation") {
-        return DimRole::Elevation;
-    }
-    if chars_starts_with_ci(suf, "高")
-        || chars_starts_with_ci(suf_trimmed, "high")
-        || chars_starts_with_ci(suf_trimmed, "tall")
-        || chars_starts_with_ci(suf_trimmed, "height")
-    {
-        return DimRole::Height;
-    }
-    if chars_starts_with_ci(suf, "长")
-        || chars_starts_with_ci(suf, "跨度")
-        || chars_starts_with_ci(suf_trimmed, "long")
-        || chars_starts_with_ci(suf_trimmed, "length")
-        || chars_starts_with_ci(suf_trimmed, "span")
-    {
-        return DimRole::Length;
-    }
-    if chars_starts_with_ci(suf_trimmed, "left") {
-        return DimRole::OffsetLeft;
-    }
-    if chars_starts_with_ci(suf_trimmed, "right") {
-        return DimRole::OffsetRight;
+    let trimmed = &pre[..end];
+
+    let exact_suffixes: &[(&[&str], DimRole)] = &[
+        (&["窗台高", "窗台", "底标高", "离地", "sill"], DimRole::Sill),
+        (
+            &["挑檐", "出挑", "悬挑", "檐", "overhang"],
+            DimRole::Overhang,
+        ),
+        (
+            &["柱距", "间距", "开间", "spacing", "bay"],
+            DimRole::Spacing,
+        ),
+        (
+            &["柱径", "直径", "截面", "diameter", "dia"],
+            DimRole::Diameter,
+        ),
+        (
+            &["板厚", "墙厚", "厚度", "厚", "thickness", "thick"],
+            DimRole::Thickness,
+        ),
+        (&["偏左", "往左", "向左"], DimRole::OffsetLeft),
+        (&["偏右", "往右", "向右"], DimRole::OffsetRight),
+        (
+            &["距左", "距起点", "离左", "from start"],
+            DimRole::OffsetFromStart,
+        ),
+        (&["宽度", "宽", "width"], DimRole::Width),
+        (&["进深", "深度", "深", "depth"], DimRole::Depth),
+        (&["矢高", "拱高", "起拱", "拱矢", "rise"], DimRole::Rise),
+        (&["标高", "檐高", "elevation"], DimRole::Elevation),
+        (
+            &["层高", "高度", "高", "上升", "height", "rising"],
+            DimRole::Height,
+        ),
+        (
+            &["跨度", "长度", "长", "length", "run", "span"],
+            DimRole::Length,
+        ),
+    ];
+
+    for &(kws, role) in exact_suffixes {
+        for &kw in kws {
+            if chars_ends_with_ci(trimmed, kw) {
+                let kw_len = kw.chars().count();
+                if kw.is_ascii()
+                    && trimmed.len() > kw_len
+                    && trimmed[trimmed.len() - kw_len - 1].is_ascii_alphabetic()
+                {
+                    continue;
+                }
+                return Some(role);
+            }
+        }
     }
 
-    // 3. Pre-modifier between previous span and this span
-    //    (e.g., "挑檐800毫米", "柱距3.6米", "柱径300毫米", "偏左1.5米", "厚200毫米", "宽1.2米")
+    // Fallback substring check within bounded pre-clause (for phrases like "窗台高度为 900mm")
+    if chars_contains_any(pre, &["窗台", "底标高", "离地", "sill"]) {
+        return Some(DimRole::Sill);
+    }
     if chars_contains_any(pre, &["挑檐", "出挑", "悬挑", "檐", "overhang"]) {
-        return DimRole::Overhang;
+        return Some(DimRole::Overhang);
     }
     if chars_contains_any(pre, &["柱距", "间距", "开间", "spacing", "bay"]) {
-        return DimRole::Spacing;
+        return Some(DimRole::Spacing);
     }
     if chars_contains_any(pre, &["柱径", "直径", "截面", "diameter", "dia"]) {
-        return DimRole::Diameter;
+        return Some(DimRole::Diameter);
     }
     if chars_contains_any(pre, &["厚", "板厚", "墙厚", "thickness"]) {
-        return DimRole::Thickness;
+        return Some(DimRole::Thickness);
     }
     if chars_contains_any(pre, &["偏左", "往左", "向左"]) {
-        return DimRole::OffsetLeft;
+        return Some(DimRole::OffsetLeft);
     }
     if chars_contains_any(pre, &["偏右", "往右", "向右"]) {
-        return DimRole::OffsetRight;
+        return Some(DimRole::OffsetRight);
     }
     if chars_contains_any(pre, &["距左", "距起点", "离左", "from start"]) {
-        return DimRole::OffsetFromStart;
+        return Some(DimRole::OffsetFromStart);
     }
-    if chars_contains_any(pre, &["宽", "width"]) {
-        return DimRole::Width;
+    if chars_contains_any(pre, &["宽"]) || chars_contains_word_ci(pre, "width") {
+        return Some(DimRole::Width);
     }
-    if chars_contains_any(pre, &["进深", "深度", "深", "depth"]) {
-        return DimRole::Depth;
+    if chars_contains_any(pre, &["进深", "深度", "深"]) || chars_contains_word_ci(pre, "depth")
+    {
+        return Some(DimRole::Depth);
     }
-    if chars_contains_any(pre, &["矢高", "拱高", "起拱", "拱矢", "rise"]) {
-        return DimRole::Rise;
+    if chars_contains_any(pre, &["矢高", "拱高", "起拱", "拱矢"])
+        || chars_contains_word_ci(pre, "rise")
+    {
+        return Some(DimRole::Rise);
     }
-    if chars_contains_any(pre, &["标高", "檐高", "elevation"]) {
-        return DimRole::Elevation;
+    if chars_contains_any(pre, &["标高", "檐高"]) || chars_contains_word_ci(pre, "elevation") {
+        return Some(DimRole::Elevation);
     }
-    if chars_contains_any(pre, &["高", "层高", "上升", "height", "rising"]) {
-        return DimRole::Height;
+    if chars_contains_any(pre, &["高", "层高", "上升"])
+        || chars_contains_any_word_ci(pre, &["height", "rising"])
+    {
+        return Some(DimRole::Height);
     }
-    if chars_contains_any(pre, &["长", "跨度", "length", "run", "span"]) {
-        return DimRole::Length;
+    if chars_contains_any(pre, &["长", "跨度"])
+        || chars_contains_any_word_ci(pre, &["length", "run", "span"])
+    {
+        return Some(DimRole::Length);
+    }
+    None
+}
+
+/// Resolves prefix and suffix dimensional roles across all `spans` simultaneously so
+/// unpunctuated sequences like `"生成跨度12米深8米矢高2米的双曲拱顶"` and
+/// `"create a vault span 12m depth 8m rise 2m"` never steal the next number's prefix as a suffix.
+fn classify_all_length_roles(chars: &[char], spans: &[ScannedSpan]) -> Vec<DimRole> {
+    let n = spans.len();
+    let mut roles = vec![DimRole::Unclassified; n];
+    if n == 0 {
+        return roles;
     }
 
-    DimRole::Unclassified
+    // Leading prefix before span 0
+    let pre0 = bounded_prefix(chars, spans, 0, 14);
+    if matches!(spans[0].value, SpanValue::LengthMm(_)) {
+        if let Some(r) = match_trailing_prefix_role(pre0) {
+            roles[0] = r;
+        }
+    }
+
+    // Interior gaps `g` between `spans[g - 1]` and `spans[g]`
+    for g in 1..n {
+        let gap_start = spans[g - 1].end;
+        let gap_end = spans[g].start;
+        let raw_gap = &chars[gap_start..gap_end];
+
+        // If separated by a clause break (comma/enumeration comma/semicolon), left and right are independent!
+        if let Some(brk_rel) = raw_gap.iter().position(|&c| is_clause_break(c)) {
+            let left_part = &raw_gap[..brk_rel];
+            let right_full = &raw_gap[brk_rel + 1..];
+            let right_part = &right_full[right_full.len().saturating_sub(14)..];
+            if roles[g - 1] == DimRole::Unclassified
+                && matches!(spans[g - 1].value, SpanValue::LengthMm(_))
+            {
+                if let Some((sr, _, _)) = match_leading_suffix_role(left_part) {
+                    roles[g - 1] = sr;
+                }
+            }
+            if matches!(spans[g].value, SpanValue::LengthMm(_)) {
+                if let Some(pr) = match_trailing_prefix_role(right_part) {
+                    roles[g] = pr;
+                }
+            }
+            continue;
+        }
+
+        let left_is_len = matches!(spans[g - 1].value, SpanValue::LengthMm(_));
+        let right_is_len = matches!(spans[g].value, SpanValue::LengthMm(_));
+        let lead_suf = match_leading_suffix_role(raw_gap);
+
+        if let Some((suf_role, consumed, forced_post)) = lead_suf {
+            let rem = &raw_gap[consumed..];
+            let rem_bounded = &rem[rem.len().saturating_sub(14)..];
+            let second_pre = match_trailing_prefix_role(rem_bounded);
+
+            if let Some(pre_role) = second_pre {
+                // Two distinct keywords in the gap (e.g. "跨度深" or " long height "): assign both!
+                if left_is_len && roles[g - 1] == DimRole::Unclassified {
+                    roles[g - 1] = suf_role;
+                }
+                if right_is_len {
+                    roles[g] = pre_role;
+                }
+            } else {
+                // Single keyword in the unpunctuated gap: resolve left-suffix vs right-prefix!
+                let explicit_eq = rem
+                    .iter()
+                    .find(|&&c| !c.is_whitespace())
+                    .is_some_and(|&c| matches!(c, ':' | '=' | '：'));
+                let attach_left = !explicit_eq
+                    && left_is_len
+                    && roles[g - 1] == DimRole::Unclassified
+                    && (forced_post || !right_is_len || !matches!(suf_role, DimRole::Sill));
+
+                if attach_left {
+                    roles[g - 1] = suf_role;
+                } else if right_is_len {
+                    if let Some(pr) =
+                        match_trailing_prefix_role(&raw_gap[raw_gap.len().saturating_sub(14)..])
+                    {
+                        roles[g] = pr;
+                    } else {
+                        roles[g] = suf_role;
+                    }
+                }
+            }
+        } else if right_is_len {
+            let bounded = &raw_gap[raw_gap.len().saturating_sub(14)..];
+            if let Some(pr) = match_trailing_prefix_role(bounded) {
+                roles[g] = pr;
+            }
+        }
+    }
+
+    // Trailing suffix after the final span `n - 1`
+    if roles[n - 1] == DimRole::Unclassified && matches!(spans[n - 1].value, SpanValue::LengthMm(_))
+    {
+        let suf_last = bounded_suffix(chars, spans, n - 1, 14);
+        if let Some((sr, _, _)) = match_leading_suffix_role(suf_last) {
+            roles[n - 1] = sr;
+        }
+    }
+
+    roles
+}
+
+fn classify_length_role(chars: &[char], spans: &[ScannedSpan], idx: usize) -> DimRole {
+    classify_all_length_roles(chars, spans)
+        .get(idx)
+        .copied()
+        .unwrap_or(DimRole::Unclassified)
 }
 
 fn find_length_pair(chars: &[char], spans: &[ScannedSpan]) -> Option<(f64, f64, usize, usize)> {
@@ -1414,14 +1587,46 @@ fn chars_starts_with_ci(haystack: &[char], needle: &str) -> bool {
         .all(|(a, b)| a.to_ascii_lowercase() == *b)
 }
 
-/// Checks if the utterance contains a suspiciously bare small number `(0, 30)` directly
-/// attached to a dimensional keyword without any unit (`"墙高 3.3"`), returning a unit
-/// clarification question instead of guessing.
+/// Checks if the utterance contains a bare number directly attached to a dimensional keyword
+/// without any unit (e.g. `"墙高 3.3"`, `"跨度35"`) or a bare multiplication pair (`"12乘8"`,
+/// `"12x8"`) on non-column-grid commands, returning a unit clarification question instead of guessing.
 fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Option<String> {
+    check_ambiguous_bare_dimension_opts(chars, spans, false)
+}
+
+fn check_ambiguous_bare_dimension_opts(
+    chars: &[char],
+    spans: &[ScannedSpan],
+    allow_bare_grid_pair: bool,
+) -> Option<String> {
     const CLASSIFIERS: &[char] = &[
         '道', '扇', '个', '部', '块', '面', '根', '座', '栋', '条', '间', '片', '圈', '对', '排',
         '组', '号', '层',
     ];
+
+    if !allow_bare_grid_pair {
+        for idx in 0..spans.len().saturating_sub(1) {
+            if is_multiply_bridge(&chars[spans[idx].end..spans[idx + 1].start]) {
+                match (spans[idx].value, spans[idx + 1].value) {
+                    (SpanValue::BareNumber(a), SpanValue::BareNumber(b)) => {
+                        return Some(format!(
+                            "尺寸 {a}×{b} 未带单位：请问是指 {a}米×{b}米（{:.0}×{:.0} 毫米）还是毫米？",
+                            a * 1000.0,
+                            b * 1000.0
+                        ));
+                    }
+                    (SpanValue::BareNumber(v), SpanValue::LengthMm(_))
+                    | (SpanValue::LengthMm(_), SpanValue::BareNumber(v)) => {
+                        return Some(format!(
+                            "数值 {v} 未带单位：请问是指 {v} 米（{:.0} 毫米）还是 {v} 毫米？",
+                            v * 1000.0
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     for (idx, sp) in spans.iter().enumerate() {
         if let SpanValue::BareNumber(v) = sp.value {
@@ -1431,7 +1636,7 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                 || (idx > 0
                     && matches!(spans[idx - 1].value, SpanValue::BareNumber(_))
                     && is_multiply_bridge(&chars[spans[idx - 1].end..sp.start]));
-            if part_of_mult_pair {
+            if allow_bare_grid_pair && part_of_mult_pair {
                 continue;
             }
 
@@ -1439,12 +1644,12 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                 continue;
             }
 
-            if v.abs() > 0.0 && v.abs() < 30.0 {
+            if v.abs() > 0.0 {
                 let mut pe = sp.start;
-                while pe > 0 && matches!(chars[pe - 1], ' ' | ':' | '=') {
+                while pe > 0 && matches!(chars[pe - 1], ' ' | ':' | '=' | '：') {
                     pe -= 1;
                 }
-                let pre = &chars[pe.saturating_sub(10)..pe];
+                let pre = &chars[pe.saturating_sub(12)..pe];
 
                 if chars_contains_any(pre, &["坡度", "pitch", "slope"]) {
                     continue;
@@ -1454,14 +1659,16 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                 while ss < chars.len() && chars[ss] == ' ' {
                     ss += 1;
                 }
-                let suf = &chars[ss..(ss + 10).min(chars.len())];
+                let suf = &chars[ss..(ss + 12).min(chars.len())];
 
                 let pre_dim = [
                     "长",
                     "宽",
                     "高",
                     "深",
+                    "进深",
                     "厚",
+                    "厚度",
                     "距",
                     "跨度",
                     "矢高",
@@ -1482,8 +1689,9 @@ fn check_ambiguous_bare_dimension(chars: &[char], spans: &[ScannedSpan]) -> Opti
                 .any(|kw| chars_ends_with_ci(pre, kw));
 
                 let suf_dim = [
-                    "长", "宽", "高", "深", "厚", "跨度", "矢高", "挑檐", "出挑", "long", "wide",
-                    "high", "tall", "deep", "span", "rise", "thick", "overhang",
+                    "长", "宽", "高", "深", "进深", "厚", "跨度", "矢高", "挑檐", "出挑", "long",
+                    "wide", "width", "high", "tall", "height", "deep", "depth", "span", "rise",
+                    "thick", "overhang",
                 ]
                 .iter()
                 .any(|kw| chars_starts_with_ci(suf, kw));
@@ -2179,16 +2387,29 @@ fn execute_voice_rect_walls(
         pair_indices = Some((i0, i1));
     }
 
+    let roles = classify_all_length_roles(chars, spans);
     for (idx, sp) in spans.iter().enumerate() {
         if pair_indices.is_some_and(|(i0, i1)| idx == i0 || idx == i1) {
             continue;
         }
         if let SpanValue::LengthMm(mm) = sp.value {
-            match classify_length_role(chars, spans, idx) {
+            match roles[idx] {
                 DimRole::Height => height_mm = mm,
                 DimRole::Thickness => thickness_mm = mm,
-                DimRole::Length | DimRole::Width if width_mm.is_none() => width_mm = Some(mm),
-                DimRole::Depth if depth_mm.is_none() => depth_mm = Some(mm),
+                DimRole::Length | DimRole::Width => {
+                    if width_mm.is_none() {
+                        width_mm = Some(mm);
+                    } else if depth_mm.is_none() {
+                        depth_mm = Some(mm);
+                    }
+                }
+                DimRole::Depth => {
+                    if depth_mm.is_none() {
+                        depth_mm = Some(mm);
+                    } else if width_mm.is_none() {
+                        width_mm = Some(mm);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2475,7 +2696,7 @@ fn execute_voice_columns(
     chars: &[char],
     spans: &[ScannedSpan],
 ) -> VoiceExecutionResult {
-    if let Some(q) = check_ambiguous_bare_dimension(chars, spans) {
+    if let Some(q) = check_ambiguous_bare_dimension_opts(chars, spans, true) {
         return VoiceExecutionResult::clarify(utterance, "column_unit_clarify", q);
     }
 
@@ -2882,6 +3103,7 @@ fn is_nurbs_vault_utterance(chars: &[char]) -> bool {
         chars,
         &[
             "双曲",
+            "筒拱",
             "拱形屋顶",
             "拱形雨棚",
             "拱顶",
@@ -2895,6 +3117,7 @@ fn is_nurbs_vault_utterance(chars: &[char]) -> bool {
             "雨棚",
             "double-curved",
             "doubly curved",
+            "barrel vault",
             "shell roof",
         ],
     ) || chars_contains_any_word_ci(
@@ -2913,11 +3136,11 @@ fn execute_voice_vault(
         return VoiceExecutionResult::clarify(utterance, "vault_unit_clarify", q);
     }
 
-    let mut span_mm = None;
-    let mut depth_mm = None;
-    let mut rise_mm = None;
-    let mut height_fallback = None;
-    let mut elev_override = None;
+    let mut span_mm: Option<f64> = None;
+    let mut depth_mm: Option<f64> = None;
+    let mut rise_mm: Option<f64> = None;
+    let mut height_fallback: Option<f64> = None;
+    let mut elev_override: Option<f64> = None;
     let mut thickness_mm = 120.0;
     let mut pair_indices = None;
 
@@ -2927,17 +3150,53 @@ fn execute_voice_vault(
         pair_indices = Some((i0, i1));
     }
 
+    let roles = classify_all_length_roles(chars, spans);
     for (idx, sp) in spans.iter().enumerate() {
         if pair_indices.is_some_and(|(i0, i1)| idx == i0 || idx == i1) {
             continue;
         }
         if let SpanValue::LengthMm(mm) = sp.value {
-            match classify_length_role(chars, spans, idx) {
-                DimRole::Rise => rise_mm = Some(mm),
+            match roles[idx] {
+                DimRole::Rise => {
+                    if let Some(prev) = rise_mm {
+                        if (prev - mm).abs() > 1e-6 {
+                            return VoiceExecutionResult::clarify(
+                                utterance,
+                                "vault_conflicting_rise",
+                                "检测到多个相互冲突的矢高数值，请只指明唯一的矢高（rise）。",
+                            );
+                        }
+                    }
+                    rise_mm = Some(mm);
+                }
                 DimRole::Elevation => elev_override = Some(mm),
                 DimRole::Thickness => thickness_mm = mm,
-                DimRole::Length | DimRole::Width if span_mm.is_none() => span_mm = Some(mm),
-                DimRole::Depth if depth_mm.is_none() => depth_mm = Some(mm),
+                DimRole::Length | DimRole::Width => {
+                    if span_mm.is_none() {
+                        span_mm = Some(mm);
+                    } else if depth_mm.is_none() {
+                        depth_mm = Some(mm);
+                    } else {
+                        return VoiceExecutionResult::clarify(
+                            utterance,
+                            "vault_conflicting_dims",
+                            "跨度与进深/宽度尺寸重复或冲突，请明确指明唯一一组跨度与进深。",
+                        );
+                    }
+                }
+                DimRole::Depth => {
+                    if depth_mm.is_none() {
+                        depth_mm = Some(mm);
+                    } else if span_mm.is_none() {
+                        span_mm = Some(mm);
+                    } else {
+                        return VoiceExecutionResult::clarify(
+                            utterance,
+                            "vault_conflicting_dims",
+                            "检测到多个相互冲突的进深数值，请明确指明唯一的跨度与进深。",
+                        );
+                    }
+                }
                 DimRole::Height => height_fallback = Some(mm),
                 DimRole::Unclassified => {
                     if span_mm.is_none() {
@@ -3853,5 +4112,89 @@ mod tests {
             "got {resp_voice}"
         );
         assert_eq!(session.doc.elements.len(), 2);
+    }
+
+    #[test]
+    fn c19_p1_7_unpunctuated_vault_roles_second_width_bare_pairs_ge30_and_barrel_vault() {
+        use crate::nurbs_geom::eval_nurbs_surface;
+
+        // 1. Unpunctuated ZH & EN prefix sequences + second Length/Width ("宽8米" / "8m wide")
+        for utterance in [
+            "生成跨度12米深8米矢高2米的双曲拱顶",
+            "create a vault span 12m depth 8m rise 2m",
+            "生成跨度12米、宽8米、矢高2米的双曲拱顶",
+            "Create a 12m long 8m wide 2m rise vaulted canopy",
+        ] {
+            let mut doc = Document::new("C19Vault");
+            let res = parse_and_execute_voice(&mut doc, utterance);
+            assert!(res.executed, "failed on '{utterance}': {res:?}");
+            match doc.elements.get(&1).unwrap() {
+                BimElement::NurbsSurface { surface, .. } => {
+                    let bb = surface.control_bbox().unwrap();
+                    assert!(
+                        (bb.size().x - 12_000.0).abs() < 1e-3,
+                        "'{utterance}' span={}, expected 12000",
+                        bb.size().x
+                    );
+                    assert!(
+                        (bb.size().y - 8_000.0).abs() < 1e-3,
+                        "'{utterance}' depth={}, expected 8000",
+                        bb.size().y
+                    );
+                    let apex = eval_nurbs_surface(surface, 0.5, 0.5);
+                    assert!(
+                        (apex.z - (3_300.0 + 2_000.0)).abs() < 1e-3,
+                        "'{utterance}' apex.z={}, expected 5300",
+                        apex.z
+                    );
+                }
+                other => panic!("expected NurbsSurface, got {other:?}"),
+            }
+        }
+
+        // 2. Barrel vault keeps constant profile along depth (side eaves stay at 3300 mm, crown at 5300 mm)
+        for barrel_cmd in [
+            "create a barrel vault span 12m depth 8m rise 2m",
+            "生成跨度12米深8米矢高2米的筒拱",
+        ] {
+            let mut bdoc = Document::new("BarrelVault");
+            let bres = parse_and_execute_voice(&mut bdoc, barrel_cmd);
+            assert!(bres.executed, "failed on '{barrel_cmd}': {bres:?}");
+            if let BimElement::NurbsSurface { surface, .. } = bdoc.elements.get(&1).unwrap() {
+                for &v in &[0.0, 0.25, 0.5, 0.75, 1.0] {
+                    assert!(
+                        (eval_nurbs_surface(surface, 0.0, v).z - 3300.0).abs() < 1e-4,
+                        "side eave lifted at v={v}"
+                    );
+                    assert!(
+                        (eval_nurbs_surface(surface, 0.5, v).z - 5300.0).abs() < 1e-4,
+                        "crown sagged at v={v}"
+                    );
+                }
+            } else {
+                panic!("expected barrel NurbsSurface");
+            }
+        }
+
+        // 3. Bare multiplication pairs ("12乘8", "12x8") and bare numbers >= 30 ("跨度35") on a non-empty doc
+        // MUST ask for unit clarification instead of silently inheriting the existing scene's bbox!
+        let mut non_empty = Document::new("NonEmptyGuard");
+        assert!(parse_and_execute_voice(&mut non_empty, "建一个10米乘6米的围合庭院墙体").executed);
+        let rev = non_empty.revision;
+
+        for ambiguous in [
+            "生成12乘8的双曲拱形屋顶",
+            "Create a 12x8 vaulted canopy",
+            "生成跨度35、深20米的双曲拱顶",
+            "create a vault span 40 depth 20m rise 2m",
+            "建一块12乘8的楼板",
+        ] {
+            let r = parse_and_execute_voice(&mut non_empty, ambiguous);
+            assert!(
+                !r.executed && r.clarification_question.is_some(),
+                "expected unit clarification on '{ambiguous}', got {r:?}"
+            );
+            assert_eq!(non_empty.revision, rev);
+        }
     }
 }

@@ -1049,3 +1049,772 @@ END-ISO-10303-21;"#;
         assert!(((end.x - start.x) - 5040.0).abs() < 1e-3);
     }
 }
+
+#[test]
+fn c10_duplicate_step_ids_missing_terminator_trailing_garbage_and_surrogates() {
+    let valid_base = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('c10.ifc','2026-10-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCCARTESIANPOINT((0.,0.,0.));
+ENDSEC;
+END-ISO-10303-21;";
+    assert!(parse_step_file(valid_base).is_ok());
+    assert!(parse_step_file(&format!("{valid_base} /* trailing comment ok */ \n")).is_ok());
+
+    // Duplicate simple entity ID
+    let dup_simple = valid_base.replace(
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));\n#1=IFCCARTESIANPOINT((100.,0.,0.));",
+    );
+    assert!(matches!(
+        parse_step_file(&dup_simple),
+        Err(IfcError::Syntax { .. })
+    ));
+
+    // Duplicate complex entity ID
+    let dup_complex = valid_base.replace(
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));",
+        "#1=IFCCARTESIANPOINT((0.,0.,0.));\n#1=(IFCNAMEDUNIT(*) IFCSIUNIT(.LENGTHUNIT.,.MILLI.,.METRE.));",
+    );
+    assert!(matches!(
+        parse_step_file(&dup_complex),
+        Err(IfcError::Syntax { .. })
+    ));
+
+    // Missing END-ISO-10303-21; or missing semicolon or trailing non-comment garbage
+    let no_term = valid_base.trim_end_matches("END-ISO-10303-21;");
+    assert!(matches!(
+        parse_step_file(no_term),
+        Err(IfcError::Syntax { .. })
+    ));
+    let no_semi = valid_base.trim_end_matches(';');
+    assert!(matches!(
+        parse_step_file(no_semi),
+        Err(IfcError::Syntax { .. })
+    ));
+    let trailing_garbage = format!("{valid_base}\nGARBAGE;");
+    assert!(matches!(
+        parse_step_file(&trailing_garbage),
+        Err(IfcError::Syntax { .. })
+    ));
+
+    // Supplementary-plane CJK surrogate pair `𠀀` (U+20000 -> D840 DC00) and rejected lone surrogate
+    let supp = encode_step_string("𠀀");
+    assert_eq!(supp, "'\\X2\\D840DC00\\X0\\'");
+    assert_eq!(decode_step_string(&supp).unwrap(), "𠀀");
+    assert!(matches!(
+        decode_step_string("'\\X2\\D840\\X0\\'"),
+        Err(IfcError::InvalidStringEscape(_))
+    ));
+}
+
+#[test]
+fn c11_slab_rel_voids_through_opening_deduplication_and_partial_recess_warning() {
+    use crate::import_ifc_step_with_report;
+
+    // 6m x 4m slab (24 m^2) with 1m x 1m through-opening via IfcRelVoidsElement -> GFA = 23 m^2
+    let slab_void_ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('slab_void.ifc','2026-10-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((1.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#6,$);
+#8=IFCPROJECT('0GScRe4L19Q82kLmN1pQrS',$,'Slab Void Test',$,$,$,$,(#7),#2);
+#9=IFCLOCALPLACEMENT($,#6);
+#10=IFCBUILDINGSTOREY('1GScRe4L19Q82kLmN1pQrS',$,'1F',$,$,#9,$,'1F',.ELEMENT.,0.);
+#11=IFCCARTESIANPOINT((0.,0.,-0.2));
+#12=IFCAXIS2PLACEMENT3D(#11,#4,#5);
+#13=IFCLOCALPLACEMENT(#9,#12);
+#14=IFCCARTESIANPOINT((0.,0.));
+#15=IFCCARTESIANPOINT((6.,0.));
+#16=IFCCARTESIANPOINT((6.,4.));
+#17=IFCCARTESIANPOINT((0.,4.));
+#18=IFCPOLYLINE((#14,#15,#16,#17,#14));
+#19=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#18);
+#20=IFCEXTRUDEDAREASOLID(#19,#6,#4,0.2);
+#21=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#20));
+#22=IFCPRODUCTDEFINITIONSHAPE($,$,(#21));
+#23=IFCSLAB('2GScRe4L19Q82kLmN1pQrS',$,'Main Slab',$,$,#13,#22,$,.FLOOR.);
+/* 1m x 1m through-opening centered at (2.5m, 1.5m), cutting [-0.25, +0.05]m */
+#30=IFCCARTESIANPOINT((2.5,1.5,-0.05));
+#31=IFCAXIS2PLACEMENT3D(#30,#4,#5);
+#32=IFCLOCALPLACEMENT(#13,#31);
+#33=IFCCARTESIANPOINT((0.,0.));
+#34=IFCDIRECTION((1.,0.));
+#35=IFCAXIS2PLACEMENT2D(#33,#34);
+#36=IFCRECTANGLEPROFILEDEF(.AREA.,$,#35,1.,1.);
+#37=IFCEXTRUDEDAREASOLID(#36,#6,#4,0.3);
+#38=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#37));
+#39=IFCPRODUCTDEFINITIONSHAPE($,$,(#38));
+#40=IFCOPENINGELEMENT('3GScRe4L19Q82kLmN1pQrS',$,'Shaft Opening',$,$,#32,#39,$,.OPENING.);
+#41=IFCRELVOIDSELEMENT('0HScRe4L19Q82kLmN1pQrS',$,$,$,#23,#40);
+/* Partial recess only 0.05m deep at top of slab -> must NOT become through-hole and must emit warning */
+#50=IFCCARTESIANPOINT((4.5,2.5,0.15));
+#51=IFCAXIS2PLACEMENT3D(#50,#4,#5);
+#52=IFCLOCALPLACEMENT(#13,#51);
+#53=IFCRECTANGLEPROFILEDEF(.AREA.,$,#35,0.8,0.8);
+#54=IFCEXTRUDEDAREASOLID(#53,#6,#4,0.05);
+#55=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#54));
+#56=IFCPRODUCTDEFINITIONSHAPE($,$,(#55));
+#57=IFCOPENINGELEMENT('1HScRe4L19Q82kLmN1pQrS',$,'Shallow Recess',$,$,#52,#56,$,.RECESS.);
+#58=IFCRELVOIDSELEMENT('2HScRe4L19Q82kLmN1pQrS',$,$,$,#23,#57);
+#60=IFCRELCONTAINEDINSPATIALSTRUCTURE('3HScRe4L19Q82kLmN1pQrS',$,$,$,(#23),#10);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+    let report = import_ifc_step_with_report(slab_void_ifc).unwrap();
+    assert!((report.document.gross_floor_area_m2() - 23.0).abs() < 1e-4);
+    assert!(report.warnings.iter().any(|w| w.contains("partial recess")));
+
+    // Duplicate hole in both IfcArbitraryProfileDefWithVoids AND IfcRelVoidsElement must not double-subtract
+    let with_dup_inner = slab_void_ifc.replace(
+        "#19=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#18);",
+        "#190=IFCCARTESIANPOINT((2.,1.));\n#191=IFCCARTESIANPOINT((3.,1.));\n#192=IFCCARTESIANPOINT((3.,2.));\n#193=IFCCARTESIANPOINT((2.,2.));\n#194=IFCPOLYLINE((#190,#191,#192,#193,#190));\n#19=IFCARBITRARYPROFILEDEFWITHVOIDS(.AREA.,$,#18,(#194));",
+    );
+    let report_dup = import_ifc_step_with_report(&with_dup_inner).unwrap();
+    assert!((report_dup.document.gross_floor_area_m2() - 23.0).abs() < 1e-4);
+}
+
+#[test]
+fn c12_mapped_item_preserves_scaling_reflection_and_inch_units() {
+    // 1. Scale = 2.0 on 1ft x 10ft mapped column -> 609.6 mm diameter, 6096.0 mm height;
+    // plus reflected (+X, -Y, +Z) mapped 1ft cube -> positive outward normals and closed solid!
+    let mapped_scaled_and_reflected = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('mapped_scale.ifc','2026-10-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#2=IFCMEASUREWITHUNIT(IFCLENGTHMEASURE(0.3048),#1);
+#3=IFCDIMENSIONALEXPONENTS(1,0,0,0,0,0,0);
+#4=IFCCONVERSIONBASEDUNIT(#3,.LENGTHUNIT.,'FOOT',#2);
+#5=IFCUNITASSIGNMENT((#4));
+#6=IFCCARTESIANPOINT((0.,0.,0.));
+#7=IFCDIRECTION((0.,0.,1.));
+#8=IFCDIRECTION((1.,0.,0.));
+#80=IFCDIRECTION((0.,-1.,0.));
+#9=IFCAXIS2PLACEMENT3D(#6,#7,#8);
+#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#9,$);
+#11=IFCPROJECT('0IScRe4L19Q82kLmN1pQrS',$,'Mapped Scale',$,$,$,$,(#10),#5);
+#12=IFCLOCALPLACEMENT($,#9);
+#13=IFCBUILDINGSTOREY('1IScRe4L19Q82kLmN1pQrS',$,'Level 1',$,$,#12,$,'Level 1',.ELEMENT.,0.);
+#20=IFCCARTESIANPOINT((10.,20.,0.));
+#21=IFCAXIS2PLACEMENT3D(#20,#7,#8);
+#22=IFCLOCALPLACEMENT(#12,#21);
+#23=IFCCARTESIANPOINT((0.,0.));
+#24=IFCDIRECTION((1.,0.));
+#25=IFCAXIS2PLACEMENT2D(#23,#24);
+#26=IFCCIRCLEPROFILEDEF(.AREA.,$,#25,0.5);
+#27=IFCEXTRUDEDAREASOLID(#26,#9,#7,10.);
+#28=IFCSHAPEREPRESENTATION(#10,'Body','SweptSolid',(#27));
+#29=IFCREPRESENTATIONMAP(#9,#28);
+#30=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#8,$,#6,2.,#7);
+#31=IFCMAPPEDITEM(#29,#30);
+#32=IFCSHAPEREPRESENTATION(#10,'Body','MappedRepresentation',(#31));
+#33=IFCPRODUCTDEFINITIONSHAPE($,$,(#32));
+#34=IFCCOLUMN('2IScRe4L19Q82kLmN1pQrS',$,'Scaled 2x Post',$,$,#22,#33,'C-2X',.COLUMN.);
+/* Reflected (+X, -Y, +Z) mapped 1ft cube via IfcPolygonalFaceSet */
+#40=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.),(0.,0.,1.),(1.,0.,1.),(1.,1.,1.),(0.,1.,1.)));
+#41=IFCINDEXEDPOLYGONALFACE((1,4,3,2));
+#42=IFCINDEXEDPOLYGONALFACE((5,6,7,8));
+#43=IFCINDEXEDPOLYGONALFACE((1,2,6,5));
+#44=IFCINDEXEDPOLYGONALFACE((3,4,8,7));
+#45=IFCINDEXEDPOLYGONALFACE((2,3,7,6));
+#46=IFCINDEXEDPOLYGONALFACE((4,1,5,8));
+#47=IFCPOLYGONALFACESET(#40,.T.,(#41,#42,#43,#44,#45,#46),$);
+#48=IFCSHAPEREPRESENTATION(#10,'Body','Tessellation',(#47));
+#49=IFCREPRESENTATIONMAP(#9,#48);
+#50=IFCCARTESIANTRANSFORMATIONOPERATOR3D(#8,#80,#6,1.,#7);
+#51=IFCMAPPEDITEM(#49,#50);
+#52=IFCSHAPEREPRESENTATION(#10,'Body','MappedRepresentation',(#51));
+#53=IFCPRODUCTDEFINITIONSHAPE($,$,(#52));
+#54=IFCBUILDINGELEMENTPROXY('3IScRe4L19Q82kLmN1pQrS',$,'Mirrored Block',$,$,#12,#53,$,.USERDEFINED.);
+#55=IFCRELCONTAINEDINSPATIALSTRUCTURE('0JScRe4L19Q82kLmN1pQrS',$,$,$,(#34,#54),#13);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+    let doc = import_ifc_step(mapped_scaled_and_reflected).unwrap();
+    let mut saw_col = false;
+    let mut saw_mirrored = false;
+    for el in doc.elements.values() {
+        match el {
+            BimElement::Column {
+                width_mm,
+                depth_mm,
+                height_mm,
+                ..
+            } => {
+                saw_col = true;
+                assert!((width_mm - 609.6).abs() < 1e-3, "got {width_mm}");
+                assert!((depth_mm - 609.6).abs() < 1e-3, "got {depth_mm}");
+                assert!((height_mm - 6096.0).abs() < 1e-3, "got {height_mm}");
+            }
+            BimElement::DirectSolid { mesh, .. } => {
+                saw_mirrored = true;
+                assert!(mesh.is_closed_solid);
+                // Top face (+Z) must still have outward normal +Z after reflection winding correction,
+                // and Y coordinates must be reflected into [-304.8, 0.0]!
+                let bb = mesh.bbox().unwrap();
+                assert!((bb.min.y - (-304.8)).abs() < 1e-2);
+                assert!(bb.max.y.abs() < 1e-2);
+                assert!(mesh.faces.iter().any(|f| f.normal.z > 0.99));
+                assert!(mesh.faces.iter().any(|f| f.normal.y < -0.99));
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_col && saw_mirrored);
+
+    // 2. Direct INCH (25.4 mm) conversion unit check
+    let inch_ifc = mapped_scaled_and_reflected
+        .replace("0.3048", "0.0254")
+        .replace("'FOOT'", "'INCH'");
+    let inch_doc = import_ifc_step(&inch_ifc).unwrap();
+    assert_eq!(inch_doc.metadata.display_unit, Unit::Inch);
+    if let Some(BimElement::Column {
+        width_mm,
+        height_mm,
+        ..
+    }) = inch_doc
+        .elements
+        .values()
+        .find(|e| matches!(e, BimElement::Column { .. }))
+    {
+        // 1 in * 2x scale = 50.8 mm; 10 in * 2x scale = 508.0 mm
+        assert!((width_mm - 50.8).abs() < 1e-3);
+        assert!((height_mm - 508.0).abs() < 1e-3);
+    } else {
+        panic!("expected inch column");
+    }
+}
+
+#[test]
+fn c13_rough_void_size_preserved_over_leaf_and_rotated_door_swing_resolved() {
+    use crate::import_ifc_step_with_report;
+
+    // Diagonal wall (3-4-5 direction: (0.8, 0.6)) on 2F (z = 3600 mm) with Right justification,
+    // 1000 x 2150 mm void filled by 900 x 2100 mm door, tested at 0 deg and 180 deg fill placement!
+    let make_door_ifc = |fill_dir_x: &str| -> String {
+        format!(
+            r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('door_void.ifc','2026-10-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((1.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#6,$);
+#8=IFCPROJECT('0KScRe4L19Q82kLmN1pQrS',$,'Door Handedness',$,$,$,$,(#7),#2);
+#9=IFCLOCALPLACEMENT($,#6);
+#10=IFCCARTESIANPOINT((0.,0.,3600.));
+#11=IFCAXIS2PLACEMENT3D(#10,#4,#5);
+#12=IFCLOCALPLACEMENT(#9,#11);
+#13=IFCBUILDINGSTOREY('1KScRe4L19Q82kLmN1pQrS',$,'2F',$,$,#12,$,'2F',.ELEMENT.,3600.);
+/* Diagonal wall from (1000, 2000) along (0.8, 0.6) for 5000 mm, Right-justified (y_center = -120) */
+#20=IFCCARTESIANPOINT((1000.,2000.,0.));
+#21=IFCDIRECTION((0.8,0.6,0.));
+#22=IFCAXIS2PLACEMENT3D(#20,#4,#21);
+#23=IFCLOCALPLACEMENT(#12,#22);
+#24=IFCCARTESIANPOINT((0.,0.));
+#25=IFCCARTESIANPOINT((5000.,0.));
+#26=IFCPOLYLINE((#24,#25));
+#27=IFCSHAPEREPRESENTATION(#7,'Axis','Curve2D',(#26));
+#28=IFCCARTESIANPOINT((2500.,-120.));
+#29=IFCDIRECTION((1.,0.));
+#30=IFCAXIS2PLACEMENT2D(#28,#29);
+#31=IFCRECTANGLEPROFILEDEF(.AREA.,$,#30,5000.,240.);
+#32=IFCEXTRUDEDAREASOLID(#31,#6,#4,3300.);
+#33=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#32));
+#34=IFCPRODUCTDEFINITIONSHAPE($,$,(#27,#33));
+#35=IFCWALL('2KScRe4L19Q82kLmN1pQrS',$,'Diag Wall',$,$,#23,#34,$,.STANDARD.);
+/* Rough void: 1000 x 2150 mm at offset 2000 mm */
+#40=IFCCARTESIANPOINT((2000.,0.,0.));
+#41=IFCAXIS2PLACEMENT3D(#40,#4,#5);
+#42=IFCLOCALPLACEMENT(#23,#41);
+#43=IFCCARTESIANPOINT((0.,-120.));
+#44=IFCAXIS2PLACEMENT2D(#43,#29);
+#45=IFCRECTANGLEPROFILEDEF(.AREA.,$,#44,1000.,260.);
+#46=IFCEXTRUDEDAREASOLID(#45,#6,#4,2150.);
+#47=IFCSHAPEREPRESENTATION(#7,'Body','SweptSolid',(#46));
+#48=IFCPRODUCTDEFINITIONSHAPE($,$,(#47));
+#49=IFCOPENINGELEMENT('3KScRe4L19Q82kLmN1pQrS',$,'Rough Void',$,$,#42,#48,$,.OPENING.);
+#50=IFCRELVOIDSELEMENT('0LScRe4L19Q82kLmN1pQrS',$,$,$,#35,#49);
+/* Door leaf: 900 x 2100 mm with configurable local X direction relative to void/wall */
+#60=IFCDIRECTION({fill_dir_x});
+#61=IFCAXIS2PLACEMENT3D(#3,#4,#60);
+#62=IFCLOCALPLACEMENT(#42,#61);
+#63=IFCDOOR('1LScRe4L19Q82kLmN1pQrS',$,'Timber Door',$,$,#62,#48,$,2100.,900.,.DOOR.,.SINGLE_SWING_LEFT.,$);
+#64=IFCRELFILLSELEMENT('2LScRe4L19Q82kLmN1pQrS',$,$,$,#49,#63);
+#65=IFCRELCONTAINEDINSPATIALSTRUCTURE('3LScRe4L19Q82kLmN1pQrS',$,$,$,(#35,#63),#13);
+ENDSEC;
+END-ISO-10303-21;"#
+        )
+    };
+
+    let rep_0 = import_ifc_step_with_report(&make_door_ifc("(1.,0.,0.)")).unwrap();
+    let rep_180 = import_ifc_step_with_report(&make_door_ifc("(-1.,0.,0.)")).unwrap();
+
+    let extract =
+        |rep: &crate::IfcImportReport| -> (WallJustification, f64, f64, bool, (f64, f64)) {
+            let mut just = WallJustification::Center;
+            let mut open_tuple = None;
+            for el in rep.document.elements.values() {
+                match el {
+                    BimElement::Wall { justification, .. } => just = *justification,
+                    BimElement::Opening {
+                        id,
+                        width_mm,
+                        height_mm,
+                        swing_positive,
+                        ..
+                    } => {
+                        let fill_dims = rep.fill_dimensions_mm[id];
+                        open_tuple = Some((*width_mm, *height_mm, *swing_positive, fill_dims));
+                    }
+                    _ => {}
+                }
+            }
+            let (w, h, sw, fd) = open_tuple.unwrap();
+            (just, w, h, sw, fd)
+        };
+
+    let (just0, w0, h0, swing0, fill0) = extract(&rep_0);
+    let (just180, w180, h180, swing180, fill180) = extract(&rep_180);
+    assert_eq!(just0, WallJustification::Right);
+    assert_eq!(just180, WallJustification::Right);
+    assert!((w0 - 1000.0).abs() < 1e-3 && (h0 - 2150.0).abs() < 1e-3);
+    assert!((w180 - 1000.0).abs() < 1e-3 && (h180 - 2150.0).abs() < 1e-3);
+    assert_eq!(fill0, (900.0, 2100.0));
+    assert_eq!(fill180, (900.0, 2100.0));
+    assert!(swing0);
+    assert!(
+        !swing180,
+        "180-degree rotated fill must flip swing_positive"
+    );
+    assert!(rep_180.warnings.iter().any(|w| w.contains("opposite side")));
+
+    // Re-exporting preserves the 1000 x 2150 mm rough void (never shrinking to 900 x 2100)
+    let reexported = export_ifc4_step(&rep_0.document, &[]);
+    let reimported = import_ifc_step(&reexported).unwrap();
+    let re_open = reimported
+        .elements
+        .values()
+        .find_map(|e| match e {
+            BimElement::Opening {
+                width_mm,
+                height_mm,
+                ..
+            } => Some((*width_mm, *height_mm)),
+            _ => None,
+        })
+        .unwrap();
+    assert!((re_open.0 - 1000.0).abs() < 1e-3);
+    assert!((re_open.1 - 2150.0).abs() < 1e-3);
+}
+
+#[test]
+fn c14_mesh_topology_validation_radian_roof_slope_stub_wall_axis_and_void_padding() {
+    use crate::import_ifc_step_with_report;
+    use mrarch_core::FacePolygon;
+
+    // 1. Export: skip internal_contact, reject sub-micron collapsed / collinear faces, and set Closed=.F. on reversed face
+    let mut box_mesh = BodyMesh::from_box(
+        1,
+        "DamagedBox",
+        ElementCategory::DirectSolid,
+        [200, 200, 200, 255],
+        Vec3d::ZERO,
+        Vec3d::new(1000.0, 1000.0, 1000.0),
+    );
+    // Reverse one face -> no longer topologically closed!
+    box_mesh.faces[0].outer_loop.reverse();
+    // Add an internal_contact face and a sub-micron degenerate face (0,0),(0.0004,0),(0,1) -> both skipped!
+    box_mesh.faces.push(FacePolygon {
+        id: 99,
+        outer_loop: vec![
+            Vec3d::new(0.0, 0.0, 500.0),
+            Vec3d::new(1000.0, 0.0, 500.0),
+            Vec3d::new(1000.0, 1000.0, 500.0),
+        ],
+        holes: Vec::new(),
+        normal: Vec3d::Z,
+        category: ElementCategory::DirectSolid,
+        internal_contact: true,
+    });
+    box_mesh.faces.push(FacePolygon {
+        id: 100,
+        outer_loop: vec![
+            Vec3d::new(0.0, 0.0, 0.0),
+            Vec3d::new(0.0004, 0.0, 0.0),
+            Vec3d::new(0.0, 1.0, 0.0),
+        ],
+        holes: Vec::new(),
+        normal: Vec3d::Z,
+        category: ElementCategory::DirectSolid,
+        internal_contact: false,
+    });
+
+    let mut doc = Document::new("C14Test");
+    // Short stub pier wall (200mm long x 240mm thick, Left justification) + Opening + Pitched Roof
+    doc.apply_op(Op::Batch {
+        ops: vec![
+            Op::AddElement {
+                element: BimElement::DirectSolid {
+                    id: 1,
+                    name: "DamagedBox".into(),
+                    story_id: 1,
+                    layer: "Walls".into(),
+                    mesh: box_mesh,
+                },
+            },
+            Op::AddElement {
+                element: BimElement::Wall {
+                    id: 2,
+                    name: "Stub Pier".into(),
+                    story_id: 1,
+                    layer: "Walls".into(),
+                    start: Vec2d::new(0.0, 0.0),
+                    end: Vec2d::new(200.0, 0.0),
+                    thickness_mm: 240.0,
+                    height_mm: 3000.0,
+                    base_offset_mm: 0.0,
+                    justification: WallJustification::Left,
+                    exterior_side_left: true,
+                    material: "Brick".into(),
+                },
+            },
+            Op::AddElement {
+                element: BimElement::Opening {
+                    id: 3,
+                    name: "Slot".into(),
+                    host_wall_id: 2,
+                    opening_kind: OpeningKind::Archway,
+                    offset_along_mm: 100.0,
+                    width_mm: 100.0,
+                    height_mm: 1000.0,
+                    sill_height_mm: 500.0,
+                    swing_positive: true,
+                },
+            },
+            Op::AddElement {
+                element: BimElement::Roof {
+                    id: 4,
+                    name: "Radian Roof".into(),
+                    story_id: 1,
+                    layer: "Roofs".into(),
+                    footprint: Document::rect_loop(0.0, 0.0, 4000.0, 4000.0),
+                    thickness_mm: 200.0,
+                    base_elevation_mm: 3300.0,
+                    roof_kind: RoofKind::Shed {
+                        pitch_deg: 30.0,
+                        overhang_mm: 300.0,
+                    },
+                    material: "Zinc".into(),
+                },
+            },
+        ],
+    })
+    .unwrap();
+
+    let step = export_ifc4_step(&doc, &[]);
+    // Reversed-face box must export with `.F.` instead of `.T.`!
+    assert!(
+        step.contains(",.F.,("),
+        "reversed box face must force Closed=.F. in IFCPOLYGONALFACESET"
+    );
+    // Void profile depth is padded to 240 + 20 = 260 mm
+    assert!(
+        step.contains("100.,260.)"),
+        "expected void depth 260. mm (240 + 20 padding), got:\n{step}"
+    );
+    // Roof Slope is emitted in radians (`30 deg = 0.523599 rad`), NOT `30.`!
+    assert!(
+        step.contains("IFCPLANEANGLEMEASURE(0.523599)"),
+        "expected radian Slope 0.523599 in:\n{step}"
+    );
+
+    let round = import_ifc_step(&step).unwrap();
+    for el in round.elements.values() {
+        match el {
+            BimElement::Wall {
+                start,
+                end,
+                thickness_mm,
+                justification,
+                ..
+            } => {
+                assert!(((*end - *start).length() - 200.0).abs() < 1e-3);
+                assert!((*thickness_mm - 240.0).abs() < 1e-3);
+                assert_eq!(*justification, WallJustification::Left);
+            }
+            BimElement::Roof {
+                roof_kind: RoofKind::Shed { pitch_deg, .. },
+                ..
+            } => {
+                assert!((*pitch_deg - 30.0).abs() < 1e-3);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Import: out-of-range face (1,2,99,4) must be rejected (NOT turned into triangle (1,2,4)),
+    // and invalid PnIndex entry must reject the face set without shifting indices!
+    let bad_face_ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('bad_face.ifc','2026-10-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((1.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#6,$);
+#8=IFCPROJECT('0MScRe4L19Q82kLmN1pQrS',$,'Bad Face',$,$,$,$,(#7),#2);
+#9=IFCLOCALPLACEMENT($,#6);
+#10=IFCBUILDINGSTOREY('1MScRe4L19Q82kLmN1pQrS',$,'1F',$,$,#9,$,'1F',.ELEMENT.,0.);
+#20=IFCCARTESIANPOINTLIST3D(((0.,0.,0.),(1000.,0.,0.),(1000.,1000.,0.),(0.,1000.,0.)));
+#21=IFCINDEXEDPOLYGONALFACE((1,2,99,4));
+#22=IFCINDEXEDPOLYGONALFACE((1,2,3));
+#23=IFCPOLYGONALFACESET(#20,.F.,(#21,#22),$);
+#24=IFCSHAPEREPRESENTATION(#7,'Body','Tessellation',(#23));
+#25=IFCPRODUCTDEFINITIONSHAPE($,$,(#24));
+#26=IFCBUILDINGELEMENTPROXY('2MScRe4L19Q82kLmN1pQrS',$,'Damaged Proxy',$,$,#9,#25,$,.USERDEFINED.);
+#30=IFCPOLYGONALFACESET(#20,.F.,(#22),(1,0,3,4));
+#31=IFCSHAPEREPRESENTATION(#7,'Body','Tessellation',(#30));
+#32=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));
+#33=IFCBUILDINGELEMENTPROXY('3MScRe4L19Q82kLmN1pQrS',$,'Bad PnIndex Proxy',$,$,#9,#32,$,.USERDEFINED.);
+#34=IFCRELCONTAINEDINSPATIALSTRUCTURE('0NScRe4L19Q82kLmN1pQrS',$,$,$,(#26,#33),#10);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+    let rep = import_ifc_step_with_report(bad_face_ifc).unwrap();
+    assert!(rep
+        .warnings
+        .iter()
+        .any(|w| w.contains("Face #21") && w.contains("CoordIndex")));
+    assert!(rep
+        .warnings
+        .iter()
+        .any(|w| w.contains("IfcPolygonalFaceSet #30") && w.contains("PnIndex")));
+    // Only #26 survives with solely valid face #22 (1 face); #33 was rejected completely
+    assert_eq!(rep.document.elements.len(), 1);
+    if let BimElement::DirectSolid { mesh, .. } = rep.document.elements.values().next().unwrap() {
+        assert_eq!(mesh.faces.len(), 1);
+        assert_eq!(mesh.faces[0].outer_loop.len(), 3);
+    } else {
+        panic!("expected DirectSolid");
+    }
+}
+
+#[test]
+fn c15_nurbs_fallback_matches_soffit_elevation_and_skips_closed_periodic_seams() {
+    // 1. Planar +Z patch at z = 3300 mm with thickness 120 mm must span [3300, 3420] mm (not [3240, 3360])
+    let planar_patch = NurbsSurfaceData {
+        degree_u: 1,
+        degree_v: 1,
+        control_grid: vec![
+            vec![
+                Vec3d::new(0.0, 0.0, 3300.0),
+                Vec3d::new(0.0, 4000.0, 3300.0),
+            ],
+            vec![
+                Vec3d::new(6000.0, 0.0, 3300.0),
+                Vec3d::new(6000.0, 4000.0, 3300.0),
+            ],
+        ],
+        weight_grid: vec![vec![1.0, 1.0], vec![1.0, 1.0]],
+        knots_u: vec![0.0, 0.0, 1.0, 1.0],
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+        thickness_mm: 120.0,
+    };
+
+    // 2. Closed rational circular cylinder along U (`closed_u == true`) with thickness 100 mm
+    let r = 1000.0;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let circle_pts = [
+        (r, 0.0, 1.0),
+        (r, r, w),
+        (0.0, r, 1.0),
+        (-r, r, w),
+        (-r, 0.0, 1.0),
+        (-r, -r, w),
+        (0.0, -r, 1.0),
+        (r, -r, w),
+        (r, 0.0, 1.0),
+    ];
+    let cyl_surface = NurbsSurfaceData {
+        degree_u: 2,
+        degree_v: 1,
+        control_grid: circle_pts
+            .iter()
+            .map(|&(x, y, _)| vec![Vec3d::new(x, y, 0.0), Vec3d::new(x, y, 3000.0)])
+            .collect(),
+        weight_grid: circle_pts.iter().map(|&(_, _, wt)| vec![wt, wt]).collect(),
+        knots_u: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+        knots_v: vec![0.0, 0.0, 1.0, 1.0],
+        thickness_mm: 100.0,
+    };
+
+    let mut doc = Document::new("C15NurbsFallback");
+    doc.apply_op(Op::Batch {
+        ops: vec![
+            Op::AddElement {
+                element: BimElement::NurbsSurface {
+                    id: 1,
+                    name: "PlanarSoffitPatch".into(),
+                    story_id: 1,
+                    layer: "Roofs".into(),
+                    surface: planar_patch,
+                    material: "Timber".into(),
+                },
+            },
+            Op::AddElement {
+                element: BimElement::NurbsSurface {
+                    id: 2,
+                    name: "ClosedCylinderShell".into(),
+                    story_id: 1,
+                    layer: "Walls".into(),
+                    surface: cyl_surface,
+                    material: "Concrete".into(),
+                },
+            },
+        ],
+    })
+    .unwrap();
+
+    let step = export_ifc4_step(&doc, &[]);
+    // Both closed shells must pass topological manifold edge verification and emit `.T.`!
+    assert!(
+        !step.contains(",.F.,("),
+        "expected closed manifold NURBS shells, got .F."
+    );
+
+    let round = import_ifc_step(&step).unwrap();
+    assert_eq!(round.elements.len(), 2);
+    for el in round.elements.values() {
+        if let BimElement::DirectSolid { name, mesh, .. } = el {
+            assert!(
+                mesh.is_closed_solid,
+                "{name} should re-import as closed solid"
+            );
+            if name == "PlanarSoffitPatch" {
+                let bb = mesh.bbox().unwrap();
+                assert!((bb.min.z - 3300.0).abs() < 1e-2, "min.z = {}", bb.min.z);
+                assert!((bb.max.z - 3420.0).abs() < 1e-2, "max.z = {}", bb.max.z);
+            }
+        }
+    }
+}
+
+#[test]
+fn p2_2_concurrent_export_ifc4_file_preserves_destination_and_stair_flight_pset_fallback() {
+    // 1. Failed replacement (destination is a directory) never deletes existing destination,
+    // and concurrent writers to the same file never unlink each other's result
+    let dir = std::env::temp_dir().join(format!("mrarch-ifc-p2-2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let protected_dir = dir.join("is_a_dir.ifc");
+    std::fs::create_dir_all(&protected_dir).unwrap();
+    let sentinel = protected_dir.join("keep.txt");
+    std::fs::write(&sentinel, b"DO_NOT_DELETE").unwrap();
+    let doc = Document::new("AtomicIfc");
+    assert!(export_ifc4_file(&protected_dir, &doc, &[]).is_err());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"DO_NOT_DELETE");
+
+    let shared_ifc = dir.join("concurrent.ifc");
+    let mut threads = Vec::new();
+    for i in 0..2 {
+        let p = shared_ifc.clone();
+        threads.push(std::thread::spawn(move || {
+            let d = Document::new(format!("Concurrent {i}"));
+            for _ in 0..10 {
+                export_ifc4_file(&p, &d, &[]).unwrap();
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(import_ifc_file(&shared_ifc).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Pset_StairCommon attached to child IFCSTAIRFLIGHT (instead of parent IFCSTAIR) is resolved
+    let flight_pset_ifc = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('ViewDefinition [ReferenceView_V1.2]'),'2;1');
+FILE_NAME('stair_flight_pset.ifc','2026-10-01',(''),(''),'','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);
+#2=IFCUNITASSIGNMENT((#1));
+#3=IFCCARTESIANPOINT((0.,0.,0.));
+#4=IFCDIRECTION((0.,0.,1.));
+#5=IFCDIRECTION((1.,0.,0.));
+#6=IFCAXIS2PLACEMENT3D(#3,#4,#5);
+#7=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.0E-5,#6,$);
+#8=IFCPROJECT('0OScRe4L19Q82kLmN1pQrS',$,'Stair Flight Pset',$,$,$,$,(#7),#2);
+#9=IFCLOCALPLACEMENT($,#6);
+#10=IFCBUILDINGSTOREY('1OScRe4L19Q82kLmN1pQrS',$,'1F',$,$,#9,$,'1F',.ELEMENT.,0.);
+#20=IFCSTAIR('2OScRe4L19Q82kLmN1pQrS',$,'Parent Stair',$,$,#9,$,$,.STRAIGHT_RUN_STAIR.);
+#21=IFCSTAIRFLIGHT('3OScRe4L19Q82kLmN1pQrS',$,'Child Flight',$,$,#9,$,$,$,$,$,$,.STRAIGHT.);
+#22=IFCRELAGGREGATES('0PScRe4L19Q82kLmN1pQrS',$,$,$,#20,(#21));
+#23=IFCPROPERTYSINGLEVALUE('NumberOfRiser',$,IFCINTEGER(16),$);
+#24=IFCPROPERTYSINGLEVALUE('Width',$,IFCPOSITIVELENGTHMEASURE(1450.),$);
+#25=IFCPROPERTYSINGLEVALUE('TotalRise',$,IFCPOSITIVELENGTHMEASURE(2880.),$);
+#26=IFCPROPERTYSINGLEVALUE('RunLength',$,IFCPOSITIVELENGTHMEASURE(4480.),$);
+#27=IFCPROPERTYSINGLEVALUE('SlabThickness',$,IFCPOSITIVELENGTHMEASURE(210.),$);
+#28=IFCPROPERTYSET('1PScRe4L19Q82kLmN1pQrS',$,'Pset_StairCommon',$,(#23,#24,#25,#26,#27));
+#29=IFCRELDEFINESBYPROPERTIES('2PScRe4L19Q82kLmN1pQrS',$,$,$,(#21),#28);
+#30=IFCRELCONTAINEDINSPATIALSTRUCTURE('3PScRe4L19Q82kLmN1pQrS',$,$,$,(#20),#10);
+ENDSEC;
+END-ISO-10303-21;"#;
+
+    let stair_doc = import_ifc_step(flight_pset_ifc).unwrap();
+    if let BimElement::Stair {
+        width_mm,
+        total_rise_mm,
+        riser_count,
+        slab_thickness_mm,
+        start,
+        end,
+        ..
+    } = stair_doc.elements.values().next().unwrap()
+    {
+        assert_eq!(*riser_count, 16);
+        assert!((*width_mm - 1450.0).abs() < 1e-3);
+        assert!((*total_rise_mm - 2880.0).abs() < 1e-3);
+        assert!((*slab_thickness_mm - 210.0).abs() < 1e-3);
+        assert!(((*end - *start).length() - 4480.0).abs() < 1e-3);
+    } else {
+        panic!("expected Stair");
+    }
+}

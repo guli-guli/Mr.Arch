@@ -95,6 +95,15 @@ impl StepValue {
         }
     }
 
+    /// Strict integer extraction (rejects floats, strings, and nulls).
+    pub fn as_strict_i64(&self) -> Option<i64> {
+        match self {
+            StepValue::Integer(i) => Some(*i),
+            StepValue::Typed(_, inner) => inner.as_strict_i64(),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             StepValue::String(s) => Some(s.as_str()),
@@ -712,6 +721,7 @@ pub fn parse_step_file(step_text: &str) -> Result<StepFile, IfcError> {
     let mut author = None;
     let mut organization = None;
     let mut entities = BTreeMap::new();
+    let mut saw_end_terminator = false;
 
     while let Some(b) = cur.peek_byte()? {
         if !b.is_ascii_alphabetic() {
@@ -719,7 +729,8 @@ pub fn parse_step_file(step_text: &str) -> Result<StepFile, IfcError> {
         }
         let section = cur.read_ident()?;
         if section == "END-ISO-10303-21" {
-            let _ = cur.expect_byte(b';');
+            cur.expect_byte(b';')?;
+            saw_end_terminator = true;
             break;
         }
         cur.expect_byte(b';')?;
@@ -768,8 +779,15 @@ pub fn parse_step_file(step_text: &str) -> Result<StepFile, IfcError> {
             "DATA" => loop {
                 match cur.peek_byte()? {
                     Some(b'#') => {
+                        let id_offset = cur.pos;
                         cur.pos += 1;
                         let id = cur.read_u64()?;
+                        if entities.contains_key(&id) {
+                            return Err(IfcError::Syntax {
+                                offset: id_offset,
+                                message: format!("duplicate STEP entity definition #{id}"),
+                            });
+                        }
                         cur.expect_byte(b'=')?;
                         if cur.peek_byte()? == Some(b'(') {
                             // Complex STEP entity instance `#id = (TYPE_A(...) TYPE_B(...));`
@@ -828,6 +846,13 @@ pub fn parse_step_file(step_text: &str) -> Result<StepFile, IfcError> {
                 }
             }
         }
+    }
+
+    if !saw_end_terminator {
+        return cur.err("missing END-ISO-10303-21; terminator");
+    }
+    if cur.peek_byte()?.is_some() {
+        return cur.err("unexpected trailing non-comment content after END-ISO-10303-21;");
     }
 
     let schema = IfcSchema::from_name(&raw_schema)?;

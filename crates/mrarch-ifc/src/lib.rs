@@ -20,7 +20,7 @@ pub mod nurbs_tess;
 pub mod step;
 
 pub use export::{export_ifc4_file, export_ifc4_step};
-pub use import::{import_ifc_file, import_ifc_step};
+pub use import::{import_ifc_file, import_ifc_step, import_ifc_step_with_report, IfcImportReport};
 pub use step::{
     decode_step_string, encode_step_string, encode_step_string_content, parse_step_file, IfcError,
     IfcSchema, StepEntity, StepFile, StepHeader, StepValue,

@@ -139,18 +139,42 @@ pub fn build_nurbs_circle_curve(
     Ok(crv)
 }
 
+fn validate_surface_thickness(thickness_mm: f64) -> Result<f64, CoreError> {
+    if !thickness_mm.is_finite() || thickness_mm < 0.0 {
+        return Err(CoreError::InvalidGeometry(
+            "NURBS surface thickness must be finite and >= 0 mm".into(),
+        ));
+    }
+    Ok(thickness_mm)
+}
+
 /// Builds a planar rational NURBS circular disk surface (`v = 0` is the exact perimeter circle
-/// so `LOFT` can extract the perimeter curve losslessly, and `v = 1` converges at `center`).
+/// so `LOFT` can extract the perimeter curve losslessly, and `v = 1` uses a small non-zero
+/// inner micro-ring so `du × dv` remains strictly non-singular everywhere for `mrarch-kernel`).
 pub fn build_nurbs_disk_surface(
     center: Vec3d,
     radius_mm: f64,
     thickness_mm: f64,
 ) -> Result<NurbsSurfaceData, CoreError> {
+    let thickness_mm = validate_surface_thickness(thickness_mm)?;
     let circle = build_nurbs_circle_curve(center, radius_mm)?;
+    let max_coord = center.abs().max_element().max(radius_mm).max(1.0);
+    let min_safe_r = (max_coord * 1e-9).max(1e-3);
+    let inner_r = (radius_mm * 1e-5).clamp(
+        min_safe_r.min(radius_mm * 0.05),
+        (radius_mm * 0.05)
+            .min(0.05)
+            .max(min_safe_r.min(radius_mm * 0.05)),
+    );
+    let inner_ratio = inner_r / radius_mm;
+
     let control_grid: Vec<Vec<Vec3d>> = circle
         .control_points
         .iter()
-        .map(|&p| vec![p, center])
+        .map(|&p| {
+            let p_inner = center + (p - center) * inner_ratio;
+            vec![p, p_inner]
+        })
         .collect();
     let weight_grid: Vec<Vec<f64>> = circle.weights.iter().map(|&w| vec![w, w]).collect();
     let surf = NurbsSurfaceData {
@@ -160,7 +184,7 @@ pub fn build_nurbs_disk_surface(
         weight_grid,
         knots_u: circle.knots,
         knots_v: vec![0.0, 0.0, 1.0, 1.0],
-        thickness_mm: thickness_mm.max(0.0),
+        thickness_mm,
     };
     debug_assert!(surf.is_valid_shape());
     Ok(surf)
@@ -176,21 +200,31 @@ fn build_planar_nurbs_arc(
     start_rad: f64,
     sweep_rad: f64,
 ) -> Result<NurbsCurveData, CoreError> {
-    if !radius_mm.is_finite() || radius_mm <= 0.0 {
+    if !center.is_finite() || !radius_mm.is_finite() || radius_mm <= 0.0 {
         return Err(CoreError::InvalidGeometry(
             "NURBS arc radius must be > 0 mm".into(),
         ));
     }
-    if !sweep_rad.is_finite() || sweep_rad.abs() < 1e-7 {
+    if !start_rad.is_finite()
+        || !sweep_rad.is_finite()
+        || sweep_rad.abs() < 1e-7
+        || sweep_rad.abs() > std::f64::consts::TAU + 1e-9
+    {
         return Err(CoreError::InvalidGeometry(
-            "NURBS arc sweep angle must be non-zero".into(),
+            "NURBS arc sweep angle must be non-zero and within [-360°, +360°]".into(),
         ));
     }
 
+    let sweep_clamped = sweep_rad.clamp(-std::f64::consts::TAU, std::f64::consts::TAU);
     let half_pi = std::f64::consts::FRAC_PI_2;
-    let n_segs = ((sweep_rad.abs() / half_pi).ceil() as usize).clamp(1, 4);
-    let seg_sweep = sweep_rad / (n_segs as f64);
+    let n_segs = ((sweep_clamped.abs() / half_pi).ceil() as usize).clamp(1, 4);
+    let seg_sweep = sweep_clamped / (n_segs as f64);
     let w_mid = (seg_sweep * 0.5).cos();
+    if !w_mid.is_finite() || w_mid <= 1e-6 {
+        return Err(CoreError::InvalidGeometry(
+            "NURBS arc segment weight must be > 1e-6".into(),
+        ));
+    }
 
     let pt_at = |ang: f64, scale: f64| -> Vec3d {
         center + (e1 * ang.cos() + e2 * ang.sin()) * (radius_mm * scale)
@@ -339,6 +373,58 @@ fn solve_linear_vec3(mut a: Vec<Vec<f64>>, mut rhs: Vec<Vec3d>) -> Option<Vec<Ve
     Some(x)
 }
 
+/// Solves `A * X = B` (`n × n` dense matrix `A`, `n` 4D homogeneous RHS vectors `[wx, wy, wz, w]`).
+fn solve_linear_vec4(mut a: Vec<Vec<f64>>, mut rhs: Vec<[f64; 4]>) -> Option<Vec<[f64; 4]>> {
+    let n = rhs.len();
+    for col in 0..n {
+        let mut pivot = col;
+        let mut max_abs = a[col][col].abs();
+        for (row, r_vals) in a.iter().enumerate().take(n).skip(col + 1) {
+            if r_vals[col].abs() > max_abs {
+                max_abs = r_vals[col].abs();
+                pivot = row;
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            rhs.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..n {
+            let factor = a[row][col] / diag;
+            if factor.abs() <= 1e-15 {
+                continue;
+            }
+            for k in col..n {
+                a[row][k] -= factor * a[col][k];
+            }
+            let rhs_col = rhs[col];
+            for c in 0..4 {
+                rhs[row][c] -= rhs_col[c] * factor;
+            }
+        }
+    }
+
+    let mut x = vec![[0.0; 4]; n];
+    for row in (0..n).rev() {
+        let mut sum = rhs[row];
+        for k in (row + 1)..n {
+            let coeff = a[row][k];
+            for c in 0..4 {
+                sum[c] -= x[k][c] * coeff;
+            }
+        }
+        let inv = 1.0 / a[row][row];
+        for c in 0..4 {
+            x[row][c] = sum[c] * inv;
+        }
+    }
+    Some(x)
+}
+
 /// Builds a clamped B-spline knot vector (`len == n + degree + 1`) via Piegl & Tiller knot averaging.
 fn averaged_clamped_knots(params: &[f64], degree: usize) -> Vec<f64> {
     let n = params.len();
@@ -411,7 +497,9 @@ pub fn build_nurbs_interp_curve(
         mat.push(cox_de_boor_basis(n, degree, &knots, t));
     }
 
-    let control_points = solve_linear_vec3(mat, clean.clone()).unwrap_or(clean);
+    let control_points = solve_linear_vec3(mat, clean).ok_or_else(|| {
+        CoreError::InvalidGeometry("failed to solve NURBS curve interpolation system".into())
+    })?;
     let crv = NurbsCurveData {
         degree,
         weights: vec![1.0; n],
@@ -429,6 +517,7 @@ pub fn build_nurbs_extruded_curve_surface(
     extrude_vec: Vec3d,
     thickness_mm: f64,
 ) -> Result<NurbsSurfaceData, CoreError> {
+    let thickness_mm = validate_surface_thickness(thickness_mm)?;
     if !curve.is_valid_shape() {
         return Err(CoreError::InvalidGeometry(
             "invalid input NurbsCurveData".into(),
@@ -452,26 +541,31 @@ pub fn build_nurbs_extruded_curve_surface(
         weight_grid,
         knots_u: curve.knots.clone(),
         knots_v: vec![0.0, 0.0, 1.0, 1.0],
-        thickness_mm: thickness_mm.max(0.0),
+        thickness_mm,
     };
     debug_assert!(surf.is_valid_shape());
     Ok(surf)
 }
 
 /// Lofts 2 or more [`NurbsCurveData`] section profiles into a smooth tensor-product
-/// [`NurbsSurfaceData`].
+/// [`NurbsSurfaceData`], interpolating rational profiles in homogeneous `(w*P, w)` space.
 pub fn build_nurbs_loft_surface(
     profiles: &[NurbsCurveData],
     thickness_mm: f64,
 ) -> Result<NurbsSurfaceData, CoreError> {
+    let thickness_mm = validate_surface_thickness(thickness_mm)?;
     if profiles.len() < 2 {
         return Err(CoreError::InvalidGeometry(
             "LOFT requires at least 2 section curves".into(),
         ));
     }
-    if profiles.iter().any(|c| !c.is_valid_shape()) {
+    if profiles.iter().any(|c| {
+        !c.is_valid_shape()
+            || c.weights.iter().any(|&w| !w.is_finite() || w <= 0.0)
+            || c.control_points.iter().any(|p| !p.is_finite())
+    }) {
         return Err(CoreError::InvalidGeometry(
-            "all LOFT profile curves must have valid NURBS topology".into(),
+            "all LOFT profile curves must have valid NURBS topology and positive weights".into(),
         ));
     }
 
@@ -525,7 +619,11 @@ pub fn build_nurbs_loft_surface(
                 .iter()
                 .map(|&s| eval_nurbs_curve(c, u_min + (u_max - u_min) * s))
                 .collect();
-            let cps = solve_linear_vec3(basis_mat.clone(), sampled.clone()).unwrap_or(sampled);
+            let cps = solve_linear_vec3(basis_mat.clone(), sampled).ok_or_else(|| {
+                CoreError::InvalidGeometry(
+                    "failed to solve heterogeneous loft profile resampling".into(),
+                )
+            })?;
             out.push(NurbsCurveData {
                 degree: target_deg,
                 control_points: cps,
@@ -544,28 +642,58 @@ pub fn build_nurbs_loft_surface(
     let v_params: Vec<f64> = (0..nv).map(|j| j as f64 / (nv - 1) as f64).collect();
     let knots_v = averaged_clamped_knots(&v_params, degree_v);
 
-    let all_unit_weights = unified
-        .iter()
-        .all(|c| c.weights.iter().all(|&w| (w - 1.0).abs() < 1e-9));
-
     let mut control_grid = vec![vec![Vec3d::ZERO; nv]; nu];
     let mut weight_grid = vec![vec![1.0; nv]; nu];
 
-    if all_unit_weights && nv >= 3 {
+    if nv >= 3 {
         let mut mat_v = Vec::with_capacity(nv);
         for &vp in &v_params {
             mat_v.push(cox_de_boor_basis(nv, degree_v, &knots_v, vp));
         }
-        for (i, grid_row) in control_grid.iter_mut().enumerate() {
-            let col_pts: Vec<Vec3d> = unified.iter().map(|c| c.control_points[i]).collect();
-            let solved = solve_linear_vec3(mat_v.clone(), col_pts.clone()).unwrap_or(col_pts);
-            *grid_row = solved;
+        for i in 0..nu {
+            let rhs_4d: Vec<[f64; 4]> = unified
+                .iter()
+                .map(|c| {
+                    let w = c.weights[i];
+                    let p = c.control_points[i];
+                    [p.x * w, p.y * w, p.z * w, w]
+                })
+                .collect();
+            let solved = solve_linear_vec4(mat_v.clone(), rhs_4d).ok_or_else(|| {
+                CoreError::InvalidGeometry(
+                    "failed to solve homogeneous V-interpolation system for LOFT".into(),
+                )
+            })?;
+            for (j, hom) in solved.into_iter().enumerate() {
+                let w = hom[3];
+                if !w.is_finite() || w <= 1e-6 {
+                    return Err(CoreError::InvalidGeometry(
+                        "LOFT homogeneous interpolation yielded non-positive rational weight"
+                            .into(),
+                    ));
+                }
+                let p = Vec3d::new(hom[0], hom[1], hom[2]) / w;
+                if !p.is_finite() {
+                    return Err(CoreError::InvalidGeometry(
+                        "LOFT homogeneous interpolation yielded non-finite control point".into(),
+                    ));
+                }
+                control_grid[i][j] = p;
+                weight_grid[i][j] = w;
+            }
         }
     } else {
         for i in 0..nu {
             for j in 0..nv {
-                control_grid[i][j] = unified[j].control_points[i];
-                weight_grid[i][j] = unified[j].weights[i].max(1e-3);
+                let w = unified[j].weights[i];
+                let p = unified[j].control_points[i];
+                if !w.is_finite() || w <= 1e-6 || !p.is_finite() {
+                    return Err(CoreError::InvalidGeometry(
+                        "invalid control point or weight in LOFT section".into(),
+                    ));
+                }
+                control_grid[i][j] = p;
+                weight_grid[i][j] = w;
             }
         }
     }
@@ -577,7 +705,7 @@ pub fn build_nurbs_loft_surface(
         weight_grid,
         knots_u,
         knots_v,
-        thickness_mm: thickness_mm.max(0.0),
+        thickness_mm,
     };
     if !surf.is_valid_shape() {
         return Err(CoreError::InvalidGeometry(
@@ -610,11 +738,7 @@ pub fn build_nurbs_vault_surface(
             "vault span, depth, and rise must all be > 0 mm".into(),
         ));
     }
-    if !thickness_mm.is_finite() || thickness_mm < 0.0 {
-        return Err(CoreError::InvalidGeometry(
-            "vault thickness must be >= 0 mm".into(),
-        ));
-    }
+    let thickness_mm = validate_surface_thickness(thickness_mm)?;
 
     let x0 = origin.x;
     let xm = origin.x + span_mm * 0.5;
@@ -625,10 +749,49 @@ pub fn build_nurbs_vault_surface(
     let z0 = origin.z;
 
     let ratio = eave_rise_ratio.clamp(0.25, 1.25);
+    let w_edge = 0.85_f64;
+
+    // A barrel vault (`ratio ~= 1.0`) maintains an invariant cross-section profile along depth (`v`),
+    // keeping straight side eaves at `z0` and constant crown height `z0 + rise_mm`.
+    if (ratio - 1.0).abs() <= 1e-6 {
+        let z_ctrl_arch = z0 + ((1.0 + w_edge) / w_edge) * rise_mm;
+        let control_grid = vec![
+            vec![
+                Vec3d::new(x0, y0, z0),
+                Vec3d::new(x0, ym, z0),
+                Vec3d::new(x0, y1, z0),
+            ],
+            vec![
+                Vec3d::new(xm, y0, z_ctrl_arch),
+                Vec3d::new(xm, ym, z_ctrl_arch),
+                Vec3d::new(xm, y1, z_ctrl_arch),
+            ],
+            vec![
+                Vec3d::new(x1, y0, z0),
+                Vec3d::new(x1, ym, z0),
+                Vec3d::new(x1, y1, z0),
+            ],
+        ];
+        let weight_grid = vec![
+            vec![1.0, 1.0, 1.0],
+            vec![w_edge, w_edge, w_edge],
+            vec![1.0, 1.0, 1.0],
+        ];
+        let surf = NurbsSurfaceData {
+            degree_u: 2,
+            degree_v: 2,
+            control_grid,
+            weight_grid,
+            knots_u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            knots_v: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            thickness_mm,
+        };
+        debug_assert!(surf.is_valid_shape());
+        return Ok(surf);
+    }
+
     let eave_arch_rise = rise_mm * ratio;
     let side_edge_rise = rise_mm * 0.18 * (1.0 - (ratio - 0.85).abs()).max(0.0);
-
-    let w_edge = 0.85_f64;
     let w_center = 0.75_f64;
 
     // For a 3-point rational quadratic curve with weights [1, w_edge, 1] and ends at z0:
@@ -757,7 +920,11 @@ mod tests {
 
         let disk = build_nurbs_disk_surface(center, r, 50.0).unwrap();
         assert!(disk.is_valid_shape());
-        assert!((eval_nurbs_surface(&disk, 0.37, 1.0) - center).length() < 1e-9);
+        let inner_dist = (eval_nurbs_surface(&disk, 0.37, 1.0) - center).length();
+        assert!(
+            inner_dist > 0.0 && inner_dist < 0.1,
+            "got inner_dist={inner_dist}"
+        );
         assert!(((eval_nurbs_surface(&disk, 0.37, 0.0) - center).length() - r).abs() < 1e-7);
         assert!(build_nurbs_circle_curve(center, 0.0).is_err());
     }
@@ -842,5 +1009,88 @@ mod tests {
         let p_top = eval_nurbs_surface(&surf, 0.25, 1.0);
         assert!(p_bot.z.abs() < 1e-3);
         assert!(p_top.z > 3000.0);
+    }
+
+    #[test]
+    fn c16_p0_1_p0_2_c18_p2_3_disk_non_singularity_arc_sweep_rational_loft_and_thickness() {
+        // 1. C16 & [PR11-P0-1]: Disk surface has non-singular analytical normal (du x dv) even at v = 1.0
+        let center = Vec3d::new(6000.0, 4000.0, 0.0);
+        let disk = build_nurbs_disk_surface(center, 3000.0, 0.0).unwrap();
+        for &v in &[0.0_f64, 0.5, 1.0] {
+            for iu in 0..=8 {
+                let u = iu as f64 / 8.0;
+                let eps = 1e-5;
+                let u0 = (u - eps).max(0.0);
+                let u1 = (u + eps).min(1.0);
+                let v0 = (v - eps).max(0.0);
+                let v1 = (v + eps).min(1.0);
+                let du = (eval_nurbs_surface(&disk, u1, v) - eval_nurbs_surface(&disk, u0, v))
+                    / (u1 - u0);
+                let dv = (eval_nurbs_surface(&disk, u, v1) - eval_nurbs_surface(&disk, u, v0))
+                    / (v1 - v0);
+                let n = du
+                    .cross(dv)
+                    .try_normalize()
+                    .expect("disk normal must be non-singular at every (u, v) including v = 1.0");
+                assert!((n - Vec3d::Z).length() < 1e-6, "u={u}, v={v}, n={n:?}");
+            }
+        }
+
+        // 2. [PR11-P0-2]: Arc sweeps > 360 deg (720, 800, -400) are rejected cleanly
+        assert!(build_nurbs_arc_curve(Vec3d::ZERO, 2000.0, 0.0, 720.0).is_err());
+        assert!(build_nurbs_arc_curve(Vec3d::ZERO, 2000.0, 0.0, 800.0).is_err());
+        assert!(build_nurbs_arc_curve(Vec3d::ZERO, 2000.0, 0.0, -400.0).is_err());
+        assert!(build_nurbs_arc_curve(Vec3d::ZERO, 2000.0, 0.0, 360.0).is_ok());
+
+        // 3. C18: Rational loft across 3 coaxial circles (r = 1000, 2000, 1000 at Z = 0, 1000, 2000)
+        // hits the intermediate r = 2000 mm station accurately at all u!
+        let c0 = build_nurbs_circle_curve(Vec3d::new(0.0, 0.0, 0.0), 1000.0).unwrap();
+        let c1 = build_nurbs_circle_curve(Vec3d::new(0.0, 0.0, 1000.0), 2000.0).unwrap();
+        let c2 = build_nurbs_circle_curve(Vec3d::new(0.0, 0.0, 2000.0), 1000.0).unwrap();
+        let loft3 = build_nurbs_loft_surface(&[c0.clone(), c1, c2], 120.0).unwrap();
+        for &(v, expected_r, expected_z) in &[
+            (0.0, 1000.0, 0.0),
+            (0.5, 2000.0, 1000.0),
+            (1.0, 1000.0, 2000.0),
+        ] {
+            for &u in &[0.0, 0.125, 0.25, 0.625] {
+                let p = eval_nurbs_surface(&loft3, u, v);
+                let r_xy = (p.x * p.x + p.y * p.y).sqrt();
+                assert!(
+                    (r_xy - expected_r).abs() < 1e-6,
+                    "at u={u}, v={v}: expected r={expected_r}, got {r_xy}"
+                );
+                assert!((p.z - expected_z).abs() < 1e-6);
+            }
+        }
+
+        // 4. Barrel vault (`eave_rise_ratio == 1.0`) keeps constant cross-section along depth
+        let barrel = build_nurbs_vault_surface(
+            Vec3d::new(0.0, 0.0, 3300.0),
+            12_000.0,
+            8_000.0,
+            2_000.0,
+            1.0,
+            120.0,
+        )
+        .unwrap();
+        for &v in &[0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert!((eval_nurbs_surface(&barrel, 0.0, v).z - 3300.0).abs() < 1e-6);
+            assert!((eval_nurbs_surface(&barrel, 1.0, v).z - 3300.0).abs() < 1e-6);
+            assert!((eval_nurbs_surface(&barrel, 0.5, v).z - 5300.0).abs() < 1e-6);
+        }
+
+        // 5. [PR11-P2-3]: Negative or non-finite thickness_mm rejected across ALL NURBS surface constructors
+        let ext_vec = Vec3d::new(0.0, 0.0, 500.0);
+        let c_top = build_nurbs_circle_curve(Vec3d::new(0.0, 0.0, 1000.0), 1000.0).unwrap();
+        for bad_t in [-1.0, -0.001, f64::NAN, f64::INFINITY] {
+            assert!(build_nurbs_disk_surface(Vec3d::ZERO, 1000.0, bad_t).is_err());
+            assert!(build_nurbs_extruded_curve_surface(&c0, ext_vec, bad_t).is_err());
+            assert!(build_nurbs_loft_surface(&[c0.clone(), c_top.clone()], bad_t).is_err());
+            assert!(
+                build_nurbs_vault_surface(Vec3d::ZERO, 6000.0, 4000.0, 1500.0, 0.85, bad_t)
+                    .is_err()
+            );
+        }
     }
 }

@@ -756,3 +756,863 @@ fn adding_new_opening_to_reserved_wall_extends_lock_group_automatically() {
 
     server.shutdown();
 }
+
+#[test]
+fn c01_nested_concurrent_wall_and_opening_creation_avoids_self_hosting_and_exposes_id_remap() {
+    let dir = TempTeamworkDir::new("c01-nested-rebase");
+    let base_doc = build_teamwork_fixture_doc();
+    let base_rev = base_doc.revision;
+
+    let pid = {
+        let server = TeamworkServer::bind("127.0.0.1:0", &dir.path).unwrap();
+        let client = TeamworkClient::from_addr(server.addr());
+        let pid = client.publish_project(&base_doc).unwrap().project_id;
+
+        // Alice creates Column #6 from base_rev
+        let alice_col = BimElement::Column {
+            id: 6,
+            name: "Alice Column 6".into(),
+            story_id: 1,
+            layer: "Columns".into(),
+            center: Vec2d::new(3_000.0, 3_000.0),
+            width_mm: 300.0,
+            depth_mm: 300.0,
+            height_mm: 3_300.0,
+            circular: true,
+            material: "Timber".into(),
+        };
+        let alice_res = client
+            .send(
+                &pid,
+                &SendRequest::new(
+                    "alice",
+                    base_rev,
+                    vec![Op::AddElement { element: alice_col }],
+                    true,
+                ),
+            )
+            .unwrap();
+        assert!(alice_res.id_remap.is_empty());
+
+        // From the SAME stale base_rev, Bob sends a nested batch creating Wall #6 and Opening #7 hosted on #6,
+        // plus selecting [6, 7]. Wall #6 must remap outside {1..=6} U {6, 7} -> #8, keeping Opening #7 hosted on #8!
+        let bob_wall = BimElement::Wall {
+            id: 6,
+            name: "Bob East Wall".into(),
+            story_id: 1,
+            layer: "Walls".into(),
+            start: Vec2d::new(10_000.0, 0.0),
+            end: Vec2d::new(10_000.0, 8_000.0),
+            thickness_mm: 240.0,
+            height_mm: 3_300.0,
+            base_offset_mm: 0.0,
+            justification: WallJustification::Center,
+            exterior_side_left: true,
+            material: "Concrete".into(),
+        };
+        let bob_opening = BimElement::Opening {
+            id: 7,
+            name: "Bob East Window".into(),
+            host_wall_id: 6,
+            opening_kind: OpeningKind::Window,
+            offset_along_mm: 4_000.0,
+            width_mm: 1_600.0,
+            height_mm: 1_400.0,
+            sill_height_mm: 900.0,
+            swing_positive: true,
+        };
+        let bob_res = client
+            .send(
+                &pid,
+                &SendRequest::new(
+                    "bob",
+                    base_rev,
+                    vec![Op::Batch {
+                        ops: vec![
+                            Op::AddElement { element: bob_wall },
+                            Op::Batch {
+                                ops: vec![
+                                    Op::AddElement {
+                                        element: bob_opening,
+                                    },
+                                    Op::SetSelection { ids: vec![6, 7] },
+                                ],
+                            },
+                        ],
+                    }],
+                    true,
+                ),
+            )
+            .unwrap();
+        assert!(bob_res.rebased);
+        let mapped_wall_id = *bob_res.id_remap.get(&6).expect("Wall #6 must be remapped");
+        assert_eq!(mapped_wall_id, 8);
+        assert!(!bob_res.id_remap.contains_key(&7));
+
+        let snap = client.fetch_snapshot(&pid).unwrap();
+        assert_eq!(snap.elements.len(), 8); // 5 base + 3 new surviving elements (#6, #7, #8)
+        assert!(matches!(
+            snap.elements.get(&6),
+            Some(BimElement::Column { .. })
+        ));
+        assert!(matches!(
+            snap.elements.get(&8),
+            Some(BimElement::Wall { .. })
+        ));
+        match snap.elements.get(&7) {
+            Some(BimElement::Opening {
+                id, host_wall_id, ..
+            }) => {
+                assert_eq!(*id, 7);
+                assert_eq!(*host_wall_id, 8);
+                assert_ne!(*id, *host_wall_id);
+            }
+            other => panic!("expected Opening #7, got {other:?}"),
+        }
+        assert_eq!(snap.active_selection, vec![8, 7]);
+
+        // Duplicate creation in one batch must be rejected
+        let dup_col = BimElement::Column {
+            id: 50,
+            name: "Dup".into(),
+            story_id: 1,
+            layer: "Columns".into(),
+            center: Vec2d::new(0.0, 0.0),
+            width_mm: 200.0,
+            depth_mm: 200.0,
+            height_mm: 3_000.0,
+            circular: false,
+            material: "Steel".into(),
+        };
+        assert!(matches!(
+            client.send(
+                &pid,
+                &SendRequest::new(
+                    "bob",
+                    snap.revision,
+                    vec![
+                        Op::AddElement {
+                            element: dup_col.clone()
+                        },
+                        Op::AddElement { element: dup_col },
+                    ],
+                    true,
+                ),
+            ),
+            Err(TeamworkError::BadRequest(_))
+        ));
+
+        // Replacing a hosted Wall with a Column via UpdateElement must be rejected by final host-graph validation
+        client.reserve(&pid, "alice", &[8]).unwrap();
+        let illegal_replace = BimElement::Column {
+            id: 8,
+            name: "Illegal Wall Replacement".into(),
+            story_id: 1,
+            layer: "Columns".into(),
+            center: Vec2d::new(10_000.0, 4_000.0),
+            width_mm: 300.0,
+            depth_mm: 300.0,
+            height_mm: 3_300.0,
+            circular: false,
+            material: "Concrete".into(),
+        };
+        assert!(client
+            .send(
+                &pid,
+                &SendRequest::new(
+                    "alice",
+                    snap.revision,
+                    vec![Op::UpdateElement {
+                        element: illegal_replace
+                    }],
+                    true,
+                ),
+            )
+            .is_err());
+
+        server.shutdown();
+        pid
+    };
+
+    // Reopen store and verify all 8 elements and changelog survive cleanly
+    let store_reopened = crate::TeamworkStore::open(&dir.path).unwrap();
+    let snap2 = store_reopened.snapshot(&pid).unwrap();
+    assert_eq!(snap2.elements.len(), 8);
+    let rx = store_reopened.receive(&pid, base_rev).unwrap();
+    assert_eq!(rx.changes.len(), 2);
+}
+
+#[test]
+fn c02_and_c03_fault_injection_atomic_replace_and_wal_recovery() {
+    use crate::store::{set_injected_fault, write_atomic_bytes, FaultPoint, TeamworkStore};
+
+    let dir = TempTeamworkDir::new("c02-c03-durability");
+
+    // 1. C03: Failed atomic replacement preserves sentinel destination and cleans up own temp file
+    let sentinel_path = dir.path.join("sentinel.json");
+    write_atomic_bytes(&sentinel_path, b"GOOD_SENTINEL_V1").unwrap();
+    assert_eq!(fs::read(&sentinel_path).unwrap(), b"GOOD_SENTINEL_V1");
+
+    for fp in [
+        FaultPoint::AtomicWrite,
+        FaultPoint::AtomicSync,
+        FaultPoint::AtomicReplace,
+    ] {
+        set_injected_fault(Some(fp));
+        let res = write_atomic_bytes(&sentinel_path, b"CORRUPT_ATTEMPT");
+        set_injected_fault(None);
+        assert!(res.is_err(), "expected error at {fp:?}");
+        assert_eq!(
+            fs::read(&sentinel_path).unwrap(),
+            b"GOOD_SENTINEL_V1",
+            "sentinel clobbered on {fp:?}"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains(".sentinel.json.tmp-"))
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "temp file leaked on {fp:?}");
+    }
+
+    // Two concurrent writers targeting the same file never delete each other's output
+    let shared_target = dir.path.join("concurrent.json");
+    write_atomic_bytes(&shared_target, b"INIT").unwrap();
+    let mut writers = Vec::new();
+    for w in 0..2 {
+        let p = shared_target.clone();
+        writers.push(thread::spawn(move || {
+            let payload = if w == 0 {
+                b"WRITER_ALPHA_COMPLETE".as_slice()
+            } else {
+                b"WRITER_BETA_COMPLETE".as_slice()
+            };
+            for _ in 0..25 {
+                write_atomic_bytes(&p, payload).unwrap();
+            }
+        }));
+    }
+    for w in writers {
+        w.join().unwrap();
+    }
+    let final_bytes = fs::read(&shared_target).unwrap();
+    assert!(
+        final_bytes == b"WRITER_ALPHA_COMPLETE" || final_bytes == b"WRITER_BETA_COMPLETE",
+        "unexpected concurrent contents: {:?}",
+        String::from_utf8_lossy(&final_bytes)
+    );
+
+    // 2. C02: Fault injection across every write/sync/commit step keeps memory and reopened store identical
+    let store_dir = dir.path.join("store");
+    let store = TeamworkStore::open(&store_dir).unwrap();
+    let doc = build_teamwork_fixture_doc();
+    let base_rev = doc.revision;
+    let pid = store
+        .publish_project(Some("durable-proj".into()), doc.clone())
+        .unwrap()
+        .project_id;
+
+    // Reserve failure leaves live reservations empty
+    set_injected_fault(Some(FaultPoint::CommitReplace));
+    assert!(store
+        .reserve(
+            &pid,
+            crate::ReserveRequest {
+                user: "alice".into(),
+                element_ids: vec![4],
+            },
+        )
+        .is_err());
+    set_injected_fault(None);
+    assert!(store.snapshot(&pid).unwrap().reservations.is_empty());
+
+    // Now reserve succeeds
+    store
+        .reserve(
+            &pid,
+            crate::ReserveRequest {
+                user: "alice".into(),
+                element_ids: vec![4],
+            },
+        )
+        .unwrap();
+
+    let mut updated_col = doc.elements.get(&4).unwrap().clone();
+    if let BimElement::Column { height_mm, .. } = &mut updated_col {
+        *height_mm = 4_100.0;
+    }
+
+    for fp in [
+        FaultPoint::AtomicWrite,
+        FaultPoint::AtomicSync,
+        FaultPoint::ChangelogWrite,
+        FaultPoint::ChangelogSync,
+        FaultPoint::CommitReplace,
+    ] {
+        set_injected_fault(Some(fp));
+        let err = store.send(
+            &pid,
+            SendRequest::new(
+                "alice",
+                base_rev,
+                vec![Op::UpdateElement {
+                    element: updated_col.clone(),
+                }],
+                true,
+            ),
+        );
+        set_injected_fault(None);
+        assert!(err.is_err(), "expected send failure at {fp:?}");
+
+        // Live memory must still be at base_rev with Alice's lock intact!
+        let live_snap = store.snapshot(&pid).unwrap();
+        assert_eq!(live_snap.revision, base_rev);
+        assert_eq!(
+            live_snap.reservations.get(&4).map(String::as_str),
+            Some("alice")
+        );
+        assert!(store.receive(&pid, base_rev).unwrap().changes.is_empty());
+
+        // Reopened store must ALSO agree on base_rev and Alice's lock!
+        let reopened = TeamworkStore::open(&store_dir).unwrap();
+        let disk_snap = reopened.snapshot(&pid).unwrap();
+        assert_eq!(disk_snap.revision, base_rev);
+        assert_eq!(
+            disk_snap.reservations.get(&4).map(String::as_str),
+            Some("alice")
+        );
+        assert!(reopened.receive(&pid, base_rev).unwrap().changes.is_empty());
+    }
+
+    // Now let send succeed cleanly (`rev = base_rev + 1`)
+    let committed = store
+        .send(
+            &pid,
+            SendRequest::new(
+                "alice",
+                base_rev,
+                vec![Op::UpdateElement {
+                    element: updated_col,
+                }],
+                false,
+            ),
+        )
+        .unwrap();
+    assert_eq!(committed.revision, base_rev + 1);
+    drop(store);
+
+    // 3. Simulate external crash leaving older snapshot `base_rev` with complete `base_rev + 1` WAL line
+    // AND a truncated partial tail line for `base_rev + 2`: reload must truncate tail and replay `base_rev + 1`!
+    let pdir = store_dir.join(&pid);
+    let _ = fs::remove_file(pdir.join(".teamwork-commit.json"));
+    let mut stale_doc = doc.clone();
+    stale_doc
+        .save_atomic(&pdir.join("snapshot.mrarch.json"))
+        .unwrap();
+    {
+        let mut log_f = fs::OpenOptions::new()
+            .append(true)
+            .open(pdir.join("changelog.jsonl"))
+            .unwrap();
+        log_f
+            .write_all(b"{\"revision\":999,\"incomplete_tail")
+            .unwrap();
+    }
+
+    let recovered = TeamworkStore::open(&store_dir).unwrap();
+    let rec_snap = recovered.snapshot(&pid).unwrap();
+    assert_eq!(rec_snap.revision, base_rev + 1);
+    if let BimElement::Column { height_mm, .. } = rec_snap.elements.get(&4).unwrap() {
+        assert!((*height_mm - 4_100.0).abs() < 1e-6);
+    } else {
+        panic!("expected replayed Column #4");
+    }
+
+    // 4. Interior changelog gap (`base_rev + 1` followed by `base_rev + 3`) must be rejected on open!
+    let bad_dir = dir.path.join("bad-gap-store");
+    fs::create_dir_all(bad_dir.join("gap")).unwrap();
+    doc.clone()
+        .save_atomic(&bad_dir.join("gap/snapshot.mrarch.json"))
+        .unwrap();
+    let gap_entry = crate::ChangeLogEntry {
+        revision: base_rev + 2, // skips `base_rev + 1`!
+        base_revision: base_rev + 1,
+        rebased: false,
+        user: "alice".into(),
+        timestamp_unix_ms: 0,
+        ops: vec![Op::SetSelection { ids: vec![1] }],
+        delta_report: doc.build_report(vec![], vec![], vec![]),
+    };
+    let mut gap_line = serde_json::to_vec(&gap_entry).unwrap();
+    gap_line.push(b'\n');
+    fs::write(bad_dir.join("gap/changelog.jsonl"), gap_line).unwrap();
+    assert!(TeamworkStore::open(&bad_dir).is_err());
+}
+
+#[test]
+fn c04_case_insensitive_project_keys_and_reserved_device_names() {
+    let dir = TempTeamworkDir::new("c04-case-and-devices");
+    let store = crate::TeamworkStore::open(&dir.path).unwrap();
+    let doc = build_teamwork_fixture_doc();
+
+    // Windows reserved device names rejected case-insensitively
+    for dev in [
+        "CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9",
+    ] {
+        assert!(
+            matches!(
+                store.publish_project(Some(dev.into()), doc.clone()),
+                Err(TeamworkError::BadRequest(_))
+            ),
+            "expected reserved device name '{dev}' to be rejected"
+        );
+    }
+
+    // Publish `Atrium`, mutate it, then attempt `atrium` -> rejected without clobbering!
+    let pub_resp = store
+        .publish_project(Some("Atrium".into()), doc.clone())
+        .unwrap();
+    assert_eq!(pub_resp.project_id, "Atrium");
+
+    store
+        .reserve(
+            "ATRIUM",
+            crate::ReserveRequest {
+                user: "alice".into(),
+                element_ids: vec![4],
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        store.publish_project(Some("atrium".into()), doc.clone()),
+        Err(TeamworkError::BadRequest(_))
+    ));
+    // Original reservation on `Atrium` is untouched and lookup is case-consistent
+    let joined = store.join("atrium", "bob").unwrap();
+    assert_eq!(
+        joined.reservations.get(&4).map(String::as_str),
+        Some("alice")
+    );
+
+    // Pre-existing unclaimed directory `PROJ-1` is skipped by generated IDs and rejected on explicit collision
+    fs::create_dir(dir.path.join("PROJ-1")).unwrap();
+    assert!(matches!(
+        store.publish_project(Some("proj-1".into()), doc.clone()),
+        Err(TeamworkError::BadRequest(_))
+    ));
+    let auto_pub = store.publish_project(None, doc).unwrap();
+    assert_ne!(auto_pub.project_id.to_ascii_lowercase(), "proj-1");
+}
+
+#[test]
+fn c05_rehosting_opening_validates_both_old_and_proposed_wall_groups() {
+    let dir = TempTeamworkDir::new("c05-rehost-groups");
+    let server = TeamworkServer::bind("127.0.0.1:0", &dir.path).unwrap();
+    let client = TeamworkClient::from_addr(server.addr());
+
+    let mut doc = build_teamwork_fixture_doc();
+    // Add a second Wall #10
+    doc.apply_op(Op::AddElement {
+        element: BimElement::Wall {
+            id: 10,
+            name: "North Wall".into(),
+            story_id: 1,
+            layer: "Walls".into(),
+            start: Vec2d::new(0.0, 8_000.0),
+            end: Vec2d::new(10_000.0, 8_000.0),
+            thickness_mm: 240.0,
+            height_mm: 3_300.0,
+            base_offset_mm: 0.0,
+            justification: WallJustification::Center,
+            exterior_side_left: true,
+            material: "Concrete".into(),
+        },
+    })
+    .unwrap();
+    let base_rev = doc.revision;
+    let pid = client.publish_project(&doc).unwrap().project_id;
+
+    // Alice reserves Wall #1 (+ openings #2, #3); Bob reserves Wall #10
+    client.reserve(&pid, "alice", &[1]).unwrap();
+    client.reserve(&pid, "bob", &[10]).unwrap();
+
+    // Reserve contention stays 409 ReservationConflict
+    assert!(matches!(
+        client.reserve(&pid, "alice", &[10]),
+        Err(TeamworkError::ReservationConflict { .. })
+    ));
+
+    // Alice tries to rehost Window #2 onto Bob's Wall #10 -> 403 UnauthorizedReservation with Bob as conflicting owner!
+    let mut rehosted_to_bob = doc.elements.get(&2).unwrap().clone();
+    if let BimElement::Opening { host_wall_id, .. } = &mut rehosted_to_bob {
+        *host_wall_id = 10;
+    }
+    let err = client
+        .send(
+            &pid,
+            &SendRequest::new(
+                "alice",
+                base_rev,
+                vec![Op::UpdateElement {
+                    element: rehosted_to_bob.clone(),
+                }],
+                false,
+            ),
+        )
+        .unwrap_err();
+    match err {
+        TeamworkError::UnauthorizedReservation { conflicts, .. } => {
+            assert_eq!(conflicts.get(&10).map(String::as_str), Some("bob"));
+        }
+        other => panic!("expected 403 UnauthorizedReservation, got {other:?}"),
+    }
+
+    // Verify zero mutation to revision and locks
+    let snap = client.fetch_snapshot(&pid).unwrap();
+    assert_eq!(snap.revision, base_rev);
+    assert_eq!(snap.reservations.get(&2).map(String::as_str), Some("alice"));
+    assert_eq!(snap.reservations.get(&10).map(String::as_str), Some("bob"));
+
+    // Bob releases Wall #10, leaving it unreserved -> Alice still gets 403 (unreserved target wall)!
+    client.release(&pid, "bob", &[10]).unwrap();
+    let err_unres = client
+        .send(
+            &pid,
+            &SendRequest::new(
+                "alice",
+                base_rev,
+                vec![Op::UpdateElement {
+                    element: rehosted_to_bob.clone(),
+                }],
+                false,
+            ),
+        )
+        .unwrap_err();
+    match err_unres {
+        TeamworkError::UnauthorizedReservation { unreserved_ids, .. } => {
+            assert_eq!(unreserved_ids, vec![10]);
+        }
+        other => panic!("expected unreserved Wall #10 error, got {other:?}"),
+    }
+
+    // Once Alice reserves Wall #10 as well, rehosting succeeds and keeps groups intact
+    client.reserve(&pid, "alice", &[10]).unwrap();
+    let ok = client
+        .send(
+            &pid,
+            &SendRequest::new(
+                "alice",
+                base_rev,
+                vec![Op::UpdateElement {
+                    element: rehosted_to_bob,
+                }],
+                false,
+            ),
+        )
+        .unwrap();
+    assert_eq!(ok.revision, base_rev + 1);
+    assert_eq!(ok.reservations.get(&10).map(String::as_str), Some("alice"));
+    assert_eq!(ok.reservations.get(&2).map(String::as_str), Some("alice"));
+
+    server.shutdown();
+}
+
+#[test]
+fn c06_concurrent_stories_compare_full_definitions_and_remap_add_and_update() {
+    use mrarch_core::Story;
+
+    let dir = TempTeamworkDir::new("c06-story-remap");
+    let server = TeamworkServer::bind("127.0.0.1:0", &dir.path).unwrap();
+    let client = TeamworkClient::from_addr(server.addr());
+
+    let doc = build_teamwork_fixture_doc();
+    let base_rev = doc.revision;
+    let pid = client.publish_project(&doc).unwrap().project_id;
+
+    // Alice adds Story #2 named "Level 2" at 3300 mm
+    client
+        .send(
+            &pid,
+            &SendRequest::new(
+                "alice",
+                base_rev,
+                vec![Op::AddStory {
+                    story: Story {
+                        id: 2,
+                        name: "Level 2".into(),
+                        elevation_mm: 3_300.0,
+                        height_mm: 3_300.0,
+                    },
+                }],
+                true,
+            ),
+        )
+        .unwrap();
+
+    // From stale base_rev, Bob adds Story #2 ALSO named "Level 2" but at 4200 mm,
+    // adds Column #6 on Story #2, AND subsequently updates Column #6 on Story #2!
+    let bob_col = BimElement::Column {
+        id: 6,
+        name: "Bob Mezzanine Column".into(),
+        story_id: 2,
+        layer: "Columns".into(),
+        center: Vec2d::new(1_000.0, 1_000.0),
+        width_mm: 300.0,
+        depth_mm: 300.0,
+        height_mm: 3_000.0,
+        circular: false,
+        material: "Steel".into(),
+    };
+    let mut bob_col_updated = bob_col.clone();
+    if let BimElement::Column { height_mm, .. } = &mut bob_col_updated {
+        *height_mm = 3_600.0;
+    }
+
+    client
+        .send(
+            &pid,
+            &SendRequest::new(
+                "bob",
+                base_rev,
+                vec![
+                    Op::AddStory {
+                        story: Story {
+                            id: 2,
+                            name: "Level 2".into(),
+                            elevation_mm: 4_200.0,
+                            height_mm: 3_300.0,
+                        },
+                    },
+                    Op::AddElement { element: bob_col },
+                    Op::UpdateElement {
+                        element: bob_col_updated,
+                    },
+                ],
+                true,
+            ),
+        )
+        .unwrap();
+
+    let snap = client.fetch_snapshot(&pid).unwrap();
+    // Alice's Story #2 must still be at 3300 mm, while Bob's Story was remapped to #3 at 4200 mm!
+    assert!((snap.stories.get(&2).unwrap().elevation_mm - 3_300.0).abs() < 1e-6);
+    assert!((snap.stories.get(&3).unwrap().elevation_mm - 4_200.0).abs() < 1e-6);
+    match snap.elements.get(&6).unwrap() {
+        BimElement::Column {
+            story_id,
+            height_mm,
+            ..
+        } => {
+            assert_eq!(
+                *story_id, 3,
+                "UpdateElement must preserve remapped story_id"
+            );
+            assert!((*height_mm - 3_600.0).abs() < 1e-6);
+        }
+        other => panic!("expected Column #6, got {other:?}"),
+    }
+
+    // Identical full Story definition deduplicates without allocating a 4th story
+    client
+        .send(
+            &pid,
+            &SendRequest::new(
+                "carol",
+                base_rev,
+                vec![Op::AddStory {
+                    story: Story {
+                        id: 2,
+                        name: "Level 2".into(),
+                        elevation_mm: 3_300.0,
+                        height_mm: 3_300.0,
+                    },
+                }],
+                true,
+            ),
+        )
+        .unwrap();
+    assert_eq!(client.fetch_snapshot(&pid).unwrap().stories.len(), 3);
+
+    server.shutdown();
+}
+
+#[test]
+fn c08_wait_and_shutdown_from_separate_threads_never_deadlock() {
+    use std::sync::Arc;
+
+    // Order A: wait() entered first on background thread, then shutdown() called with zero traffic
+    for bind_spec in ["127.0.0.1:0", "0.0.0.0:0"] {
+        let dir = TempTeamworkDir::new("c08-wait-then-shutdown");
+        let server = Arc::new(TeamworkServer::bind(bind_spec, &dir.path).unwrap());
+        let s_wait = Arc::clone(&server);
+        let waiter = thread::spawn(move || {
+            s_wait.wait();
+        });
+        thread::sleep(Duration::from_millis(20));
+        let t0 = std::time::Instant::now();
+        server.shutdown();
+        waiter.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    // Order B: shutdown() first, then wait(), plus optional IPv6 wildcard if supported by host OS
+    let dir2 = TempTeamworkDir::new("c08-shutdown-then-wait");
+    let server2 = Arc::new(TeamworkServer::bind("127.0.0.1:0", &dir2.path).unwrap());
+    server2.shutdown();
+    server2.wait();
+
+    if let Ok(v6_srv) = TeamworkServer::bind("[::]:0", &dir2.path) {
+        let v6_srv = Arc::new(v6_srv);
+        let v6_wait = Arc::clone(&v6_srv);
+        let h = thread::spawn(move || v6_wait.wait());
+        thread::sleep(Duration::from_millis(15));
+        v6_srv.shutdown();
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn c09_bounded_http_metadata_client_ipv6_localhost_error_mapping_and_worker_cap() {
+    use crate::http::{read_http_request_from, MAX_HEADER_BYTES};
+    use std::io::BufRead;
+
+    struct InstrumentedRepeater {
+        prefix: Vec<u8>,
+        fill_byte: u8,
+        total_len: usize,
+        pos: usize,
+        consumed: usize,
+    }
+
+    impl Read for InstrumentedRepeater {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = {
+                let avail = self.fill_buf()?;
+                let take = avail.len().min(buf.len());
+                buf[..take].copy_from_slice(&avail[..take]);
+                take
+            };
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for InstrumentedRepeater {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.pos >= self.total_len {
+                return Ok(&[]);
+            }
+            if self.pos < self.prefix.len() {
+                return Ok(&self.prefix[self.pos..]);
+            }
+            const BLOCK: [u8; 4096] = [b'A'; 4096];
+            debug_assert_eq!(self.fill_byte, b'A');
+            let rem = (self.total_len - self.pos).min(BLOCK.len());
+            Ok(&BLOCK[..rem])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+            self.consumed += amt;
+        }
+    }
+
+    // 1. 50 MiB header line without '\n' must stop immediately at MAX_HEADER_BYTES + 1!
+    let mut huge_hdr = InstrumentedRepeater {
+        prefix: b"GET /health HTTP/1.1\r\nX-Flood: ".to_vec(),
+        fill_byte: b'A',
+        total_len: 50 * 1024 * 1024,
+        pos: 0,
+        consumed: 0,
+    };
+    assert!(read_http_request_from(&mut huge_hdr).is_err());
+    assert!(
+        huge_hdr.consumed <= MAX_HEADER_BYTES + 1,
+        "consumed {} bytes > MAX_HEADER_BYTES + 1",
+        huge_hdr.consumed
+    );
+
+    // 2. Huge chunk-size extension line without '\n' stops at 4 KiB + 1!
+    let chunk_prefix =
+        b"POST /health HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=".to_vec();
+    let prefix_len = chunk_prefix.len();
+    let mut huge_chunk = InstrumentedRepeater {
+        prefix: chunk_prefix,
+        fill_byte: b'A',
+        total_len: 20 * 1024 * 1024,
+        pos: 0,
+        consumed: 0,
+    };
+    assert!(read_http_request_from(&mut huge_chunk).is_err());
+    assert!(huge_chunk.consumed <= prefix_len + 4097);
+
+    // 3. Repeated headers combine with ", " and incomplete header framing (missing final CRLF) is rejected
+    let valid_multi = b"GET /health HTTP/1.1\r\nX-Tag: alpha\r\nX-Tag: beta\r\n\r\n";
+    let parsed = read_http_request_from(&mut &valid_multi[..]).unwrap();
+    assert_eq!(
+        parsed.headers.get("x-tag").map(String::as_str),
+        Some("alpha, beta")
+    );
+    let truncated_hdr = b"GET /health HTTP/1.1\r\nHost: localhost\r\n";
+    assert!(read_http_request_from(&mut &truncated_hdr[..]).is_err());
+
+    // 4. Portless bracketed IPv6 URLs parse cleanly to `[::1]:80`
+    let ipv6_client = TeamworkClient::new("http://[::1]").unwrap();
+    assert_eq!(ipv6_client.host_authority(), "[::1]:80");
+    let ipv6_port_client = TeamworkClient::new("http://[::1]:7878/sub").unwrap();
+    assert_eq!(ipv6_port_client.host_authority(), "[::1]:7878");
+    assert!(TeamworkClient::new("http://[::1").is_err());
+
+    // 5. `http://localhost:<port>` connects cleanly to IPv4-only listener (falling back past `[::1]`),
+    // ProjectNotFound Display is not double-wrapped, ElementNotFound maps cleanly, and worker cap holds!
+    let dir = TempTeamworkDir::new("c09-live");
+    let server =
+        TeamworkServer::bind_with_options("127.0.0.1:0", &dir.path, 3, Duration::from_secs(5))
+            .unwrap();
+    let port = server.addr().port();
+    let localhost_client = TeamworkClient::new(format!("http://localhost:{port}"))
+        .unwrap()
+        .with_timeout(Duration::from_secs(3));
+    assert_eq!(localhost_client.health().unwrap().status, "ok");
+
+    let missing_err = localhost_client.join("missing", "alice").unwrap_err();
+    match &missing_err {
+        TeamworkError::ProjectNotFound(id) => assert_eq!(id, "missing"),
+        other => panic!("expected ProjectNotFound, got {other:?}"),
+    }
+    assert_eq!(missing_err.to_string(), "Project 'missing' not found");
+
+    let pid = localhost_client
+        .publish_project(&build_teamwork_fixture_doc())
+        .unwrap()
+        .project_id;
+    let elem_err = localhost_client.reserve(&pid, "alice", &[999]).unwrap_err();
+    assert!(
+        matches!(elem_err, TeamworkError::ElementNotFound(999)),
+        "expected ElementNotFound(999), got {elem_err:?}"
+    );
+
+    // Burst 12 concurrent requests against `max_workers = 3`
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let c = TeamworkClient::from_addr(server.addr());
+        handles.push(thread::spawn(move || {
+            assert_eq!(c.health().unwrap().status, "ok");
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(
+        server.peak_workers() <= 3,
+        "peak_workers {} exceeded cap 3",
+        server.peak_workers()
+    );
+
+    server.shutdown();
+}

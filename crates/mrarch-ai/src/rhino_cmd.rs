@@ -404,15 +404,66 @@ pub fn execute_rhino_command(doc: &mut Document, input: &str) -> Result<DeltaRep
 
 #[derive(Debug, Clone, Default)]
 struct CurveRegistry {
-    by_id: BTreeMap<ElementId, NurbsCurveData>,
+    by_id: BTreeMap<ElementId, (NurbsCurveData, BimElement)>,
+    archived: BTreeMap<ElementId, (NurbsCurveData, BimElement)>,
     order: Vec<ElementId>,
 }
 
 impl CurveRegistry {
-    fn record(&mut self, id: ElementId, curve: NurbsCurveData) {
-        self.by_id.insert(id, curve);
+    fn record(&mut self, id: ElementId, curve: NurbsCurveData, element_snapshot: BimElement) {
+        self.archived.remove(&id);
+        self.by_id.insert(id, (curve, element_snapshot));
         self.order.retain(|&eid| eid != id);
         self.order.push(id);
+    }
+
+    /// Prunes deleted/undone entries, restores `REDO`-recovered entries, and refreshes
+    /// curves whose live `BimElement` was moved/rotated/edited.
+    fn reconcile_with_doc(&mut self, doc: &Document) {
+        let keys: Vec<ElementId> = self.by_id.keys().copied().collect();
+        for id in keys {
+            match doc.elements.get(&id) {
+                None => {
+                    if let Some(entry) = self.by_id.remove(&id) {
+                        self.archived.insert(id, entry);
+                    }
+                    self.order.retain(|&eid| eid != id);
+                }
+                Some(live_el) => {
+                    let unchanged = self.by_id.get(&id).is_some_and(|(_, snap)| snap == live_el);
+                    if !unchanged {
+                        if let Some(fresh_crv) = extract_element_profile_curve(doc, live_el) {
+                            self.by_id.insert(id, (fresh_crv, live_el.clone()));
+                        } else {
+                            self.by_id.remove(&id);
+                            self.order.retain(|&eid| eid != id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let arch_keys: Vec<ElementId> = self.archived.keys().copied().collect();
+        for id in arch_keys {
+            if let Some(live_el) = doc.elements.get(&id) {
+                let matches_arch = self
+                    .archived
+                    .get(&id)
+                    .is_some_and(|(_, snap)| snap == live_el);
+                if matches_arch {
+                    if let Some(entry) = self.archived.remove(&id) {
+                        self.by_id.insert(id, entry);
+                        if !self.order.contains(&id) {
+                            self.order.push(id);
+                        }
+                    }
+                } else {
+                    self.archived.remove(&id);
+                }
+            }
+        }
+
+        self.order.retain(|id| self.by_id.contains_key(id));
     }
 }
 
@@ -452,7 +503,7 @@ impl RhinoCommandExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .by_id
             .get(&id)
-            .cloned()
+            .map(|(crv, _)| crv.clone())
     }
 
     pub fn reset_cursor(&self) {
@@ -1442,10 +1493,11 @@ fn execute_single_statement(
         return Err(RhinoCmdError::EmptyCommand);
     };
 
+    curves.reconcile_with_doc(doc);
     let cmd_upper = head.to_ascii_uppercase();
     let args = ParsedArgs::from_tokens(rest);
 
-    match cmd_upper.as_str() {
+    let res = match cmd_upper.as_str() {
         "WA" | "WALL" => cmd_wall(doc, &args, cursor),
         "REC" | "RECTWALL" | "RECT" => cmd_rect_wall(doc, &args, cursor),
         "WIN" | "WINDOW" => cmd_opening(
@@ -1502,7 +1554,9 @@ fn execute_single_statement(
             Ok(net)
         }
         _ => Err(RhinoCmdError::UnknownCommand(head.clone())),
-    }
+    };
+    curves.reconcile_with_doc(doc);
+    res
 }
 
 fn is_coord_token(tok: &str) -> bool {
@@ -2804,10 +2858,36 @@ fn cmd_circle(
         }
     };
 
-    let report = doc.apply_op(Op::AddElement { element })?;
-    curves.record(id, curve);
+    let report = doc.apply_op(Op::AddElement {
+        element: element.clone(),
+    })?;
+    curves.record(id, curve, element);
     *cursor = Vec2d::new(center.x, center.y);
     Ok(report)
+}
+
+fn resolve_curve_extrude_distance(
+    command: &'static str,
+    args: &ParsedArgs,
+    keys: &[&str],
+    default_mm: f64,
+) -> Result<f64, RhinoCmdError> {
+    if let Some(raw) = args.get_opt(keys) {
+        let dist = parse_length_mm(raw).map_err(|e| RhinoCmdError::Syntax {
+            command,
+            reason: e.to_string(),
+        })?;
+        if !dist.is_finite() || dist.abs() <= 1e-3 {
+            return Err(RhinoCmdError::Core(
+                mrarch_core::CoreError::InvalidGeometry(format!(
+                    "{command} explicit extrude distance must be non-zero to build a valid 3D NurbsSurface"
+                )),
+            ));
+        }
+        Ok(dist)
+    } else {
+        Ok(default_mm)
+    }
 }
 
 fn cmd_arc(
@@ -2861,26 +2941,51 @@ fn cmd_arc(
             .map(String::as_str)
             .or_else(|| args.get_opt(&["start", "a0", "start_deg"]))
             .unwrap_or("0");
-        let end_raw = args
-            .positional
-            .get(3)
-            .map(String::as_str)
-            .or_else(|| args.get_opt(&["end", "a1", "end_deg", "sweep"]))
-            .unwrap_or("180");
         let start_deg = parse_angle_deg(start_raw).map_err(|e| RhinoCmdError::Syntax {
             command: "ARC",
             reason: e,
         })?;
-        let end_deg = parse_angle_deg(end_raw).map_err(|e| RhinoCmdError::Syntax {
-            command: "ARC",
-            reason: e,
-        })?;
+
+        let end_opt = args
+            .positional
+            .get(3)
+            .map(String::as_str)
+            .or_else(|| args.get_opt(&["end", "a1", "end_deg"]));
+        let sweep_opt = args.get_opt(&["sweep", "sweep_deg", "delta"]);
+
+        if end_opt.is_some() && sweep_opt.is_some() {
+            return Err(RhinoCmdError::Syntax {
+                command: "ARC",
+                reason: "cannot specify both end=... and sweep=... simultaneously".into(),
+            });
+        }
+
+        let end_deg = if let Some(sweep_raw) = sweep_opt {
+            let sweep_deg = parse_angle_deg(sweep_raw).map_err(|e| RhinoCmdError::Syntax {
+                command: "ARC",
+                reason: e,
+            })?;
+            start_deg + sweep_deg
+        } else if let Some(end_raw) = end_opt {
+            parse_angle_deg(end_raw).map_err(|e| RhinoCmdError::Syntax {
+                command: "ARC",
+                reason: e,
+            })?
+        } else {
+            180.0
+        };
+
         let crv = build_nurbs_arc_curve(center, radius, start_deg, end_deg)?;
         (crv, Vec2d::new(center.x, center.y))
     };
 
     let thickness_mm = args.get_len("ARC", &["thick", "thickness", "t"], 0.0)?;
-    let span_dist = args.get_len("ARC", &["extrude", "w", "width", "depth", "h"], 600.0)?;
+    let span_dist = resolve_curve_extrude_distance(
+        "ARC",
+        args,
+        &["extrude", "w", "width", "depth", "h"],
+        600.0,
+    )?;
     let extrude_vec = default_curve_extrude_vec(&curve, span_dist);
     let surface = build_nurbs_extruded_curve_surface(&curve, extrude_vec, thickness_mm)?;
 
@@ -2895,23 +3000,24 @@ fn cmd_arc(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("NURBS Arc {id}"));
 
+    let element = BimElement::NurbsSurface {
+        id,
+        name,
+        story_id,
+        layer: "Roofs".into(),
+        surface,
+        material,
+    };
     let report = doc.apply_op(Op::AddElement {
-        element: BimElement::NurbsSurface {
-            id,
-            name,
-            story_id,
-            layer: "Roofs".into(),
-            surface,
-            material,
-        },
+        element: element.clone(),
     })?;
-    curves.record(id, curve);
+    curves.record(id, curve, element);
     *cursor = new_cursor;
     Ok(report)
 }
 
 fn default_curve_extrude_vec(curve: &NurbsCurveData, dist_mm: f64) -> Vec3d {
-    let mag = if dist_mm.abs() > 1e-3 { dist_mm } else { 300.0 };
+    let mag = dist_mm;
     let Some(bb) = curve.control_bbox() else {
         return Vec3d::new(0.0, 0.0, mag);
     };
@@ -2963,7 +3069,8 @@ fn cmd_interp_crv(
 
     let curve = build_nurbs_interp_curve(&pts, req_deg)?;
     let thickness_mm = args.get_len("INTERPCRV", &["thick", "thickness", "t"], 0.0)?;
-    let extrude_dist = args.get_len("INTERPCRV", &["extrude", "w", "width", "h"], 300.0)?;
+    let extrude_dist =
+        resolve_curve_extrude_distance("INTERPCRV", args, &["extrude", "w", "width", "h"], 300.0)?;
     let extrude_vec = default_curve_extrude_vec(&curve, extrude_dist);
     let surface = build_nurbs_extruded_curve_surface(&curve, extrude_vec, thickness_mm)?;
 
@@ -2978,17 +3085,18 @@ fn cmd_interp_crv(
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("NURBS Curve {id}"));
 
+    let element = BimElement::NurbsSurface {
+        id,
+        name,
+        story_id,
+        layer: "Roofs".into(),
+        surface,
+        material,
+    };
     let report = doc.apply_op(Op::AddElement {
-        element: BimElement::NurbsSurface {
-            id,
-            name,
-            story_id,
-            layer: "Roofs".into(),
-            surface,
-            material,
-        },
+        element: element.clone(),
     })?;
-    curves.record(id, curve);
+    curves.record(id, curve, element);
     *cursor = local_anchor;
     Ok(report)
 }
@@ -3036,9 +3144,16 @@ fn cmd_loft(
         }
         built
     } else {
+        curves.reconcile_with_doc(doc);
+        let live_selection: Vec<ElementId> = doc
+            .active_selection
+            .iter()
+            .copied()
+            .filter(|id| doc.elements.contains_key(id))
+            .collect();
         let target_ids: Vec<ElementId> = if args.positional.is_empty() {
-            if doc.active_selection.len() >= 2 {
-                doc.active_selection.clone()
+            if live_selection.len() >= 2 {
+                live_selection
             } else if curves.order.len() >= 2 {
                 curves.order.clone()
             } else {
@@ -3069,11 +3184,17 @@ fn cmd_loft(
 
         let mut extracted = Vec::with_capacity(target_ids.len());
         for id in target_ids {
-            if let Some(crv) = curves.by_id.get(&id).cloned() {
+            // Resolve from live `doc.elements` FIRST so moves, rotations, deletes, and undos are always respected!
+            let Some(live_el) = doc.elements.get(&id) else {
+                return Err(RhinoCmdError::Core(
+                    mrarch_core::CoreError::ElementNotFound(id),
+                ));
+            };
+            if let Some(crv) = extract_element_profile_curve(doc, live_el) {
                 extracted.push(crv);
-            } else if let Some(el) = doc.elements.get(&id) {
-                if let Some(crv) = extract_element_profile_curve(doc, el) {
-                    extracted.push(crv);
+            } else if let Some((cached_crv, snap_el)) = curves.by_id.get(&id) {
+                if snap_el == live_el {
+                    extracted.push(cached_crv.clone());
                 } else {
                     return Err(RhinoCmdError::Syntax {
                         command: "LOFT",
@@ -3081,9 +3202,10 @@ fn cmd_loft(
                     });
                 }
             } else {
-                return Err(RhinoCmdError::Core(
-                    mrarch_core::CoreError::ElementNotFound(id),
-                ));
+                return Err(RhinoCmdError::Syntax {
+                    command: "LOFT",
+                    reason: format!("element #{id} has no extractable NURBS profile curve"),
+                });
             }
         }
         extracted
@@ -3844,5 +3966,94 @@ mod tests {
         assert_eq!(doc.revision, 0);
         assert!(doc.elements.is_empty());
         assert!(exec.recorded_curve(1).is_none());
+    }
+
+    #[test]
+    fn c17_c18_c20_loft_live_geometry_prune_ghosts_rational_3section_and_arc_sweep_extrude_zero() {
+        use crate::nurbs_geom::{eval_nurbs_curve, eval_nurbs_surface};
+
+        // 1. C17: Moving Circle #2 before LOFT 1 2 shifts the lofted top rim center to X = 500
+        let mut doc = Document::new("LoftLiveMove");
+        let exec = RhinoCommandExecutor::new();
+        exec.execute_text(&mut doc, "CIRCLE 0,0,0 1000").unwrap();
+        exec.execute_text(&mut doc, "CIRCLE 0,0,3000 1000").unwrap();
+        exec.execute_text(&mut doc, "M 2 500,0,0").unwrap();
+        let loft_rep = exec.execute_text(&mut doc, "LOFT 1 2").unwrap();
+        let loft_id = loft_rep.added_ids[0];
+        if let BimElement::NurbsSurface { surface, .. } = doc.elements.get(&loft_id).unwrap() {
+            let p_east = eval_nurbs_surface(surface, 0.0, 1.0);
+            let p_west = eval_nurbs_surface(surface, 0.5, 1.0);
+            let top_center_x = 0.5 * (p_east.x + p_west.x);
+            assert!(
+                (top_center_x - 500.0).abs() < 1e-4,
+                "expected top rim centered at X=500, got {top_center_x}"
+            );
+        } else {
+            panic!("expected lofted NurbsSurface");
+        }
+
+        // Deleting or undoing a profile prunes CurveRegistry so implicit `LOFT` never lofts ghost curves
+        let mut ghost_doc = Document::new("LoftPruneGhost");
+        let exec2 = RhinoCommandExecutor::new();
+        exec2
+            .execute_text(&mut ghost_doc, "CIRCLE 0,0,0 2000")
+            .unwrap();
+        exec2
+            .execute_text(&mut ghost_doc, "CIRCLE 0,0,3000 1500")
+            .unwrap();
+        exec2.execute_text(&mut ghost_doc, "DEL 2").unwrap();
+        assert!(exec2.recorded_curve(2).is_none());
+        assert!(exec2.execute_text(&mut ghost_doc, "LOFT").is_err());
+        assert!(exec2.execute_text(&mut ghost_doc, "LOFT 1 2").is_err());
+
+        exec2
+            .execute_text(&mut ghost_doc, "CIRCLE 0,0,3000 1500")
+            .unwrap();
+        exec2.execute_text(&mut ghost_doc, "UNDO").unwrap();
+        assert!(exec2.execute_text(&mut ghost_doc, "LOFT").is_err());
+        exec2.execute_text(&mut ghost_doc, "REDO").unwrap();
+        assert!(exec2.execute_text(&mut ghost_doc, "LOFT").is_ok());
+
+        // 2. C18: 3-section rational LOFT (`r = 3000, 1000, 3000`) hits `r = 1000` waist at `v = 0.5`
+        let mut waist_doc = Document::new("LoftRationalWaist");
+        let exec3 = RhinoCommandExecutor::new();
+        exec3
+            .execute_text(
+                &mut waist_doc,
+                "CIRCLE 0,0,0 3000; CIRCLE 0,0,2000 1000; CIRCLE 0,0,4000 3000; LOFT 1 2 3",
+            )
+            .unwrap();
+        if let BimElement::NurbsSurface { surface, .. } = waist_doc.elements.get(&4).unwrap() {
+            let waist_pt = eval_nurbs_surface(surface, 0.0, 0.5);
+            let waist_r = (waist_pt.x * waist_pt.x + waist_pt.y * waist_pt.y).sqrt();
+            assert!((waist_r - 1000.0).abs() < 1e-4, "got waist_r={waist_r}");
+        } else {
+            panic!("expected 3-section lofted NurbsSurface");
+        }
+
+        // 3. C20: `ARC 0,0 1000 start=30 sweep=90` constructs a 90-deg delta (30 -> 120 deg),
+        // and explicit `extrude=0` on ARC / INTERPCRV is rejected instead of silently building 300 mm!
+        let mut arc_doc = Document::new("ArcSweepAndZeroExtrude");
+        let exec4 = RhinoCommandExecutor::new();
+        exec4
+            .execute_text(&mut arc_doc, "ARC 0,0 1000 start=30 sweep=90")
+            .unwrap();
+        let crv = exec4.recorded_curve(1).unwrap();
+        let p_start = eval_nurbs_curve(&crv, 0.0);
+        let p_end = eval_nurbs_curve(&crv, 1.0);
+        let ang_start = p_start.y.atan2(p_start.x).to_degrees();
+        let ang_end = p_end.y.atan2(p_end.x).to_degrees();
+        assert!((ang_start - 30.0).abs() < 1e-5, "got start={ang_start}");
+        assert!((ang_end - 120.0).abs() < 1e-5, "got end={ang_end}");
+
+        assert!(exec4
+            .execute_text(&mut arc_doc, "INTERPCRV 0,0 1000,0 2000,500 extrude=0")
+            .is_err());
+        assert!(exec4
+            .execute_text(&mut arc_doc, "ARC 0,0 1000 0 90 extrude=0")
+            .is_err());
+        assert!(exec4
+            .execute_text(&mut arc_doc, "ARC 0,0 2000 0 720")
+            .is_err());
     }
 }

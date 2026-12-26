@@ -164,6 +164,8 @@ pub struct SendResponse {
     pub rebased: bool,
     pub delta_report: DeltaReport,
     pub reservations: BTreeMap<ElementId, String>,
+    #[serde(default)]
+    pub id_remap: BTreeMap<ElementId, ElementId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
