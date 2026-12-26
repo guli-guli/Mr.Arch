@@ -1,13 +1,16 @@
 use crate::graph_drawer::GraphCanvasState;
-use crate::studio::{ActiveTool, AxisLock, SectionMode, StudioApp, StudioKey};
+use crate::studio::{
+    handle_studio_hotkey, ActiveTool, AxisLock, OSnapState, SectionMode, StudioApp, StudioKey,
+    TeamworkStatus, TeamworkUiBridge, ViewportLayout, ViewportPane, SKETCHUP_SHORTCUTS,
+};
 use crate::viewport_gl::{
-    build_gl_mesh_buffers, expand_clipped_line_segments, GlLineSegment, LINE_FRAG_GLSL,
-    LINE_VERT_GLSL, MESH_FRAG_GLSL, MESH_VERT_GLSL,
+    build_gl_line_segments, build_gl_mesh_buffers, expand_clipped_line_segments, GlLineSegment,
+    LINE_FRAG_GLSL, LINE_VERT_GLSL, MESH_FRAG_GLSL, MESH_VERT_GLSL,
 };
 use crate::watch::{FileWatcher, WatchEvent};
 use mrarch_core::{
-    BimElement, BodyMesh, CameraPreset, Document, ElementCategory, NprStyle, Op, SectionPlane,
-    Vec2d, Vec3d, WallJustification,
+    BimElement, BodyMesh, CameraPreset, Document, EdgeKind, ElementCategory, ElementId,
+    FeatureEdge, NprStyle, Op, SectionPlane, Vec2d, Vec3d, WallJustification,
 };
 use mrarch_render::{clip_bodies_for_render, CameraState, StylePalette};
 use std::fs;
@@ -750,4 +753,595 @@ fn default_backends_support_rhino_aliases_and_window_opening_section_cut() {
         opts_after.camera_state.unwrap().ortho_half_height
             < opts_before.camera_state.unwrap().ortho_half_height * 0.6
     );
+}
+
+#[test]
+fn all_sketchup_single_key_shortcuts_activate_expected_tools_and_table_is_complete() {
+    let mut app = StudioApp::new_headless(Document::new("SketchUp Shortcuts"));
+    let cases = [
+        (StudioKey::Space, ActiveTool::Select),
+        (StudioKey::KeyL, ActiveTool::Wall),
+        (StudioKey::KeyR, ActiveTool::Rect),
+        (StudioKey::KeyC, ActiveTool::Circle),
+        (StudioKey::KeyA, ActiveTool::Arc),
+        (StudioKey::KeyP, ActiveTool::PushPull),
+        (StudioKey::KeyM, ActiveTool::Move),
+        (StudioKey::KeyQ, ActiveTool::Rotate),
+        (StudioKey::KeyS, ActiveTool::Scale),
+        (StudioKey::KeyF, ActiveTool::Offset),
+        (StudioKey::KeyT, ActiveTool::TapeMeasure),
+        (StudioKey::KeyE, ActiveTool::Eraser),
+        (StudioKey::KeyB, ActiveTool::PaintBucket),
+        (StudioKey::KeyO, ActiveTool::Orbit),
+        (StudioKey::KeyH, ActiveTool::Pan),
+        (StudioKey::KeyZ, ActiveTool::Zoom),
+    ];
+
+    for (key, expected_tool) in cases {
+        // Blocked when text_input_focused == true
+        let prev = app.active_tool;
+        assert!(
+            !handle_studio_hotkey(&mut app, key, false, false, false, true),
+            "Key {key:?} must not fire while text input is focused"
+        );
+        assert_eq!(app.active_tool, prev);
+
+        // Fires cleanly when viewport has focus
+        assert!(
+            handle_studio_hotkey(&mut app, key, false, false, false, false),
+            "Key {key:?} should activate {expected_tool:?}"
+        );
+        assert_eq!(app.active_tool, expected_tool);
+    }
+
+    assert!(
+        SKETCHUP_SHORTCUTS.len() >= 18,
+        "SKETCHUP_SHORTCUTS table must document all SketchUp & Rhino Studio keys"
+    );
+    for required_key in [
+        "Space",
+        "L",
+        "R",
+        "C",
+        "A",
+        "P",
+        "M",
+        "Q",
+        "S",
+        "F",
+        "T",
+        "E",
+        "B",
+        "O",
+        "H",
+        "Z",
+        "Alt+1..4",
+        "Cmd/Ctrl+4",
+    ] {
+        assert!(
+            SKETCHUP_SHORTCUTS.iter().any(|e| e.key == required_key),
+            "SKETCHUP_SHORTCUTS missing entry for {required_key}"
+        );
+    }
+}
+
+#[test]
+fn sketchup_arrow_keys_lock_x_y_z_and_perpendicular_free() {
+    let mut app = StudioApp::new_headless(Document::new("Arrows"));
+    assert_eq!(app.axis_lock, AxisLock::Free);
+
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::ArrowRight,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.axis_lock, AxisLock::X);
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::ArrowLeft,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.axis_lock, AxisLock::Y);
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::ArrowUp,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.axis_lock, AxisLock::Z);
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::ArrowDown,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.axis_lock, AxisLock::Perpendicular);
+    // Second ArrowDown toggles back to Free
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::ArrowDown,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.axis_lock, AxisLock::Free);
+
+    // Gated on !text_input_focused
+    assert!(!handle_studio_hotkey(
+        &mut app,
+        StudioKey::ArrowRight,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert_eq!(app.axis_lock, AxisLock::Free);
+}
+
+#[test]
+fn shift_z_zoom_extents_and_slash_colon_cmd_k_focus_command_bar() {
+    let mut app = StudioApp::new_headless(Document::new("Zoom & Command Focus"));
+    app.submit_command("demo").unwrap();
+
+    // Zoom way out, then press Shift+Z -> Zoom Extents refits camera tightly
+    app.camera.ortho_half_height = 90_000.0;
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyZ,
+        false,
+        false,
+        true,
+        false
+    ));
+    assert!(
+        app.camera.ortho_half_height < 20_000.0,
+        "Shift+Z must fit camera to scene bounds, got {}",
+        app.camera.ortho_half_height
+    );
+
+    // `/` and `:` focus Command Bar when viewport focused, ignored when typing in text input
+    assert!(!handle_studio_hotkey(
+        &mut app,
+        StudioKey::Slash,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert!(!app.command_focus_requested);
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::Slash,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(app.command_focus_requested);
+
+    app.command_focus_requested = false;
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::Colon,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(app.command_focus_requested);
+
+    // Cmd/Ctrl+K focuses Command Bar even while another input has focus
+    app.command_focus_requested = false;
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyK,
+        false,
+        true,
+        false,
+        true
+    ));
+    assert!(app.command_focus_requested);
+}
+
+#[test]
+fn eraser_shortcut_deletes_selected_wall_and_hosted_opening_safely_with_undo() {
+    let mut app = StudioApp::new_headless(Document::new("Eraser Test"));
+    app.submit_command("WA 0,0 6m,0 3.3m").unwrap();
+    app.submit_command("WIN 1 1.5m 1.2m 0.9m").unwrap();
+    assert_eq!(app.doc.elements.len(), 2);
+
+    // Select both wall #1 and hosted window #2; Eraser must handle cascade safely without rollback
+    app.doc.active_selection = vec![1, 2];
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyE,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.active_tool, ActiveTool::Eraser);
+    assert!(app.doc.elements.is_empty());
+    assert!(app.doc.active_selection.is_empty());
+
+    // Undo restores both elements cleanly
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyZ,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert_eq!(app.doc.elements.len(), 2);
+}
+
+#[test]
+fn vcb_digits_and_unit_suffixes_never_collide_with_sketchup_shortcuts() {
+    let mut app = StudioApp::new_headless(Document::new("VCB Zero Collision"));
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyL,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.active_tool, ActiveTool::Wall);
+
+    // Bare digits 1..4 stay 100% free for focusless VCB entry (`3600`, `2.4m`)
+    for d in [
+        StudioKey::Digit1,
+        StudioKey::Digit2,
+        StudioKey::Digit3,
+        StudioKey::Digit4,
+    ] {
+        assert!(!handle_studio_hotkey(
+            &mut app, d, false, false, false, false
+        ));
+    }
+    assert_eq!(app.style, NprStyle::TechnicalPen);
+    assert_eq!(app.active_tool, ActiveTool::Wall);
+
+    // While actively entering `2.4m` into VCB, pressing `M` must NOT switch tool to Move!
+    for ch in "2.4".chars() {
+        assert!(app.handle_vcb_text_char(ch, false));
+    }
+    assert!(!handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyM,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.active_tool, ActiveTool::Wall);
+    assert!(app.handle_vcb_text_char('m', false));
+    assert_eq!(app.vcb_input, "2.4m");
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::Enter,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.doc.elements.len(), 1);
+    assert!(app.vcb_input.is_empty());
+
+    // Once VCB is empty again, `M` immediately activates Move!
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::KeyM,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.active_tool, ActiveTool::Move);
+}
+
+#[test]
+fn cmd_ctrl_4_and_double_click_maximize_restore_quad_four_viewport_layout() {
+    let mut app = StudioApp::new_headless(Document::new("Quad Viewport"));
+    assert_eq!(app.viewport_layout, ViewportLayout::Single);
+
+    // Cmd/Ctrl+4 toggles into Rhino 4-Viewport mode (while bare 4 stays free for VCB)
+    assert!(!handle_studio_hotkey(
+        &mut app,
+        StudioKey::Digit4,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert_eq!(app.viewport_layout, ViewportLayout::Single);
+
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::Digit4,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert_eq!(app.viewport_layout, ViewportLayout::QuadFourView);
+
+    // Double-clicking `[Top]` maximizes Top pane into Single mode
+    app.toggle_maximize_viewport(ViewportPane::Top);
+    assert_eq!(app.viewport_layout, ViewportLayout::Single);
+    assert_eq!(app.active_viewport, ViewportPane::Top);
+    assert_eq!(app.cplane_label, "World Top");
+    assert!(app.camera.orthographic);
+
+    // Double-clicking `[Top]` again restores 4-Viewport mode
+    app.toggle_maximize_viewport(ViewportPane::Top);
+    assert_eq!(app.viewport_layout, ViewportLayout::QuadFourView);
+
+    // Double-clicking `[Front]` and `[Right]` updates active pane & CPlane label
+    app.toggle_maximize_viewport(ViewportPane::Front);
+    assert_eq!(app.viewport_layout, ViewportLayout::Single);
+    assert_eq!(app.active_viewport, ViewportPane::Front);
+    assert_eq!(app.cplane_label, "World Front");
+
+    app.toggle_maximize_viewport(ViewportPane::Right);
+    assert_eq!(app.viewport_layout, ViewportLayout::QuadFourView);
+    assert_eq!(app.cplane_label, "World Right");
+
+    // Cmd/Ctrl+4 returns to Single
+    assert!(handle_studio_hotkey(
+        &mut app,
+        StudioKey::Digit4,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert_eq!(app.viewport_layout, ViewportLayout::Single);
+}
+
+#[test]
+fn quad_viewport_panes_keep_independent_cameras_and_sync_active_camera() {
+    let mut app = StudioApp::new_headless(Document::new("Independent Quad Cameras"));
+    app.submit_command("demo").unwrap();
+    app.toggle_viewport_layout();
+    assert_eq!(app.viewport_layout, ViewportLayout::QuadFourView);
+
+    let orig_top = app.viewport_camera(ViewportPane::Top);
+    let orig_front = app.viewport_camera(ViewportPane::Front);
+    let orig_right = app.viewport_camera(ViewportPane::Right);
+
+    // Mutate Perspective camera; Top/Front/Right must remain untouched
+    app.quad_cameras[ViewportPane::Perspective.index()].orbit(0.6, 0.25);
+    assert_eq!(app.viewport_camera(ViewportPane::Top), orig_top);
+    assert_eq!(app.viewport_camera(ViewportPane::Front), orig_front);
+    assert_eq!(app.viewport_camera(ViewportPane::Right), orig_right);
+
+    app.set_active_viewport(ViewportPane::Front);
+    assert_eq!(app.camera, orig_front);
+}
+
+#[test]
+fn osnap_state_defaults_and_toggles_work_cleanly() {
+    let mut app = StudioApp::new_headless(Document::new("OSnap Test"));
+    assert_eq!(app.cplane_label, "World Top");
+    assert_eq!(app.osnap, OSnapState::default());
+    assert!(
+        app.osnap.end
+            && app.osnap.mid
+            && app.osnap.cen
+            && app.osnap.int
+            && app.osnap.perp
+            && app.osnap.grid
+    );
+    assert!(!app.osnap.ortho && app.osnap.smart_track);
+
+    app.osnap.ortho = true;
+    app.osnap.grid = false;
+    assert!(app.osnap.ortho && !app.osnap.grid);
+}
+
+#[test]
+fn teamwork_offline_mode_reads_and_updates_doc_reservations() {
+    let mut doc = Document::new("Offline Teamwork");
+    doc.teamwork_project_id = Some("proj-mist-01".into());
+    doc.reservations.insert(99, "Lin".into());
+
+    let mut app = StudioApp::new_headless(doc);
+    app.submit_command("WA 0,0 5m,0").unwrap();
+    app.teamwork_username = "Bo".into();
+
+    let summary = app.teamwork_summary();
+    assert!(!summary.connected);
+    assert_eq!(summary.project_id.as_deref(), Some("proj-mist-01"));
+    assert_eq!(summary.reserved_count, 1);
+
+    // Offline Join and Send & Receive return clear offline errors without panicking
+    assert!(app.teamwork_join().is_err());
+    assert!(app.teamwork_send_and_receive().is_err());
+
+    // Reserve element #1 locally for Bo
+    app.doc.active_selection = vec![1];
+    let st = app.teamwork_reserve_selected().unwrap();
+    assert_eq!(st.reserved_count, 2);
+    assert_eq!(app.doc.reservations.get(&1).map(String::as_str), Some("Bo"));
+
+    // Release All removes only Bo's reservations (Lin's #99 remains intact)
+    let st2 = app.teamwork_release_all().unwrap();
+    assert_eq!(st2.reserved_count, 1);
+    assert!(!app.doc.reservations.contains_key(&1));
+    assert_eq!(
+        app.doc.reservations.get(&99).map(String::as_str),
+        Some("Lin")
+    );
+}
+
+struct MockTeamworkBridge {
+    connected: bool,
+    server_url: String,
+    username: String,
+    sync_calls: usize,
+}
+
+impl TeamworkUiBridge for MockTeamworkBridge {
+    fn join(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        self.connected = true;
+        self.server_url = server_url.to_string();
+        self.username = username.to_string();
+        doc.teamwork_project_id = Some("live-proj-42".into());
+        Ok(self.status(doc))
+    }
+
+    fn reserve(
+        &mut self,
+        element_ids: &[ElementId],
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        for &id in element_ids {
+            doc.reservations.insert(id, username.to_string());
+        }
+        Ok(self.status(doc))
+    }
+
+    fn send_and_receive(
+        &mut self,
+        _username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        self.sync_calls += 1;
+        Ok(self.status(doc))
+    }
+
+    fn release_all(
+        &mut self,
+        username: &str,
+        doc: &mut Document,
+    ) -> Result<TeamworkStatus, String> {
+        doc.reservations.retain(|_, owner| owner != username);
+        Ok(self.status(doc))
+    }
+
+    fn status(&self, doc: &Document) -> TeamworkStatus {
+        TeamworkStatus {
+            connected: self.connected,
+            server_url: self.server_url.clone(),
+            username: self.username.clone(),
+            project_id: doc.teamwork_project_id.clone(),
+            active_users: vec![self.username.clone()],
+            reserved_count: doc.reservations.len(),
+            last_sync_revision: doc.revision,
+            message: format!(
+                "{} · syncs={} · reserved={}",
+                if self.connected { "Connected" } else { "Idle" },
+                self.sync_calls,
+                doc.reservations.len()
+            ),
+        }
+    }
+}
+
+#[test]
+fn teamwork_ui_bridge_trait_hooks_join_reserve_sync_and_release() {
+    let mut app = StudioApp::new_headless(Document::new("Live Teamwork Bridge"));
+    app.submit_command("WA 0,0 6m,0").unwrap();
+    app.teamwork_server_url = "http://127.0.0.1:9001".into();
+    app.teamwork_username = "MistLead".into();
+    app.set_teamwork_bridge(Box::new(MockTeamworkBridge {
+        connected: false,
+        server_url: String::new(),
+        username: String::new(),
+        sync_calls: 0,
+    }));
+
+    let s1 = app.teamwork_join().unwrap();
+    assert!(s1.connected);
+    assert_eq!(s1.project_id.as_deref(), Some("live-proj-42"));
+
+    app.doc.active_selection = vec![1];
+    let s2 = app.teamwork_reserve_selected().unwrap();
+    assert_eq!(s2.reserved_count, 1);
+
+    let s3 = app.teamwork_send_and_receive().unwrap();
+    assert!(s3.message.contains("syncs=1"));
+
+    let s4 = app.teamwork_release_all().unwrap();
+    assert_eq!(s4.reserved_count, 0);
+}
+
+#[test]
+fn gl_line_segments_style_isocurves_thinner_and_translucent_with_world_axes() {
+    let mut body = BodyMesh::from_box(
+        1,
+        "NURBS Shell",
+        ElementCategory::NurbsSurface,
+        [235, 232, 224, 255],
+        Vec3d::ZERO,
+        Vec3d::new(3000.0, 2000.0, 2000.0),
+    );
+    body.edges.push(FeatureEdge {
+        a: Vec3d::new(1500.0, 0.0, 0.0),
+        b: Vec3d::new(1500.0, 0.0, 2000.0),
+        kind: EdgeKind::Isocurve,
+        normal_a: Some(Vec3d::NEG_Y),
+        normal_b: Some(Vec3d::NEG_Y),
+    });
+
+    let scene = clip_bodies_for_render(&[body], &SectionPlane::default());
+    let cam = CameraState::from_preset(CameraPreset::IsometricNE, scene.bbox, 4.0 / 3.0);
+    let frame = cam.build_frame(4.0 / 3.0, scene.bbox.map(|b| b.center()));
+
+    for style in [NprStyle::TechnicalPen, NprStyle::Blueprint] {
+        let pal = StylePalette::for_style(style);
+        let segs = build_gl_line_segments(&scene, &frame, &pal, false, true);
+        let iso = segs
+            .iter()
+            .find(|s| (s.a - Vec3d::new(1500.0, 0.0, 0.0)).length() < 1e-3)
+            .expect("Expected Isocurve GL segment");
+        assert!(
+            iso.width_px < pal.crease_px,
+            "GL Isocurve width ({}) must be thinner than crease ({})",
+            iso.width_px,
+            pal.crease_px
+        );
+        assert!(
+            iso.color[3] < 0.7 && iso.color[3] > 0.3,
+            "GL Isocurve must be subtly translucent"
+        );
+        if style == NprStyle::Blueprint {
+            assert!(
+                iso.color[2] > iso.color[0] + 0.2,
+                "Blueprint GL Isocurve must be sky cyan"
+            );
+        } else {
+            assert!(
+                iso.color[0] >= iso.color[2],
+                "TechnicalPen GL Isocurve must be warm graphite"
+            );
+        }
+
+        // Verify Red +X and Green +Y world axes emitted
+        assert!(segs
+            .iter()
+            .any(|s| s.color[0] > 0.7 && s.color[1] < 0.35 && s.color[2] < 0.35));
+        assert!(segs
+            .iter()
+            .any(|s| s.color[1] > 0.55 && s.color[0] < 0.35 && s.color[2] < 0.45));
+    }
 }

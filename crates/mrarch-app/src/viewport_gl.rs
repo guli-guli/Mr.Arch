@@ -220,7 +220,7 @@ pub fn expand_clipped_line_segments(
         } else {
             Vec2::new(0.0, 1.0)
         };
-        let half_w = seg.width_px.max(0.75) * 0.5;
+        let half_w = seg.width_px.max(0.55) * 0.5;
         let offset_ndc = Vec2::new(
             (perp_px.x * half_w * 2.0) / vp_w,
             (perp_px.y * half_w * 2.0) / vp_h,
@@ -324,6 +324,158 @@ pub fn build_gl_mesh_buffers(
     (opaque_verts, poche_verts, glass_verts)
 }
 
+/// Builds ordered 3D `GlLineSegment`s for ground grid, Red `+X` / Green `+Y` world axes,
+/// subtle NURBS `Isocurve` curves, creases, silhouettes, and bold section cuts.
+pub fn build_gl_line_segments(
+    scene: &ClippedScene,
+    frame: &CameraFrame,
+    palette: &StylePalette,
+    show_grid: bool,
+    show_axes: bool,
+) -> Vec<GlLineSegment> {
+    let mut line_segs: Vec<GlLineSegment> = Vec::with_capacity(scene.edges.len() + 80);
+
+    if show_grid || show_axes {
+        let gz = scene.ground_z;
+        let (cx, cy, half) = if let Some(bb) = scene.bbox {
+            let c = bb.center();
+            let s = bb.size().x.max(bb.size().y).max(6000.0);
+            (
+                (c.x / 1000.0).round() * 1000.0,
+                (c.y / 1000.0).round() * 1000.0,
+                ((s * 0.9) / 1000.0).ceil().clamp(5.0, 15.0) * 1000.0,
+            )
+        } else {
+            (0.0, 0.0, 8000.0)
+        };
+
+        if show_grid {
+            let gc_minor = rgb_f32(palette.grid_rgb, palette.grid_alpha * 0.65);
+            let gc_major = rgb_f32(palette.grid_rgb, (palette.grid_alpha * 1.05).min(0.95));
+            let steps = (half * 2.0 / 1000.0).round() as i32;
+            for i in 0..=steps {
+                let offset = -half + f64::from(i) * 1000.0;
+                let major_x = ((cx + offset) / 5000.0).fract().abs() < 1e-4;
+                let major_y = ((cy + offset) / 5000.0).fract().abs() < 1e-4;
+                line_segs.push(GlLineSegment {
+                    a: Vec3d::new(cx + offset, cy - half, gz),
+                    b: Vec3d::new(cx + offset, cy + half, gz),
+                    color: if major_x { gc_major } else { gc_minor },
+                    width_px: if major_x { 1.15 } else { 0.8 },
+                    depth_bias: 0.0,
+                });
+                line_segs.push(GlLineSegment {
+                    a: Vec3d::new(cx - half, cy + offset, gz),
+                    b: Vec3d::new(cx + half, cy + offset, gz),
+                    color: if major_y { gc_major } else { gc_minor },
+                    width_px: if major_y { 1.15 } else { 0.8 },
+                    depth_bias: 0.0,
+                });
+            }
+        }
+
+        if show_axes {
+            let axis_len = half.max(4000.0);
+            // Red +X axis, Green +Y axis (Rhino CPlane convention)
+            line_segs.push(GlLineSegment {
+                a: Vec3d::new(0.0, 0.0, gz),
+                b: Vec3d::new(axis_len, 0.0, gz),
+                color: rgb_f32([214, 64, 58], 0.90),
+                width_px: 1.6,
+                depth_bias: 0.0,
+            });
+            line_segs.push(GlLineSegment {
+                a: Vec3d::new(0.0, 0.0, gz),
+                b: Vec3d::new(0.0, axis_len, gz),
+                color: rgb_f32([56, 168, 86], 0.90),
+                width_px: 1.6,
+                depth_bias: 0.0,
+            });
+        }
+    }
+
+    // Bucket edges by visual tier so thin NURBS isocurves render cleanly beneath creases/silhouettes
+    let mut iso_segs = Vec::new();
+    let mut mid_segs = Vec::new();
+    let mut bold_segs = Vec::new();
+
+    for edge in &scene.edges {
+        match edge.kind {
+            EdgeKind::Isocurve => {
+                iso_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.isocurve_rgb, palette.isocurve_alpha),
+                    width_px: palette.isocurve_px,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::GridLine => {
+                iso_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.grid_rgb, palette.grid_alpha),
+                    width_px: 0.85,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::Boundary => {
+                mid_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.boundary_rgb, 1.0),
+                    width_px: palette.boundary_px,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::SectionCut => {
+                bold_segs.push(GlLineSegment {
+                    a: edge.a,
+                    b: edge.b,
+                    color: rgb_f32(palette.section_cut_rgb, 1.0),
+                    width_px: palette.section_cut_px,
+                    depth_bias: 0.0,
+                });
+            }
+            EdgeKind::SharpCrease => {
+                let (is_sil, is_smooth) =
+                    if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
+                        let mid = (edge.a + edge.b) * 0.5;
+                        let v = frame.view_dir_toward_camera(mid);
+                        let fa = na.dot(v);
+                        let fb = nb.dot(v);
+                        let sil = (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4);
+                        (sil, na.dot(nb) > 0.85)
+                    } else {
+                        (false, false)
+                    };
+                if is_sil {
+                    bold_segs.push(GlLineSegment {
+                        a: edge.a,
+                        b: edge.b,
+                        color: rgb_f32(palette.silhouette_rgb, 1.0),
+                        width_px: palette.silhouette_px,
+                        depth_bias: 0.0,
+                    });
+                } else if !is_smooth {
+                    mid_segs.push(GlLineSegment {
+                        a: edge.a,
+                        b: edge.b,
+                        color: rgb_f32(palette.crease_rgb, 1.0),
+                        width_px: palette.crease_px,
+                        depth_bias: 0.0,
+                    });
+                }
+            }
+        }
+    }
+
+    line_segs.extend(iso_segs);
+    line_segs.extend(mid_segs);
+    line_segs.extend(bold_segs);
+    line_segs
+}
+
 /// OpenGL 3.2 Core renderer owned inside an `Arc<Mutex<ViewportGlRenderer>>`.
 pub struct ViewportGlRenderer {
     mesh_program: glow::Program,
@@ -425,78 +577,11 @@ impl ViewportGlRenderer {
         let (opaque_verts, poche_verts, glass_verts) =
             build_gl_mesh_buffers(scene, &frame, &palette);
 
-        // Build ground grid + architectural silhouette/crease/section-cut line segments.
+        // Build ground grid, world axes, NURBS isocurves, & architectural silhouette/crease/section-cut segments.
         // Lines keep true geometric clip depth (`depth_bias: 0.0`) while filled surfaces use
         // hardware `glPolygonOffset` so coplanar lines never z-fight and hidden lines never bleed.
-        let mut line_segs: Vec<GlLineSegment> = Vec::with_capacity(scene.edges.len() + 64);
-        if data.show_grid {
-            let gc = rgb_f32(palette.grid_rgb, palette.grid_alpha * 0.85);
-            let gz = scene.ground_z;
-            let (cx, cy, half) = if let Some(bb) = scene.bbox {
-                let c = bb.center();
-                let s = bb.size().x.max(bb.size().y).max(6000.0);
-                (
-                    (c.x / 1000.0).round() * 1000.0,
-                    (c.y / 1000.0).round() * 1000.0,
-                    ((s * 0.9) / 1000.0).ceil().clamp(5.0, 15.0) * 1000.0,
-                )
-            } else {
-                (0.0, 0.0, 8000.0)
-            };
-            let steps = (half * 2.0 / 1000.0).round() as i32;
-            for i in 0..=steps {
-                let offset = -half + f64::from(i) * 1000.0;
-                line_segs.push(GlLineSegment {
-                    a: Vec3d::new(cx + offset, cy - half, gz),
-                    b: Vec3d::new(cx + offset, cy + half, gz),
-                    color: gc,
-                    width_px: 1.0,
-                    depth_bias: 0.0,
-                });
-                line_segs.push(GlLineSegment {
-                    a: Vec3d::new(cx - half, cy + offset, gz),
-                    b: Vec3d::new(cx + half, cy + offset, gz),
-                    color: gc,
-                    width_px: 1.0,
-                    depth_bias: 0.0,
-                });
-            }
-        }
-
-        for edge in &scene.edges {
-            let (rgb, width_px) = match edge.kind {
-                EdgeKind::SectionCut => (palette.section_cut_rgb, palette.section_cut_px),
-                EdgeKind::Boundary => (palette.boundary_rgb, palette.boundary_px),
-                EdgeKind::GridLine | EdgeKind::Isocurve => (palette.grid_rgb, 1.0),
-                EdgeKind::SharpCrease => {
-                    let (is_sil, is_smooth) =
-                        if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
-                            let mid = (edge.a + edge.b) * 0.5;
-                            let v = frame.view_dir_toward_camera(mid);
-                            let fa = na.dot(v);
-                            let fb = nb.dot(v);
-                            let sil = (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4);
-                            (sil, na.dot(nb) > 0.85)
-                        } else {
-                            (false, false)
-                        };
-                    if is_sil {
-                        (palette.silhouette_rgb, palette.silhouette_px)
-                    } else if is_smooth {
-                        continue;
-                    } else {
-                        (palette.crease_rgb, palette.crease_px)
-                    }
-                }
-            };
-            line_segs.push(GlLineSegment {
-                a: edge.a,
-                b: edge.b,
-                color: rgb_f32(rgb, 1.0),
-                width_px,
-                depth_bias: 0.0,
-            });
-        }
+        let line_segs =
+            build_gl_line_segments(scene, &frame, &palette, data.show_grid, data.show_grid);
 
         let line_verts =
             expand_clipped_line_segments(&line_segs, &frame, [vp_w as f32, vp_h as f32], 1e-3);

@@ -299,6 +299,30 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
     }
     let _ = writeln!(svg, "  </g>");
 
+    // 5b. Subtle NURBS Isocurve layer (lighter & thinner than creases/silhouettes)
+    let iso_hex = StylePalette::hex(palette.isocurve_rgb);
+    let _ = writeln!(
+        svg,
+        r#"  <g id="isocurves" fill="none" stroke-linecap="round" stroke-opacity="{:.2}" clip-path="url(#content-clip)">"#,
+        palette.isocurve_alpha
+    );
+    for edge in &scene.edges {
+        if classify_edge_tier(edge, &frame) == Some(EdgeTier::Isocurve) {
+            write_svg_edge(
+                &mut svg,
+                &frame,
+                vp,
+                &vis_buf,
+                edge.a,
+                edge.b,
+                &iso_hex,
+                palette.isocurve_px,
+                1.2e-5,
+            );
+        }
+    }
+    let _ = writeln!(svg, "  </g>");
+
     // 6. Crease & boundary lines (hidden segments occluded by opaque surfaces)
     let crease_hex = StylePalette::hex(palette.crease_rgb);
     let boundary_hex = StylePalette::hex(palette.boundary_rgb);

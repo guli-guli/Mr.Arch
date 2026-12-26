@@ -10,6 +10,7 @@
 pub mod camera;
 pub mod raster;
 pub mod section;
+pub mod sheet;
 pub mod style;
 pub mod svg;
 #[cfg(test)]
@@ -22,6 +23,11 @@ pub use camera::{
 };
 pub use raster::{render_png, render_png_with_dims};
 pub use section::{clip_bodies_for_render, ClippedEdge, ClippedScene, ClippedTriangle, PocheLoop};
+pub use sheet::{
+    render_quad_viewport_png, render_quad_viewport_png_with_dims, render_sheet_preview_png,
+    render_sheet_preview_png_with_dims, QuadViewportOptions, SheetPreviewOptions,
+    DEFAULT_SHEET_HEIGHT, DEFAULT_SHEET_WIDTH,
+};
 pub use style::StylePalette;
 pub use svg::render_svg;
 

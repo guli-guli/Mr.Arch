@@ -2,13 +2,16 @@ use crate::raster::pick_nice_scale_bar;
 use crate::svg::xml_escape;
 use crate::{
     clip_bodies_for_render, clip_segment_near_plane_f32, clip_segment_near_plane_f64,
-    clip_triangle_near_plane_with_attr_f64, render_png, render_png_with_dims, render_svg,
-    CameraState, RenderError, RenderOptions, StylePalette,
+    clip_triangle_near_plane_with_attr_f64, render_png, render_png_with_dims,
+    render_quad_viewport_png, render_sheet_preview_png, render_sheet_preview_png_with_dims,
+    render_svg, CameraState, QuadViewportOptions, RenderError, RenderOptions, SheetPreviewOptions,
+    StylePalette, DEFAULT_SHEET_HEIGHT, DEFAULT_SHEET_WIDTH,
 };
 use glam::{DVec4, Vec4};
 use mrarch_core::{
-    BodyMesh, CameraPreset, CoreError, EdgeKind, ElementCategory, FeatureEdge, NprStyle,
-    SectionPlane, Vec3d,
+    BimElement, BodyMesh, CameraPreset, CoreError, Document, EdgeKind, ElementCategory,
+    FeatureEdge, NprStyle, Op, OpeningKind, RoofKind, SectionPlane, Vec2d, Vec3d,
+    WallJustification,
 };
 use std::collections::HashSet;
 
@@ -915,4 +918,503 @@ fn near_plane_triangle_clipping_rejects_non_finite_and_interpolates_world_z() {
         }
     }
     assert!(has_500 && has_1000);
+}
+
+fn sample_nurbs_with_isocurves(include_isocurves: bool) -> BodyMesh {
+    let mut shell = BodyMesh::from_box(
+        42,
+        "NURBS Canopy",
+        ElementCategory::NurbsSurface,
+        [235, 232, 224, 255],
+        Vec3d::new(0.0, 0.0, 0.0),
+        Vec3d::new(4000.0, 3000.0, 2400.0),
+    );
+    if include_isocurves {
+        // Add subtle U/V isoparametric curves across the south & top faces
+        for i in 1..=5 {
+            let x = f64::from(i) * (4000.0 / 6.0);
+            shell.edges.push(FeatureEdge {
+                a: Vec3d::new(x, 0.0, 0.0),
+                b: Vec3d::new(x, 0.0, 2400.0),
+                kind: EdgeKind::Isocurve,
+                normal_a: Some(Vec3d::NEG_Y),
+                normal_b: Some(Vec3d::NEG_Y),
+            });
+            shell.edges.push(FeatureEdge {
+                a: Vec3d::new(x, 0.0, 2400.0),
+                b: Vec3d::new(x, 3000.0, 2400.0),
+                kind: EdgeKind::Isocurve,
+                normal_a: Some(Vec3d::Z),
+                normal_b: Some(Vec3d::Z),
+            });
+        }
+        for j in 1..=4 {
+            let z = f64::from(j) * (2400.0 / 5.0);
+            shell.edges.push(FeatureEdge {
+                a: Vec3d::new(0.0, 0.0, z),
+                b: Vec3d::new(4000.0, 0.0, z),
+                kind: EdgeKind::Isocurve,
+                normal_a: Some(Vec3d::NEG_Y),
+                normal_b: Some(Vec3d::NEG_Y),
+            });
+        }
+    }
+    shell
+}
+
+fn sample_pavilion_document_and_meshes() -> (Document, Vec<BodyMesh>) {
+    let mut doc = Document::new("Mist Pavilion Study");
+    let ops = vec![
+        Op::AddElement {
+            element: BimElement::Slab {
+                id: 1,
+                name: "Floor Slab".into(),
+                story_id: 1,
+                layer: "Slabs".into(),
+                outer_loop: Document::rect_loop(0.0, 0.0, 6000.0, 4500.0),
+                holes: Vec::new(),
+                thickness_mm: 200.0,
+                offset_mm: 0.0,
+                material: "Concrete".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Wall {
+                id: 2,
+                name: "South Wall".into(),
+                story_id: 1,
+                layer: "Walls".into(),
+                start: Vec2d::new(0.0, 0.0),
+                end: Vec2d::new(6000.0, 0.0),
+                thickness_mm: 240.0,
+                height_mm: 3300.0,
+                base_offset_mm: 0.0,
+                justification: WallJustification::Center,
+                exterior_side_left: false,
+                material: "Concrete".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Wall {
+                id: 3,
+                name: "West Wall".into(),
+                story_id: 1,
+                layer: "Walls".into(),
+                start: Vec2d::new(0.0, 0.0),
+                end: Vec2d::new(0.0, 4500.0),
+                thickness_mm: 240.0,
+                height_mm: 3300.0,
+                base_offset_mm: 0.0,
+                justification: WallJustification::Center,
+                exterior_side_left: false,
+                material: "Concrete".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Wall {
+                id: 4,
+                name: "North Wall".into(),
+                story_id: 1,
+                layer: "Walls".into(),
+                start: Vec2d::new(0.0, 4500.0),
+                end: Vec2d::new(6000.0, 4500.0),
+                thickness_mm: 240.0,
+                height_mm: 3300.0,
+                base_offset_mm: 0.0,
+                justification: WallJustification::Center,
+                exterior_side_left: false,
+                material: "Concrete".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Opening {
+                id: 5,
+                name: "South Window".into(),
+                host_wall_id: 2,
+                opening_kind: OpeningKind::Window,
+                offset_along_mm: 3000.0,
+                width_mm: 2400.0,
+                height_mm: 1800.0,
+                sill_height_mm: 900.0,
+                swing_positive: true,
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Column {
+                id: 6,
+                name: "Col A1".into(),
+                story_id: 1,
+                layer: "Columns".into(),
+                center: Vec2d::new(3000.0, 2250.0),
+                width_mm: 360.0,
+                depth_mm: 360.0,
+                height_mm: 3300.0,
+                circular: true,
+                material: "Concrete".into(),
+            },
+        },
+        Op::AddElement {
+            element: BimElement::Roof {
+                id: 7,
+                name: "Timber Canopy".into(),
+                story_id: 1,
+                layer: "Roofs".into(),
+                footprint: Document::rect_loop(0.0, 0.0, 6000.0, 4500.0),
+                thickness_mm: 300.0,
+                base_elevation_mm: 3300.0,
+                roof_kind: RoofKind::Flat,
+                material: "Timber".into(),
+            },
+        },
+    ];
+    doc.apply_op(Op::Batch { ops }).unwrap();
+    (doc, sample_pavilion_meshes())
+}
+
+#[test]
+fn isocurve_edges_render_thinner_and_lighter_than_creases_in_png_and_svg() {
+    for &style in NprStyle::all() {
+        let pal = StylePalette::for_style(style);
+        assert!(
+            pal.isocurve_px < pal.crease_px && pal.crease_px < pal.silhouette_px,
+            "Style {style:?} must order isocurve_px < crease_px < silhouette_px"
+        );
+        assert!(
+            pal.isocurve_alpha > 0.3 && pal.isocurve_alpha < 0.75,
+            "Style {style:?} isocurve must be subtly translucent"
+        );
+        if style == NprStyle::Blueprint {
+            assert!(
+                pal.isocurve_rgb[2] > pal.isocurve_rgb[0] + 50,
+                "Blueprint isocurve must be sky cyan"
+            );
+        } else {
+            assert!(
+                pal.isocurve_rgb[0] >= pal.isocurve_rgb[2],
+                "{style:?} isocurve must be warm graphite"
+            );
+        }
+    }
+
+    let without_iso = vec![sample_nurbs_with_isocurves(false)];
+    let with_iso = vec![sample_nurbs_with_isocurves(true)];
+
+    for style in [NprStyle::TechnicalPen, NprStyle::Blueprint] {
+        let opts = RenderOptions {
+            width: 384,
+            height: 256,
+            style,
+            camera: CameraPreset::SouthElevation,
+            show_grid: false,
+            show_shadows: false,
+            show_title_block: false,
+            ..Default::default()
+        };
+        let png_no = render_png(&without_iso, &opts).unwrap();
+        let png_yes = render_png(&with_iso, &opts).unwrap();
+        let img_no = image::load_from_memory(&png_no).unwrap().to_rgba8();
+        let img_yes = image::load_from_memory(&png_yes).unwrap().to_rgba8();
+        let changed_pixels = img_no
+            .pixels()
+            .zip(img_yes.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed_pixels > 80,
+            "Expected visible Isocurve pixels in PNG for {style:?}, found {changed_pixels}"
+        );
+
+        let svg = render_svg(&with_iso, &opts).unwrap();
+        let iso_start = svg
+            .find(r#"<g id="isocurves""#)
+            .expect("SVG missing isocurves group");
+        let iso_end = svg[iso_start..].find("</g>").unwrap() + iso_start;
+        let iso_group = &svg[iso_start..iso_end];
+        let pal = StylePalette::for_style(style);
+        assert!(
+            iso_group.contains("<line "),
+            "SVG isocurves layer should contain line elements for {style:?}"
+        );
+        assert!(
+            iso_group.contains(&StylePalette::hex(pal.isocurve_rgb)),
+            "SVG isocurves layer should use palette isocurve_rgb for {style:?}"
+        );
+        assert!(
+            iso_group.contains("stroke-opacity="),
+            "SVG isocurves layer must be subtly translucent"
+        );
+    }
+}
+
+#[test]
+fn isocurve_edges_are_occluded_behind_opaque_walls() {
+    let front_wall = BodyMesh::from_box(
+        1,
+        "Front Wall",
+        ElementCategory::Wall,
+        [240, 238, 234, 255],
+        Vec3d::new(-2500.0, 0.0, 0.0),
+        Vec3d::new(2500.0, 200.0, 3000.0),
+    );
+    let mut back_nurbs = BodyMesh::from_box(
+        2,
+        "Back NURBS",
+        ElementCategory::NurbsSurface,
+        [210, 210, 210, 255],
+        Vec3d::new(-800.0, 2000.0, 400.0),
+        Vec3d::new(800.0, 2200.0, 2600.0),
+    );
+    back_nurbs.edges.push(FeatureEdge {
+        a: Vec3d::new(0.0, 2000.0, 400.0),
+        b: Vec3d::new(0.0, 2000.0, 2600.0),
+        kind: EdgeKind::Isocurve,
+        normal_a: None,
+        normal_b: None,
+    });
+
+    let fixed_cam = CameraState {
+        eye: Vec3d::new(0.0, -8000.0, 1500.0),
+        target: Vec3d::new(0.0, 0.0, 1500.0),
+        up_hint: Vec3d::Z,
+        fov_deg: 35.0,
+        orthographic: true,
+        ortho_half_height: 1800.0,
+        near: 100.0,
+        far: 40_000.0,
+    };
+    let opts = RenderOptions {
+        width: 256,
+        height: 256,
+        style: NprStyle::TechnicalPen,
+        camera_state: Some(fixed_cam),
+        show_grid: false,
+        show_shadows: false,
+        show_title_block: false,
+        ..Default::default()
+    };
+    let png_front = render_png(std::slice::from_ref(&front_wall), &opts).unwrap();
+    let png_both = render_png(&[front_wall.clone(), back_nurbs.clone()], &opts).unwrap();
+    let a = image::load_from_memory(&png_front).unwrap().to_rgba8();
+    let b = image::load_from_memory(&png_both).unwrap().to_rgba8();
+    for y in 96..160 {
+        for x in 96..160 {
+            assert_eq!(
+                a.get_pixel(x, y),
+                b.get_pixel(x, y),
+                "Hidden Isocurve bled through front wall at ({x}, {y})"
+            );
+        }
+    }
+
+    let svg = render_svg(&[front_wall, back_nurbs], &opts).unwrap();
+    let iso_start = svg.find(r#"<g id="isocurves""#).unwrap();
+    let iso_end = svg[iso_start..].find("</g>").unwrap() + iso_start;
+    assert!(
+        !svg[iso_start..iso_end].contains("<line "),
+        "Hidden Isocurve leaked into SVG"
+    );
+}
+
+#[test]
+fn quad_viewport_png_decodes_at_1024x768_with_four_distinct_quadrant_histograms() {
+    let mut bodies = sample_pavilion_meshes();
+    bodies.push(sample_nurbs_with_isocurves(true));
+
+    let png = render_quad_viewport_png(&bodies, &QuadViewportOptions::default()).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!((img.width(), img.height()), (1024, 768));
+    assert_eq!(img.width() % 64, 0);
+    assert_eq!(img.height() % 64, 0);
+
+    // Inspect 4 quadrant histograms (Top, Perspective, Front, Right), inset past badges/splitters
+    let rects = [
+        ("TOP", 40u32, 40u32, 490u32, 360u32),
+        ("PERSPECTIVE", 552u32, 40u32, 1004u32, 360u32),
+        ("FRONT", 40u32, 424u32, 490u32, 744u32),
+        ("RIGHT", 552u32, 424u32, 1004u32, 744u32),
+    ];
+
+    let mut quadrant_sigs: Vec<(&str, [u64; 16], usize)> = Vec::new();
+    let bg = StylePalette::for_style(NprStyle::TechnicalPen).background;
+    for (name, x0, y0, x1, y1) in rects {
+        let mut hist = [0u64; 16];
+        let mut non_bg = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = img.get_pixel(x, y);
+                let lum = (u32::from(p[0]) * 3 + u32::from(p[1]) * 6 + u32::from(p[2])) / 10;
+                hist[(lum / 16).min(15) as usize] += 1;
+                if (i32::from(p[0]) - i32::from(bg[0])).abs() > 10
+                    || (i32::from(p[1]) - i32::from(bg[1])).abs() > 10
+                    || (i32::from(p[2]) - i32::from(bg[2])).abs() > 10
+                {
+                    non_bg += 1;
+                }
+            }
+        }
+        assert!(
+            non_bg > 2000,
+            "Quadrant {name} appears empty (non_bg={non_bg})"
+        );
+        quadrant_sigs.push((name, hist, non_bg));
+    }
+
+    // All 4 quadrants must have distinct histograms (4 distinct camera projections!)
+    for i in 0..quadrant_sigs.len() {
+        for j in (i + 1)..quadrant_sigs.len() {
+            let l1: u64 = quadrant_sigs[i]
+                .1
+                .iter()
+                .zip(quadrant_sigs[j].1.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .sum();
+            assert!(
+                l1 > 1000,
+                "Quadrants {} and {} have nearly identical histograms (L1={l1})",
+                quadrant_sigs[i].0,
+                quadrant_sigs[j].0
+            );
+        }
+    }
+}
+
+#[test]
+fn quad_viewport_png_renders_world_axes_and_blueprint_style() {
+    let bodies = sample_pavilion_meshes();
+    let opts = QuadViewportOptions {
+        width: 1024,
+        height: 768,
+        style: NprStyle::Blueprint,
+        show_grid: true,
+        show_axes: true,
+        ..Default::default()
+    };
+    let png = render_quad_viewport_png(&bodies, &opts).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!((img.width(), img.height()), (1024, 768));
+
+    // Verify Red +X and Green +Y world axis pixels exist in Top/Perspective panes
+    let red_axis_px = img
+        .pixels()
+        .filter(|p| p[0] > 160 && p[1] < 100 && p[2] < 100)
+        .count();
+    let green_axis_px = img
+        .pixels()
+        .filter(|p| p[1] > 130 && p[0] < 100 && p[2] < 110)
+        .count();
+    assert!(
+        red_axis_px > 40 && green_axis_px > 40,
+        "Expected Red +X ({red_axis_px}) and Green +Y ({green_axis_px}) axis pixels"
+    );
+}
+
+#[test]
+fn sheet_preview_png_decodes_at_1536x1088_with_border_grid_bubbles_title_block_and_four_active_viewports(
+) {
+    let (doc, bodies) = sample_pavilion_document_and_meshes();
+    let opts = SheetPreviewOptions::default();
+    assert_eq!(opts.width, DEFAULT_SHEET_WIDTH);
+    assert_eq!(opts.height, DEFAULT_SHEET_HEIGHT);
+    assert_eq!((opts.width, opts.height), (1536, 1088));
+
+    let png = render_sheet_preview_png(&doc, &bodies, &opts).unwrap();
+    let img = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!((img.width(), img.height()), (1536, 1088));
+    assert_eq!(img.width() % 64, 0);
+    assert_eq!(img.height() % 64, 0);
+
+    // 1. Archival white outer paper background (#FAF9F5)
+    let corner = img.get_pixel(2, 2);
+    assert_eq!([corner[0], corner[1], corner[2]], [0xFA, 0xF9, 0xF5]);
+
+    // 2. Dark double border frame present near outer margin (x=19, y=500)
+    let has_border = (14..26).any(|x| img.get_pixel(x, 500)[0] < 60);
+    assert!(has_border, "Expected crisp dark outer sheet border frame");
+
+    // 3. All 4 coordinated architectural viewports must contain non-empty architectural geometry
+    let vp_regions = [
+        ("01_FLOOR_PLAN", 45u32, 70u32, 610u32, 515u32),
+        ("02_SECTION_AA", 650u32, 70u32, 1215u32, 515u32),
+        ("03_SOUTH_ELEV", 45u32, 585u32, 610u32, 1030u32),
+        ("04_3D_AXO", 650u32, 585u32, 1215u32, 1030u32),
+    ];
+    for (label, x0, y0, x1, y1) in vp_regions {
+        let mut non_paper = 0usize;
+        let mut dark_ink = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = img.get_pixel(x, y);
+                if (i32::from(p[0]) - 0xFA).abs() > 8
+                    || (i32::from(p[1]) - 0xF9).abs() > 8
+                    || (i32::from(p[2]) - 0xF5).abs() > 8
+                {
+                    non_paper += 1;
+                }
+                if p[0] < 70 && p[1] < 70 && p[2] < 75 {
+                    dark_ink += 1;
+                }
+            }
+        }
+        assert!(
+            non_paper > 5000 && dark_ink > 300,
+            "Viewport {label} missing expected drawing content (non_paper={non_paper}, dark_ink={dark_ink})"
+        );
+    }
+
+    // 4. Right-hand Architectural Title Block (x in 1260..1510) has dark studio header + ink text/graphics
+    let mut tb_dark = 0usize;
+    let mut tb_accent = 0usize;
+    for y in 30..1055 {
+        for x in 1260..1510 {
+            let p = img.get_pixel(x, y);
+            if p[0] < 60 && p[1] < 60 && p[2] < 65 {
+                tb_dark += 1;
+            }
+            if i32::from(p[2]) > i32::from(p[0]) + 35 {
+                tb_accent += 1;
+            }
+        }
+    }
+    assert!(
+        tb_dark > 8000 && tb_accent > 100,
+        "Architectural title block missing studio brand/sheet/quantity graphics (dark={tb_dark}, accent={tb_accent})"
+    );
+}
+
+#[test]
+fn sheet_preview_png_snaps_custom_dimensions_to_64_and_rejects_invalid() {
+    let (doc, bodies) = sample_pavilion_document_and_meshes();
+    let opts = SheetPreviewOptions {
+        width: 1400,
+        height: 990,
+        ..Default::default()
+    };
+    let (dims, png) = render_sheet_preview_png_with_dims(&doc, &bodies, &opts).unwrap();
+    assert_eq!((dims.canvas_w, dims.canvas_h), (1408, 1024));
+    let img = image::load_from_memory(&png).unwrap();
+    assert_eq!((img.width(), img.height()), (1408, 1024));
+    assert_eq!(img.width() % 64, 0);
+    assert_eq!(img.height() % 64, 0);
+
+    let zero_err = render_sheet_preview_png(
+        &doc,
+        &bodies,
+        &SheetPreviewOptions {
+            width: 0,
+            height: 1088,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        zero_err,
+        Err(RenderError::Core(CoreError::InvalidDimensions { .. }))
+    ));
+}
+
+#[test]
+fn sheet_preview_png_handles_empty_document_gracefully() {
+    let empty_doc = Document::new("Empty Architectural Study");
+    let png = render_sheet_preview_png(&empty_doc, &[], &SheetPreviewOptions::default()).unwrap();
+    let img = image::load_from_memory(&png).unwrap();
+    assert_eq!((img.width(), img.height()), (1536, 1088));
 }
