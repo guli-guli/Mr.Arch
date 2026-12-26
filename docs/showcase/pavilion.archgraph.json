@@ -1,0 +1,387 @@
+{
+  "graph_id": "mist-courtyard-pavilion",
+  "name": "Mist Courtyard Pavilion · 云栖庭院茶亭",
+  "nodes": {
+    "1": {
+      "kind": "NumberSlider",
+      "inputs": {
+        "value": {
+          "Number": 3300.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "2": {
+      "kind": "NumberSlider",
+      "inputs": {
+        "value": {
+          "Number": 15.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "3": {
+      "kind": "Rect2D",
+      "inputs": {
+        "depth": {
+          "Number": 10200.0
+        },
+        "origin": {
+          "Vec2": [
+            -1500.0,
+            -1500.0
+          ]
+        },
+        "width": {
+          "Number": 15000.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "4": {
+      "kind": "Rect2D",
+      "inputs": {
+        "depth": {
+          "Number": 3400.0
+        },
+        "origin": {
+          "Vec2": [
+            4550.0,
+            1900.0
+          ]
+        },
+        "width": {
+          "Number": 2900.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "5": {
+      "kind": "SlabNode",
+      "inputs": {
+        "name": {
+          "Text": "Floating limestone terrace"
+        },
+        "thickness": {
+          "Number": 260.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "6": {
+      "kind": "ColumnGridNode",
+      "inputs": {
+        "dx": {
+          "Number": 4000.0
+        },
+        "dy": {
+          "Number": 3600.0
+        },
+        "name": {
+          "Text": "Cedar"
+        },
+        "nx": {
+          "Int": 4
+        },
+        "ny": {
+          "Int": 3
+        },
+        "width": {
+          "Number": 260.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "7": {
+      "kind": "Rect2D",
+      "inputs": {
+        "depth": {
+          "Number": 7200.0
+        },
+        "origin": {
+          "Vec2": [
+            0.0,
+            0.0
+          ]
+        },
+        "width": {
+          "Number": 12000.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "8": {
+      "kind": "RoofNode",
+      "inputs": {
+        "material": {
+          "Text": "Charcoal tile"
+        },
+        "name": {
+          "Text": "Folded eaves"
+        },
+        "overhang": {
+          "Number": 1120.0
+        },
+        "thickness": {
+          "Number": 170.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "9": {
+      "kind": "WallNode",
+      "inputs": {
+        "end": {
+          "Vec2": [
+            -500.0,
+            7700.0
+          ]
+        },
+        "name": {
+          "Text": "Lime plaster screen"
+        },
+        "start": {
+          "Vec2": [
+            12500.0,
+            7700.0
+          ]
+        },
+        "thickness": {
+          "Number": 180.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "10": {
+      "kind": "OpeningArrayNode",
+      "inputs": {
+        "count": {
+          "Int": 5
+        },
+        "height": {
+          "Number": 2050.0
+        },
+        "kind": {
+          "Text": "Window"
+        },
+        "name": {
+          "Text": "Window"
+        },
+        "sill": {
+          "Number": 480.0
+        },
+        "width": {
+          "Number": 2050.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "11": {
+      "kind": "WallNode",
+      "inputs": {
+        "end": {
+          "Vec2": [
+            -500.0,
+            -500.0
+          ]
+        },
+        "name": {
+          "Text": "Lime plaster screen"
+        },
+        "start": {
+          "Vec2": [
+            -500.0,
+            7700.0
+          ]
+        },
+        "thickness": {
+          "Number": 180.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "12": {
+      "kind": "OpeningArrayNode",
+      "inputs": {
+        "count": {
+          "Int": 3
+        },
+        "height": {
+          "Number": 2600.0
+        },
+        "kind": {
+          "Text": "Archway"
+        },
+        "name": {
+          "Text": "Archway"
+        },
+        "sill": {
+          "Number": 0.0
+        },
+        "width": {
+          "Number": 1950.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "13": {
+      "kind": "WallNode",
+      "inputs": {
+        "end": {
+          "Vec2": [
+            12500.0,
+            7700.0
+          ]
+        },
+        "name": {
+          "Text": "Lime plaster screen"
+        },
+        "start": {
+          "Vec2": [
+            12500.0,
+            -500.0
+          ]
+        },
+        "thickness": {
+          "Number": 180.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "14": {
+      "kind": "OpeningArrayNode",
+      "inputs": {
+        "count": {
+          "Int": 2
+        },
+        "height": {
+          "Number": 2450.0
+        },
+        "kind": {
+          "Text": "Door"
+        },
+        "name": {
+          "Text": "Door"
+        },
+        "sill": {
+          "Number": 0.0
+        },
+        "width": {
+          "Number": 1450.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "15": {
+      "kind": "Rect2D",
+      "inputs": {
+        "depth": {
+          "Number": 6840.0
+        },
+        "origin": {
+          "Vec2": [
+            180.0,
+            180.0
+          ]
+        },
+        "width": {
+          "Number": 3600.0
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    },
+    "16": {
+      "kind": "RoomNode",
+      "inputs": {
+        "name": {
+          "Text": "茶室"
+        }
+      },
+      "lacing": "Shortest",
+      "bake": true
+    }
+  },
+  "edges": [
+    {
+      "from": 3,
+      "to": 5,
+      "input": "curve"
+    },
+    {
+      "from": 4,
+      "to": 5,
+      "input": "holes"
+    },
+    {
+      "from": 1,
+      "to": 6,
+      "input": "height"
+    },
+    {
+      "from": 7,
+      "to": 8,
+      "input": "curve"
+    },
+    {
+      "from": 1,
+      "to": 8,
+      "input": "base"
+    },
+    {
+      "from": 2,
+      "to": 8,
+      "input": "pitch_deg"
+    },
+    {
+      "from": 1,
+      "to": 9,
+      "input": "height"
+    },
+    {
+      "from": 9,
+      "to": 10,
+      "input": "host"
+    },
+    {
+      "from": 1,
+      "to": 11,
+      "input": "height"
+    },
+    {
+      "from": 11,
+      "to": 12,
+      "input": "host"
+    },
+    {
+      "from": 1,
+      "to": 13,
+      "input": "height"
+    },
+    {
+      "from": 13,
+      "to": 14,
+      "input": "host"
+    },
+    {
+      "from": 15,
+      "to": 16,
+      "input": "curve"
+    }
+  ],
+  "baked": {}
+}

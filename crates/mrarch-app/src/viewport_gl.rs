@@ -469,17 +469,21 @@ impl ViewportGlRenderer {
                 EdgeKind::Boundary => (palette.boundary_rgb, palette.boundary_px),
                 EdgeKind::GridLine => (palette.grid_rgb, 1.0),
                 EdgeKind::SharpCrease => {
-                    let is_sil = if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
-                        let mid = (edge.a + edge.b) * 0.5;
-                        let v = frame.view_dir_toward_camera(mid);
-                        let fa = na.dot(v);
-                        let fb = nb.dot(v);
-                        (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4)
-                    } else {
-                        false
-                    };
+                    let (is_sil, is_smooth) =
+                        if let (Some(na), Some(nb)) = (edge.normal_a, edge.normal_b) {
+                            let mid = (edge.a + edge.b) * 0.5;
+                            let v = frame.view_dir_toward_camera(mid);
+                            let fa = na.dot(v);
+                            let fb = nb.dot(v);
+                            let sil = (fa >= -1e-4 && fb <= 1e-4) || (fb >= -1e-4 && fa <= 1e-4);
+                            (sil, na.dot(nb) > 0.85)
+                        } else {
+                            (false, false)
+                        };
                     if is_sil {
                         (palette.silhouette_rgb, palette.silhouette_px)
+                    } else if is_smooth {
+                        continue;
                     } else {
                         (palette.crease_rgb, palette.crease_px)
                     }

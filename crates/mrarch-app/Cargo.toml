@@ -8,6 +8,9 @@ description = "Native macOS GPU desktop studio UI for Mr.Arch (eframe + glow Ope
 
 [dependencies]
 mrarch-core.workspace = true
+mrarch-kernel.workspace = true
+mrarch-graph.workspace = true
+mrarch-ai.workspace = true
 mrarch-render.workspace = true
 eframe.workspace = true
 glam.workspace = true

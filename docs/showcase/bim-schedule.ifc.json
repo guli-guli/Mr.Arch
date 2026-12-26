@@ -1,0 +1,41 @@
+{
+  "quantities": {
+    "element_counts": {
+      "Column": 12,
+      "Opening": 10,
+      "Roof": 1,
+      "Room": 2,
+      "Slab": 1,
+      "Wall": 3
+    },
+    "glazing_area_m2": 21.0125,
+    "gross_floor_area_m2": 143.14,
+    "gross_wall_area_m2": 97.02,
+    "net_room_area_m2": 38.123999999999995,
+    "net_wall_area_m2": 53.692499999999995,
+    "rooms": [
+      {
+        "area_m2": 24.624,
+        "element_id": 18,
+        "name": "茶室"
+      },
+      {
+        "area_m2": 13.5,
+        "element_id": 29,
+        "name": "TeaVeranda"
+      }
+    ],
+    "stair_checks": [],
+    "wwr": 0.21657905586477016,
+    "wwr_by_direction": {
+      "E": 0.0,
+      "N": 0.48980186480186483,
+      "W": 0.0
+    }
+  },
+  "schema": "IFC-Lite",
+  "units": {
+    "area": "m²",
+    "length": "mm"
+  }
+}

@@ -1431,7 +1431,10 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "glam",
+ "mrarch-ai",
  "mrarch-core",
+ "mrarch-graph",
+ "mrarch-kernel",
  "mrarch-render",
  "rfd",
  "serde",

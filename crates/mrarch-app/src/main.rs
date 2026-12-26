@@ -1,16 +1,82 @@
 //! Native macOS GPU Studio binary entry point for **Mr.Arch** (`Projects · 2026.10`).
 //!
-//! Integration note: `mrarch-app` stays decoupled from `mrarch-kernel` and `mrarch-ai` via
-//! `mrarch_core::{Tessellator, CommandExecutor}`. Once workspace integration merges PR #5/#6/#7,
-//! the desktop composition root injects `DocumentTessellator` and `RhinoCommandExecutor` through
-//! `StudioApp::new_with_backends`. Standalone runs use `DefaultTessellator` + `DefaultCommandExecutor`.
+//! Composes the full `mrarch-kernel` (`DocumentTessellator`), `mrarch-graph`
+//! (`preset_courtyard_pavilion_graph`), and `mrarch-ai` (`RhinoCommandExecutor` +
+//! bilingual ZH/EN voice engine) into `StudioApp`.
 
+use mrarch_ai::{parse_and_execute_voice, RhinoCommandExecutor};
 use mrarch_app::StudioApp;
-use mrarch_core::Document;
+use mrarch_core::{CommandExecutor, DeltaReport, Document};
+use mrarch_graph::preset_courtyard_pavilion_graph;
+use mrarch_kernel::DocumentTessellator;
 use std::path::PathBuf;
+
+/// Unified command executor routing Rhino/CAD aliases first, falling back to
+/// bilingual ZH/EN voice intents for natural-language utterances.
+struct HybridCommandExecutor {
+    rhino: RhinoCommandExecutor,
+}
+
+impl HybridCommandExecutor {
+    fn new() -> Self {
+        Self {
+            rhino: RhinoCommandExecutor::new(),
+        }
+    }
+}
+
+impl CommandExecutor for HybridCommandExecutor {
+    fn execute_text(&self, doc: &mut Document, input: &str) -> Result<DeltaReport, String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Err("Empty command".into());
+        }
+        // Route utterances containing CJK characters directly to the bilingual voice engine
+        if trimmed
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        {
+            let res = parse_and_execute_voice(doc, trimmed);
+            if let Some(report) = res.delta_report {
+                return Ok(report);
+            }
+            return Err(res
+                .clarification_question
+                .unwrap_or_else(|| format!("Unrecognized voice intent: {trimmed}")));
+        }
+        match self.rhino.execute_text(doc, trimmed) {
+            Ok(report) => Ok(report),
+            Err(rhino_err) => {
+                let res = parse_and_execute_voice(doc, trimmed);
+                if let Some(report) = res.delta_report {
+                    Ok(report)
+                } else {
+                    Err(rhino_err)
+                }
+            }
+        }
+    }
+}
+
+fn build_default_pavilion_doc() -> Document {
+    let mut doc = Document::new("Mist Courtyard Pavilion · 云栖庭院茶亭");
+    let graph = preset_courtyard_pavilion_graph();
+    let _ = graph.bake_to_document(&mut doc);
+    doc
+}
 
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
+    let smoke_test = std::env::args().any(|a| a == "--smoke-check");
+    if smoke_test {
+        let doc = build_default_pavilion_doc();
+        println!(
+            "Mr.Arch Studio OK: {} elements, GFA {:.2} m²",
+            doc.elements.len(),
+            doc.gross_floor_area_m2()
+        );
+        return Ok(());
+    }
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -26,12 +92,19 @@ fn main() -> eframe::Result<()> {
         "Mr.Arch Studio",
         native_options,
         Box::new(move |cc| {
-            let mut app = StudioApp::new_headless(Document::new("Mr.Arch Studio"));
+            let doc = if initial_file.is_some() {
+                Document::new("Mr.Arch Studio")
+            } else {
+                build_default_pavilion_doc()
+            };
+            let mut app = StudioApp::new_with_backends(
+                doc,
+                Box::new(DocumentTessellator),
+                Box::new(HybridCommandExecutor::new()),
+            );
             app.attach_eframe_gl(cc);
             if let Some(path) = initial_file.as_deref() {
                 app.open_initial_path(path);
-            } else {
-                let _ = app.submit_command("demo");
             }
             Ok(Box::new(app))
         }),

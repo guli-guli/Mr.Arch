@@ -283,7 +283,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
         }
     }
     for edge in &scene.edges {
-        if classify_edge_tier(edge, &frame) == EdgeTier::SectionCut {
+        if classify_edge_tier(edge, &frame) == Some(EdgeTier::SectionCut) {
             write_svg_edge(
                 &mut svg,
                 &frame,
@@ -308,7 +308,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
     );
     for edge in &scene.edges {
         match classify_edge_tier(edge, &frame) {
-            EdgeTier::Crease => write_svg_edge(
+            Some(EdgeTier::Crease) => write_svg_edge(
                 &mut svg,
                 &frame,
                 vp,
@@ -319,7 +319,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
                 palette.crease_px,
                 1.0e-5,
             ),
-            EdgeTier::Boundary => write_svg_edge(
+            Some(EdgeTier::Boundary) => write_svg_edge(
                 &mut svg,
                 &frame,
                 vp,
@@ -342,7 +342,7 @@ pub fn render_svg(bodies: &[BodyMesh], opts: &RenderOptions) -> Result<String, R
         r#"  <g id="silhouettes" fill="none" stroke-linecap="round" clip-path="url(#content-clip)">"#
     );
     for edge in &scene.edges {
-        if classify_edge_tier(edge, &frame) == EdgeTier::Silhouette {
+        if classify_edge_tier(edge, &frame) == Some(EdgeTier::Silhouette) {
             write_svg_edge(
                 &mut svg,
                 &frame,
