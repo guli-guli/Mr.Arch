@@ -26,9 +26,13 @@ use std::{
     path::Path,
 };
 mod nodes;
+// Keep the DAG independent of the tessellator and its triangulation dependency.
+// These pure core-data constructors are compiled by both workspace crates.
+#[path = "../../mrarch-kernel/src/nurbs_data.rs"]
+mod nurbs_data;
 mod preset;
 mod validation;
-pub use preset::preset_courtyard_pavilion_graph;
+pub use preset::{preset_courtyard_pavilion_graph, preset_nurbs_vault_pavilion_graph};
 
 pub type NodeId = u64;
 pub type Inputs = BTreeMap<String, PortValue>;
@@ -42,6 +46,7 @@ pub enum PortValue {
     Vec2(Vec2d),
     Vec3(Vec3d),
     Polyline(Vec<Vec2d>),
+    NurbsCurve(NurbsCurveData),
     Element(BimElement),
     Mesh(BodyMesh),
     List(Vec<PortValue>),
@@ -74,6 +79,16 @@ pub enum NodeKind {
     StoryRepeaterNode,
     AreaMeasureNode,
     RoomNode,
+    /// center, normal, radius -> NurbsCurve
+    NurbsCircleNode,
+    /// center, normal, start_dir, radius, sweep_rad -> NurbsCurve
+    NurbsArcNode,
+    /// points (list of Vec3) -> NurbsCurve
+    NurbsInterpCrvNode,
+    /// curves (list of NurbsCurve), thickness -> BIM surface
+    NurbsLoftNode,
+    /// origin, width, depth, base, rise, crown, thickness -> timber shell
+    NurbsVaultRoofNode,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {

@@ -492,3 +492,70 @@ fn repeated_direct_element_keeps_explicit_spacing_and_validates_nested_mesh() {
     assert_eq!(*story_id, 2);
     assert_eq!(mesh.bbox().unwrap().min.z, 5100.);
 }
+
+#[test]
+fn vault_bakes_without_warnings_and_updates_in_place() {
+    let mut g = preset_nurbs_vault_pavilion_graph();
+    let mut doc = Document::default();
+    let report = g.bake_to_document(&mut doc).unwrap();
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.added_ids.len(), 13);
+    let (&id, BimElement::NurbsSurface { surface, .. }) = doc
+        .elements
+        .iter()
+        .find(|(_, e)| matches!(e, BimElement::NurbsSurface { .. }))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(surface.is_valid_shape() && surface.thickness_mm > 0.);
+    assert!(surface.weight_grid.iter().flatten().any(|w| *w < 1.));
+    assert!(surface.control_grid[2][6].z > surface.control_grid[2][0].z);
+    assert!(g.bake_to_document(&mut doc).unwrap().added_ids.is_empty());
+    g.set_slider(2, 1300.).unwrap();
+    assert_eq!(g.bake_to_document(&mut doc).unwrap().modified_ids, vec![id]);
+}
+#[test]
+fn circle_list_laces_into_loft_and_roundtrips() {
+    let mut g = NodeGraph::new("rings");
+    let c = g.add_node(NodeKind::NurbsCircleNode);
+    g.set_input(
+        c,
+        "center",
+        PortValue::List(vec![
+            PortValue::Vec3(Vec3d::ZERO),
+            PortValue::Vec3(Vec3d::Z * 3000.),
+        ]),
+    )
+    .unwrap();
+    let loft = g.add_node(NodeKind::NurbsLoftNode);
+    g.connect(c, loft, "curves").unwrap();
+    let g = NodeGraph::from_json(&g.to_json().unwrap()).unwrap();
+    let mut doc = Document::default();
+    assert_eq!(g.bake_to_document(&mut doc).unwrap().added_ids.len(), 1);
+    assert!(
+        matches!(&doc.elements[&1],BimElement::NurbsSurface{surface,..} if surface.control_grid.len()==9)
+    );
+}
+#[test]
+fn arc_and_interpolation_are_curve_values() {
+    let mut g = NodeGraph::new("profiles");
+    let arc = g.add_node(NodeKind::NurbsArcNode);
+    let curve = g.add_node(NodeKind::NurbsInterpCrvNode);
+    g.set_input(
+        curve,
+        "points",
+        PortValue::List(
+            [Vec3d::X, Vec3d::ZERO, Vec3d::Y]
+                .map(PortValue::Vec3)
+                .to_vec(),
+        ),
+    )
+    .unwrap();
+    let ev = g.evaluate().unwrap();
+    for (id, degree) in [(arc, 2), (curve, 3)] {
+        assert!(matches!(&ev.outputs[&id],PortValue::NurbsCurve(c) if c.degree==degree))
+    }
+    g.set_input(arc, "radius", PortValue::Number(-2.)).unwrap();
+    assert!(g.evaluate().is_err());
+}

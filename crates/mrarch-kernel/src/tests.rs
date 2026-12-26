@@ -658,3 +658,208 @@ fn concave_gable_has_two_disconnected_north_slopes_and_one_south_slope() {
     }]);
     assert_eq!(m[0].faces.iter().filter(|f| f.normal.z > EPS).count(), 3);
 }
+
+mod nurbs_checks {
+    use super::*;
+    use std::f64::consts::{PI, TAU};
+    fn circle() -> NurbsCurve3d {
+        NurbsCurve3d::circle(Vec3d::ZERO, Vec3d::Z, 2500.).unwrap()
+    }
+    fn line(z: f64) -> NurbsCurve3d {
+        NurbsCurve3d::line(Vec3d::Z * z, Vec3d::X * 2000. + Vec3d::Z * z).unwrap()
+    }
+    #[test]
+    fn tilted_circle_is_exact() {
+        let o = Vec3d::new(174., -802., 1100.);
+        let n = Vec3d::new(1., 2., 3.).normalize();
+        let c = NurbsCurve3d::circle(o, n, 6000.).unwrap();
+        assert_eq!(c.data().control_points.len(), 9);
+        assert_eq!(c.data().degree, 2);
+        for i in 0..=10000 {
+            let p = c.eval(i as f64 / 10000.) - o;
+            assert!((p.length() - 6000.).abs() < 1e-11);
+            assert!(p.dot(n).abs() < 1e-11);
+        }
+    }
+    #[test]
+    fn clamped_endpoints_and_invalid_inputs() {
+        let c = line(5.);
+        assert_eq!(c.eval(-1.), c.eval(0.));
+        assert_eq!(c.eval(3.), c.eval(1.));
+        let mut d = c.into_data();
+        d.weights[1] = 0.;
+        assert!(NurbsCurve3d::new(d.clone()).is_err());
+        d.weights[1] = 1.;
+        d.knots[2] = -1.;
+        assert!(NurbsCurve3d::new(d).is_err());
+        assert!(NurbsCurve3d::arc_3pt(Vec3d::ZERO, Vec3d::X, Vec3d::X * 2.).is_err());
+    }
+    #[test]
+    fn rational_derivatives_match_differences() {
+        let c = circle();
+        let h = 1e-6;
+        for u in [0.031, 0.324, 0.547, 0.812] {
+            assert!(
+                c.deriv1(u)
+                    .distance((c.eval(u + h) - c.eval(u - h)) / (2. * h))
+                    < 1e-5
+            );
+            assert!(
+                c.deriv2(u)
+                    .distance((c.deriv1(u + h) - c.deriv1(u - h)) / (2. * h))
+                    < 1e-4
+            );
+            assert!((c.tangent(u).length() - 1.).abs() < 1e-12);
+            assert!((c.curvature(u) - 1. / 2500.).abs() < 1e-14);
+        }
+    }
+    #[test]
+    fn length_integrates_over_spans() {
+        assert!((circle().arc_length(-1., 2.) - 2500. * TAU).abs() < 1e-9);
+        assert!((circle().arc_length(0.75, 0.25) - 2500. * PI).abs() < 1e-9);
+    }
+    #[test]
+    fn boehm_repeated_insertion_preserves_locus() {
+        let c = circle();
+        let b = c.insert_knot(0.33).unwrap().insert_knot(0.33).unwrap();
+        assert!(b.insert_knot(0.33).is_err());
+        for i in 0..=300 {
+            let t = i as f64 / 300.;
+            assert!(b.eval(t).distance(c.eval(t)) < 1e-10)
+        }
+    }
+    #[test]
+    fn closest_point_checks_multiple_spans_and_endpoints() {
+        let (u, p, d) = circle().closest_point(Vec3d::new(-1800., -2400., 0.));
+        assert!((0.5..0.75).contains(&u));
+        assert!(p.distance(Vec3d::new(-1500., -2000., 0.)) < 1e-8);
+        assert!((d - 500.).abs() < 1e-9);
+        assert_eq!(line(0.).closest_point(Vec3d::NEG_X).0, 0.);
+    }
+    #[test]
+    fn plane_crossing_seam_and_tangent() {
+        let c = circle();
+        assert_eq!(c.intersect_plane(&Plane3d::vertical_y_at(0.)).len(), 2);
+        let n = Vec3d::new(3., 4., 0.).normalize();
+        let hits = c.intersect_plane(&Plane3d::new(n * 2500., n).unwrap());
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].1.distance(n * 2500.) < 1e-6);
+    }
+    #[test]
+    fn adaptive_segments_respect_sagitta() {
+        let c = circle();
+        let pts = c.tessellate_adaptive(0.5);
+        assert!(pts.len() > c.tessellate_adaptive(5.).len());
+        for pair in pts.windows(2) {
+            assert!(2500. - pair[0].midpoint(pair[1]).length() <= 0.5)
+        }
+    }
+    #[test]
+    fn three_point_major_arc_and_ellipse() {
+        let c = NurbsCurve3d::arc_3pt(Vec3d::X, Vec3d::NEG_X, Vec3d::Y).unwrap();
+        assert!((c.arc_length(0., 1.) - 1.5 * PI).abs() < 1e-10);
+        assert!(c.eval(1.).distance(Vec3d::Y) < 1e-10);
+        let e = NurbsCurve3d::ellipse(Vec3d::ZERO, Vec3d::X * 4., Vec3d::Y * 2.).unwrap();
+        let p = e.eval(0.61);
+        assert!((p.x.powi(2) / 16. + p.y.powi(2) / 4. - 1.).abs() < 1e-12)
+    }
+    #[test]
+    fn natural_cubic_interpolates_every_station() {
+        let pts = [Vec3d::ZERO, Vec3d::X, Vec3d::Y, Vec3d::Z, Vec3d::ONE];
+        let c = NurbsCurve3d::cubic_interpolate(pts).unwrap();
+        for (i, p) in pts.iter().enumerate() {
+            assert!(c.eval(i as f64 / 4.).distance(*p) < 1e-12)
+        }
+        assert!(c.deriv2(0.).length() < 1e-10)
+    }
+    #[test]
+    fn loft_passes_through_middle_section() {
+        let s = NurbsSurface3d::loft([line(0.), line(120.), line(500.)], 0.).unwrap();
+        assert!(s.eval(0.25, 0.5).distance(Vec3d::new(500., 0., 120.)) < 1e-10);
+        assert!(s.normal(0.7, 0.6).distance(Vec3d::NEG_Y) < 1e-10);
+    }
+    #[test]
+    fn sweep_preserves_rational_isocurves() {
+        let rail = NurbsCurve3d::line(Vec3d::Z, Vec3d::Z * 1001.).unwrap();
+        let s = NurbsSurface3d::sweep1(&rail, &circle(), 0.).unwrap();
+        let (u, v) = (0.31, 0.58);
+        let p = s.eval(u, v);
+        assert!(s.extract_isocurve_u(u).eval(v).distance(p) < 1e-10);
+        assert!(s.extract_isocurve_v(v).eval(u).distance(p) < 1e-10);
+        assert!(s.normal(u, v).distance(circle().eval(u).normalize()) < 1e-12);
+        assert!((s.partials(u, v).1.z - 1000.).abs() < 1e-10);
+    }
+    #[test]
+    fn revolve_has_analytical_normals_and_no_seam_rim() {
+        let p = NurbsCurve3d::line(Vec3d::X * 5. + Vec3d::Z * 8., Vec3d::X * 5.).unwrap();
+        let s = NurbsSurface3d::revolve(&p, Vec3d::ZERO, Vec3d::Z, TAU, 1.).unwrap();
+        assert!(s.normal(0.4, 0.25).distance(Vec3d::Y) < 1e-10);
+        let m = s.to_body_mesh(1, "rim", [255; 4], 3, 8).unwrap();
+        assert!((m.volume_mm3() - 88. * PI).abs() < 1.);
+        assert!(!m
+            .edges
+            .iter()
+            .any(|e| e.kind == EdgeKind::SharpCrease && (e.a.z - e.b.z).abs() > 1e-7));
+    }
+    #[test]
+    fn open_surface_is_not_a_solid() {
+        let s = NurbsSurface3d::extrude(&line(0.), Vec3d::Y * 500., 0.).unwrap();
+        let m = s.to_body_mesh(1, "skin", [255; 4], 2, 2).unwrap();
+        assert!(!m.is_closed_solid);
+        assert!(m.normals.iter().all(|n| *n == Vec3d::Z));
+        assert!(m.edges.iter().any(|e| e.kind == EdgeKind::Isocurve));
+    }
+    #[test]
+    fn document_shell_is_watertight_with_rims() {
+        let s = NurbsSurface3d::extrude(&line(0.), Vec3d::Y * 500., 100.).unwrap();
+        let bodies = build(vec![BimElement::NurbsSurface {
+            id: 1,
+            name: "deck".into(),
+            layer: "Roofs".into(),
+            story_id: 1,
+            material: "Cedar".into(),
+            surface: s.into_data(),
+        }]);
+        let m = &bodies[0];
+        assert!((m.volume_mm3() - 1e8).abs() < 1e-4);
+        assert!(m.is_closed_solid && m.edges.iter().any(|e| e.kind == EdgeKind::SharpCrease));
+    }
+    #[test]
+    fn nonuniform_knot_domain_survives_refinement() {
+        let c = NurbsCurve3d::new(NurbsCurveData {
+            degree: 2,
+            control_points: vec![Vec3d::ZERO, Vec3d::X, Vec3d::Y, Vec3d::ONE],
+            weights: vec![1., 0.8, 1.3, 1.],
+            knots: vec![2., 2., 2., 3., 7., 7., 7.],
+        })
+        .unwrap();
+        let inserted = c.insert_knot(3.).unwrap().insert_knot(5.4).unwrap();
+        assert_eq!(c.domain(), (2., 7.));
+        for i in 0..=100 {
+            let t = 2. + i as f64 / 20.;
+            assert!(inserted.eval(t).distance(c.eval(t)) < 1e-12);
+            assert!(inserted.deriv1(t).distance(c.deriv1(t)) < 1e-12);
+        }
+        let (u, q, _) = c.closest_point(c.eval(3.8));
+        assert!((u - 3.8).abs() < 1e-9 && q.distance(c.eval(3.8)) < 1e-9);
+    }
+    #[test]
+    fn surface_refines_inflection_even_with_midpoint_on_chord() {
+        let c = NurbsCurve3d::new(NurbsCurveData {
+            degree: 3,
+            control_points: vec![
+                Vec3d::ZERO,
+                Vec3d::new(1., 0., 2.),
+                Vec3d::new(2., 0., -2.),
+                Vec3d::X * 3.,
+            ],
+            weights: vec![1.; 4],
+            knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
+        })
+        .unwrap();
+        let s = NurbsSurface3d::extrude(&c, Vec3d::Y, 0.).unwrap();
+        let m = s.to_body_mesh(1, "S", [255; 4], 1, 1).unwrap();
+        assert!(m.vertices.iter().any(|v| v.z > 0.5));
+        assert!(m.vertices.iter().any(|v| v.z < -0.5));
+    }
+}

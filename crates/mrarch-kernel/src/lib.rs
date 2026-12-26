@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod edit;
+pub mod nurbs;
+mod nurbs_data;
+pub use nurbs::{NurbsCurve3d, NurbsSurface3d};
 mod walls;
 pub use edit::*;
 
@@ -435,8 +438,16 @@ pub fn tessellate_element(doc: &Document, e: &BimElement) -> Result<Vec<BodyMesh
     let mut m = empty(e, [213, 207, 192, 255]);
     match e {
         BimElement::DirectSolid { mesh, .. } => return Ok(vec![mesh.clone()]),
-        BimElement::NurbsSurface { .. } => {
-            return Err(Geometry("NurbsSurface tessellation pending Track A"));
+        BimElement::NurbsSurface {
+            id, name, surface, ..
+        } => {
+            return Ok(vec![NurbsSurface3d::new(surface.clone())?.to_body_mesh(
+                *id,
+                name,
+                [184, 137, 91, 255],
+                24,
+                16,
+            )?]);
         }
         BimElement::Room { .. } | BimElement::Opening { .. } => return Ok(vec![]),
         BimElement::Wall { .. } => return walls::build(doc, e),

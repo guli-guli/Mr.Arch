@@ -11,7 +11,7 @@ fn layer(category: ElementCategory, class: LineClass) -> &'static str {
         }
         ElementCategory::Slab => "A-SLAB",
         ElementCategory::Column => "A-COLS",
-        ElementCategory::Roof => "A-ROOF",
+        ElementCategory::Roof | ElementCategory::NurbsSurface => "A-ROOF",
         ElementCategory::Stair => "A-STAIR",
         ElementCategory::Glazing => "A-OPEN-WIND",
         ElementCategory::DoorLeaf => "A-OPEN-DOOR",
@@ -157,7 +157,7 @@ fn simplify(pts: &mut Vec<Vec2d>, closed: bool) {
         }
     }
 }
-fn stitch(lines: Vec<Segment>, flat: Vec<Segment>) -> Vec<(Vec<Vec2d>, bool)> {
+pub(super) fn stitch(lines: Vec<Segment>, flat: Vec<Segment>) -> Vec<(Vec<Vec2d>, bool)> {
     let mut w = Weld::default();
     let mut edges = BTreeSet::new();
     for (is_flat, segments) in [(true, flat), (false, lines)] {
@@ -264,6 +264,35 @@ fn outside_caps((a, b): Segment, caps: &[Vec<Segment>]) -> Vec<Segment> {
         .collect()
 }
 
+// Smooth surfaces have no feature edge at a view-dependent silhouette.
+// Find front/back transitions on the indexed skins before hidden-line clipping.
+fn surface_silhouettes(m: &BodyMesh, n: Vec3d) -> Vec<FeatureEdge> {
+    let mut edges = vec![];
+    if m.category != ElementCategory::NurbsSurface {
+        return edges;
+    }
+    let mut adjacent = BTreeMap::new();
+    for &[i, j, k] in &m.triangles {
+        let [Some(&a), Some(&b), Some(&c)] = [i, j, k].map(|q| m.vertices.get(q as usize)) else {
+            continue;
+        };
+        let front = (b - a).cross(c - a).dot(n) > 0.;
+        for (x, y) in [(i, j), (j, k), (k, i)] {
+            if let Some(other) = adjacent.insert((x.min(y), x.max(y)), front) {
+                if front != other {
+                    edges.push(FeatureEdge {
+                        a: m.vertices[x as usize],
+                        b: m.vertices[y as usize],
+                        kind: EdgeKind::Boundary,
+                        normal_a: None,
+                        normal_b: None,
+                    });
+                }
+            }
+        }
+    }
+    edges
+}
 fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> PlanDrawing2D {
     let n = plane.normal.try_normalize().unwrap_or(Vec3d::Z);
     let story = doc
@@ -402,7 +431,8 @@ fn slice(doc: &Document, bodies: &[BodyMesh], plane: &Plane3d, plan: bool) -> Pl
     }
     for (m, floor) in projected {
         let mut segments = vec![];
-        for e in &m.edges {
+        let outline = surface_silhouettes(m, n);
+        for e in m.edges.iter().chain(&outline) {
             if m.category == ElementCategory::Column && (e.b.z - e.a.z).abs() > EPS {
                 if let (Some(a), Some(b)) = (e.normal_a, e.normal_b) {
                     let smooth = a.dot(b) > 0.94
